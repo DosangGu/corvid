@@ -90,6 +90,10 @@ impl DesktopWindows {
         failed: impl FnOnce(anyhow::Error, &mut App) + 'static,
         cx: &mut App,
     ) {
+        if self.0.quitting.get() {
+            return;
+        }
+        self.snapshot_live_placements(cx);
         if self.0.quitting.replace(true) {
             return;
         }

@@ -66,6 +66,7 @@ async fn watch_on_frames<T: Clone + 'static>(
 }
 
 pub struct WorkspaceView {
+    window_id: uuid::Uuid,
     windows: DesktopWindows,
     store: ViewStore,
     restore_picker_shown: bool,
@@ -136,6 +137,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let WindowLaunch {
+            id,
             lifetime,
             store,
             destination,
@@ -156,6 +158,7 @@ impl WorkspaceView {
             }
         });
         let mut view = Self {
+            window_id: id,
             windows,
             store,
             restore_picker_shown: false,
@@ -225,6 +228,11 @@ impl WorkspaceView {
             if window.is_window_active() && window.focused(cx).is_none() {
                 view.restore_focus_if_idle(window, cx);
             }
+        })
+        .detach();
+        cx.observe_window_bounds(window, |view, window, cx| {
+            view.windows
+                .record_window_bounds(view.window_id, window, cx);
         })
         .detach();
         if picker {

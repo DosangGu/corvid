@@ -20,17 +20,21 @@ use crate::terminal::session::{Destination, Inventory};
 use crate::workspace::{Lifetime, WorkspaceView};
 
 mod focus;
+pub(crate) mod placement;
 pub(crate) mod plugins;
 pub(crate) mod settings;
 mod storage;
 pub(crate) mod update;
 mod update_sync;
 
+use placement::{InitialPlacement, SavedRect, SavedWindowPlacement};
 use storage::{
-    WindowStorage, daemon_startup_env, plan_new_window, plan_reclaimed_window, plan_restored_window,
+    WindowStorage, daemon_startup_env, load_initial_placement, load_last_placement,
+    plan_new_window, plan_reclaimed_window, plan_restored_window,
 };
 
 pub struct WindowLaunch {
+    pub id: Uuid,
     pub lifetime: Lifetime,
     pub store: ViewStore,
     pub destination: Option<Destination>,
@@ -39,9 +43,13 @@ pub struct WindowLaunch {
 
 pub(crate) struct Entry {
     pub(crate) state: Option<WindowState>,
+    pub(crate) window_dir: PathBuf,
     pub(crate) lifetime: Lifetime,
     pub(crate) handle: WindowHandle<WorkspaceView>,
     pub(crate) view: WeakEntity<WorkspaceView>,
+    pub(crate) last_placement: Option<SavedWindowPlacement>,
+    pub(crate) last_saved_placement: Option<SavedWindowPlacement>,
+    pub(crate) placement_save_task: Option<gpui::Task<()>>,
 }
 
 #[derive(Clone)]
@@ -96,6 +104,7 @@ pub(crate) struct Inner {
     notifications: RefCell<Option<crate::platform::notifications::NotificationService>>,
     window_terminal_runs: RefCell<HashMap<WindowId, (Uuid, Uuid, Uuid)>>,
     pub(super) last_action_window: Cell<Option<WindowId>>,
+    last_placement_window: Cell<Option<Uuid>>,
     update: RefCell<Option<Entity<crate::windows::update::DesktopUpdate>>>,
     plugins_window: RefCell<Option<WindowHandle<crate::windows::plugins::PluginsView>>>,
     plugins_opening: RefCell<Option<Option<WorkspaceOrigin>>>,
@@ -139,6 +148,7 @@ impl DesktopWindows {
             notifications: RefCell::new(None),
             window_terminal_runs: RefCell::new(HashMap::new()),
             last_action_window: Cell::new(None),
+            last_placement_window: Cell::new(None),
             update: RefCell::new(None),
             plugins_window: RefCell::new(None),
             plugins_opening: RefCell::new(None),
@@ -404,7 +414,8 @@ impl DesktopWindows {
                         let state = registry.reclaim(id)?;
                         let (dest, picker) =
                             plan_reclaimed_window(state.store.last().is_some(), daemon_env);
-                        Ok((state, dest, picker))
+                        let placement = load_initial_placement(registry, &state, false);
+                        Ok((state, dest, picker, placement))
                     })
                     .collect();
             }
@@ -419,12 +430,16 @@ impl DesktopWindows {
                     Some(index) => states.remove(index),
                     None => registry.create()?,
                 };
-                return Ok(vec![(state, Some(destination), false)]);
+                let placement = load_initial_placement(registry, &state, true);
+                return Ok(vec![(state, Some(destination), false, placement)]);
             }
             if states.is_empty() {
+                let state = registry.create()?;
                 let (dest, picker) = plan_new_window(daemon_env);
-                return Ok(vec![(registry.create()?, dest, picker)]);
+                let placement = load_initial_placement(registry, &state, true);
+                return Ok(vec![(state, dest, picker, placement)]);
             }
+            let allow_last_fallback = states.len() == 1;
             Ok(states
                 .into_iter()
                 .map(|state| {
@@ -433,7 +448,8 @@ impl DesktopWindows {
                         state.store.last().is_some(),
                         daemon_env,
                     );
-                    (state, dest, picker)
+                    let placement = load_initial_placement(registry, &state, allow_last_fallback);
+                    (state, dest, picker, placement)
                 })
                 .collect())
         });
@@ -442,11 +458,13 @@ impl DesktopWindows {
             let result = match states {
                 Ok(states) => {
                     let mut open_result = Ok(());
-                    for (state, destination, picker) in states {
+                    for (state, destination, picker, placement) in states {
                         if windows.0.quitting.get() {
                             break;
                         }
-                        if let Err(error) = windows.open(state, destination, picker, &mut cx).await
+                        if let Err(error) = windows
+                            .open(state, destination, picker, placement, &mut cx)
+                            .await
                         {
                             open_result = Err(error);
                             break;
@@ -501,11 +519,21 @@ impl DesktopWindows {
             return;
         }
         let (destination, picker) = plan_new_window(daemon_startup_env());
-        let created = self.0.storage.request(WindowRegistry::create);
+        let created = self.0.storage.request(|registry| {
+            let state = registry.create()?;
+            let last_placement = load_last_placement(registry);
+            Ok((state, last_placement))
+        });
         let windows = self.clone();
         self.complete_open(created, cx, move |state, mut cx| async move {
             let result = match state {
-                Ok(state) => windows.open(state, destination, picker, &mut cx).await,
+                Ok((state, last_placement)) => {
+                    let placement =
+                        cx.update(|cx| windows.new_window_placement(last_placement, cx));
+                    windows
+                        .open(state, destination, picker, placement, &mut cx)
+                        .await
+                }
                 Err(error) => Err(error),
             };
             if let Err(error) = result
@@ -549,24 +577,38 @@ impl DesktopWindows {
         state: WindowState,
         destination: Option<Destination>,
         picker: bool,
+        initial_placement: InitialPlacement,
         cx: &mut gpui::AsyncApp,
     ) -> Result<()> {
         if self.0.quitting.get() {
             return Ok(());
         }
         let id = state.id;
+        let window_dir = state.directory().to_path_buf();
+        let persisted_baseline = match &initial_placement {
+            InitialPlacement::Exact {
+                placement,
+                from_window_file: true,
+            } => Some(placement.clone()),
+            InitialPlacement::Exact {
+                from_window_file: false,
+                ..
+            }
+            | InitialPlacement::NewWindowFrom(_)
+            | InitialPlacement::Default => None,
+        };
         let lifetime = Lifetime::default();
         let launch = WindowLaunch {
+            id,
             lifetime: lifetime.clone(),
             store: state.store.clone(),
             destination,
             picker,
         };
         let open_task = cx.update(|cx| {
-            // TODO: Restore Desktop window placement
-            // Persist bounds separately from workspace navigation and validate them against the current monitor layout before applying them.
-            // Issue URL: https://github.com/DosangGu/corvid/issues/49
-            let bounds = Bounds::centered(None, size(px(1080.), px(680.)), cx);
+            let existing_windows = self.existing_window_bounds(cx);
+            let (display_id, window_bounds) =
+                placement::resolve_for_app(initial_placement, &existing_windows, cx);
             let options = WindowOptions {
                 app_id: Some(crate::platform::app_icon::APP_ID.into()),
                 titlebar: Some(TitlebarOptions {
@@ -575,8 +617,9 @@ impl DesktopWindows {
                     traffic_light_position: cfg!(target_os = "macos")
                         .then(|| gpui::point(px(12.), px(13.))),
                 }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(900.), px(620.))),
+                display_id,
+                window_bounds: Some(window_bounds),
+                window_min_size: Some(placement::min_window_size()),
                 ..Default::default()
             };
             let manager = self.clone();
@@ -586,7 +629,7 @@ impl DesktopWindows {
                     eprintln!("Could not set Corvid Desktop icon: {error}");
                 }
                 let closing = manager.clone();
-                window.on_window_should_close(cx, move |_, cx| closing.close(id, cx));
+                window.on_window_should_close(cx, move |window, cx| closing.close(id, window, cx));
                 cx.new(|cx| WorkspaceView::new(launch, manager, window, cx))
             })
         });
@@ -597,17 +640,201 @@ impl DesktopWindows {
                 return Ok(());
             }
             let view = handle.update(cx, |_, _, cx| cx.entity().downgrade())?;
+            let captured = handle
+                .update(cx, |_, window, cx| {
+                    SavedWindowPlacement::capture(window, cx)
+                })
+                .ok()
+                .flatten();
             self.0.entries.borrow_mut().insert(
                 id,
                 Entry {
                     state: Some(state),
+                    window_dir,
                     lifetime,
                     handle,
                     view,
+                    last_placement: captured,
+                    last_saved_placement: persisted_baseline,
+                    placement_save_task: None,
                 },
             );
+            self.0.last_placement_window.set(Some(id));
             Ok(())
         })
+    }
+
+    pub(crate) fn record_window_bounds(&self, id: Uuid, window: &Window, cx: &mut App) {
+        if self.0.quitting.get() {
+            return;
+        }
+        let Some(captured) = SavedWindowPlacement::capture(window, cx) else {
+            return;
+        };
+        self.0.last_placement_window.set(Some(id));
+        let mut entries = self.0.entries.borrow_mut();
+        let Some(entry) = entries.get_mut(&id) else {
+            return;
+        };
+        entry.last_placement = Some(captured.clone());
+        if entry
+            .last_saved_placement
+            .as_ref()
+            .is_some_and(|saved| saved.approx_eq(&captured))
+        {
+            entry.placement_save_task = None;
+            return;
+        }
+        let windows = self.clone();
+        entry.placement_save_task = Some(cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(placement::SAVE_DEBOUNCE)
+                .await;
+            cx.update(|_| windows.commit_debounced_placement(id));
+        }));
+    }
+
+    fn commit_debounced_placement(&self, id: Uuid) {
+        if self.0.quitting.get() {
+            return;
+        }
+        let to_save = {
+            let mut entries = self.0.entries.borrow_mut();
+            let Some(entry) = entries.get_mut(&id) else {
+                return;
+            };
+            entry.placement_save_task = None;
+            let Some(latest) = entry.last_placement.clone() else {
+                return;
+            };
+            if entry
+                .last_saved_placement
+                .as_ref()
+                .is_some_and(|saved| saved.approx_eq(&latest))
+            {
+                return;
+            }
+            entry.last_saved_placement = Some(latest.clone());
+            (entry.window_dir.clone(), latest)
+        };
+        self.0.storage.save_placement(to_save.0, to_save.1, true);
+    }
+
+    pub(super) fn new_window_placement(
+        &self,
+        last_from_disk: Option<SavedWindowPlacement>,
+        cx: &mut App,
+    ) -> InitialPlacement {
+        let has_open_windows = !self.0.entries.borrow().is_empty();
+        if !has_open_windows {
+            return match last_from_disk {
+                Some(placement) => InitialPlacement::Exact {
+                    placement,
+                    from_window_file: false,
+                },
+                None => InitialPlacement::Default,
+            };
+        }
+        let base = self.active_window_live_placement(cx).or(last_from_disk);
+        match base {
+            Some(saved) => InitialPlacement::NewWindowFrom(saved),
+            None => InitialPlacement::Default,
+        }
+    }
+
+    fn active_window_live_placement(&self, cx: &mut App) -> Option<SavedWindowPlacement> {
+        let active_id = cx.active_window().map(|window| window.window_id());
+        let candidates: Vec<(WindowHandle<WorkspaceView>, Option<SavedWindowPlacement>)> = {
+            let entries = self.0.entries.borrow();
+            let mut ordered = Vec::with_capacity(entries.len());
+            if let Some(active_id) = active_id
+                && let Some(entry) = entries
+                    .values()
+                    .find(|entry| entry.handle.window_id() == active_id)
+            {
+                ordered.push((entry.handle, entry.last_placement.clone()));
+            }
+            if let Some(last_id) = self.0.last_placement_window.get()
+                && let Some(entry) = entries.get(&last_id)
+            {
+                ordered.push((entry.handle, entry.last_placement.clone()));
+            }
+            for entry in entries.values() {
+                ordered.push((entry.handle, entry.last_placement.clone()));
+            }
+            ordered
+        };
+        for (handle, cached) in candidates {
+            let live = handle
+                .update(cx, |_, window, cx| {
+                    SavedWindowPlacement::capture(window, cx)
+                })
+                .ok()
+                .flatten();
+            if live.is_some() {
+                return live;
+            }
+            if cached.is_some() {
+                return cached;
+            }
+        }
+        None
+    }
+
+    fn existing_window_bounds(&self, cx: &mut App) -> Vec<(Option<gpui::DisplayId>, SavedRect)> {
+        let snapshots: Vec<(WindowHandle<WorkspaceView>, Option<SavedWindowPlacement>)> = self
+            .0
+            .entries
+            .borrow()
+            .values()
+            .map(|entry| (entry.handle, entry.last_placement.clone()))
+            .collect();
+        snapshots
+            .into_iter()
+            .filter_map(|(handle, cached)| {
+                let live = handle
+                    .update(cx, |_, window, cx| {
+                        let rect = SavedRect::from_gpui(window.inner_window_bounds().get_bounds());
+                        rect.is_valid_window_bounds()
+                            .then(|| (window.display(cx).map(|display| display.id()), rect))
+                    })
+                    .ok()
+                    .flatten();
+                live.or_else(|| {
+                    cached.map(|placement| {
+                        let display_id = placement.display_uuid.and_then(|uuid| {
+                            cx.displays()
+                                .into_iter()
+                                .find(|display| display.uuid().ok() == Some(uuid))
+                                .map(|display| display.id())
+                        });
+                        (display_id, placement.bounds)
+                    })
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn snapshot_live_placements(&self, cx: &mut App) {
+        let active_window_id = cx.active_window().map(|window| window.window_id());
+        let handles: Vec<(Uuid, WindowHandle<WorkspaceView>)> = self
+            .0
+            .entries
+            .borrow()
+            .iter()
+            .map(|(&id, entry)| (id, entry.handle))
+            .collect();
+        for (id, handle) in handles {
+            if active_window_id == Some(handle.window_id()) {
+                self.0.last_placement_window.set(Some(id));
+            }
+            if let Ok(Some(captured)) = handle.update(cx, |_, window, cx| {
+                SavedWindowPlacement::capture(window, cx)
+            }) && let Some(entry) = self.0.entries.borrow_mut().get_mut(&id)
+            {
+                entry.last_placement = Some(captured);
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -645,11 +872,18 @@ impl DesktopWindows {
             })
     }
 
-    fn close(&self, id: Uuid, cx: &mut App) -> bool {
+    fn close(&self, id: Uuid, window: &Window, cx: &mut App) -> bool {
         if self.0.quitting.get() {
             return self.0.ready_to_quit.get();
         }
+        let captured = SavedWindowPlacement::capture(window, cx);
         if !cfg!(target_os = "macos") && self.0.entries.borrow().len() == 1 {
+            if let Some(placement) = captured
+                && let Some(entry) = self.0.entries.borrow_mut().get_mut(&id)
+            {
+                entry.last_placement = Some(placement);
+                self.0.last_placement_window.set(Some(id));
+            }
             // X11 invokes this callback while borrowing its platform state.
             let windows = self.clone();
             cx.spawn(async move |cx| {
@@ -661,12 +895,14 @@ impl DesktopWindows {
         let Some(mut entry) = self.0.entries.borrow_mut().remove(&id) else {
             return true;
         };
+        entry.placement_save_task = None;
+        let last_placement = captured.or_else(|| entry.last_placement.take());
         self.clear_window_active_host(entry.handle.window_id());
         let storage = self.0.storage.clone();
         let state = entry.state.take();
         let closing = entry.lifetime.start_shutdown(move || {
             if let Some(state) = state
-                && let Err(error) = storage.close(state)
+                && let Err(error) = storage.close(state, last_placement)
             {
                 eprintln!("Could not remove closed Desktop window: {error:#}");
             }
@@ -678,6 +914,10 @@ impl DesktopWindows {
     }
 
     pub fn quit(&self, cx: &mut App) {
+        if self.0.quitting.get() {
+            return;
+        }
+        self.snapshot_live_placements(cx);
         if self.0.quitting.replace(true) {
             return;
         }
@@ -762,7 +1002,7 @@ impl DesktopWindows {
             .find(|(_, entry)| entry.handle.window_id() == handle.window_id())
             .map(|(id, _)| *id);
         if let Some(id) = id
-            && self.close(id, cx)
+            && self.close(id, window, cx)
         {
             window.remove_window();
         }
@@ -1304,6 +1544,36 @@ impl DesktopWindows {
             }
         }
         pending.extend(self.0.closing.borrow().clone());
+        let mut placement_entries = Vec::new();
+        let mut last_placement = None;
+        let preferred_last_id = self.0.last_placement_window.get();
+        {
+            let mut entries = self.0.entries.borrow_mut();
+            for (&id, entry) in entries.iter_mut() {
+                entry.placement_save_task = None;
+                let Some(placement) = entry.last_placement.clone() else {
+                    continue;
+                };
+                if preferred_last_id == Some(id) || last_placement.is_none() {
+                    last_placement = Some(placement.clone());
+                }
+                let already_saved = entry
+                    .last_saved_placement
+                    .as_ref()
+                    .is_some_and(|saved| saved.approx_eq(&placement));
+                if !already_saved {
+                    entry.last_saved_placement = Some(placement.clone());
+                    placement_entries.push((entry.window_dir.clone(), placement));
+                }
+            }
+        }
+        if let Some(flushed) = self
+            .0
+            .storage
+            .flush_placements(placement_entries, last_placement)
+        {
+            pending.push(flushed);
+        }
         pending.extend(
             self.0
                 .entries

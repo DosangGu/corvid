@@ -491,8 +491,11 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
              ),
              desktop)
 
-    print("CHECK Quit & relaunch shell continuity", flush=True)
+    print("CHECK Quit & relaunch shell continuity and window placement restore", flush=True)
     wait_for_saved_windows(1)
+    ui.set_window_rect(window, 36, 28, 940, 640)
+    time.sleep(0.25)
+    saved_rect = ui.window_rect(window)
     ui.run_command(window, "Quit Corvid Desktop")
     try:
         assert desktop.wait(timeout=30) == 0, "Windows Desktop failed while quitting"
@@ -502,9 +505,22 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
             f"titles={ui.window_titles(desktop.pid)!r}, fg={ui.foreground_pid()!r}"
         ) from exc
     wait_for_saved_windows(1)
+    saved_ids = json.loads(manifest.read_text(encoding="utf-8"))["windows"]
+    window_placement_path = state / "desktop-view" / "windows" / saved_ids[0] / "placement.json"
+    last_placement_path = state / "desktop-view" / "last-placement.json"
+    assert window_placement_path.is_file(), f"missing per-window placement file: {window_placement_path}"
+    assert last_placement_path.is_file(), f"missing last-placement file: {last_placement_path}"
+    saved_placement = json.loads(window_placement_path.read_text(encoding="utf-8"))
+    assert saved_placement["schema_version"] == 1
+    assert saved_placement["mode"] == "windowed"
 
     app2 = processes.enter_context(running([desktop_bin, "--state-dir", state], env, root, log))
     window2 = wait_for("restored Desktop window", lambda: ui.window(app2.pid), app2)
+    restored_rect = ui.window_rect(window2)
+    for axis, (actual, expected) in zip(("x", "y", "width", "height"), zip(restored_rect, saved_rect)):
+        assert abs(actual - expected) <= 24, (
+            f"restored window {axis} drifted: saved={saved_rect!r}, restored={restored_rect!r}"
+        )
     expect_pid("relaunch-1-pid", pid1, app=app2, win=window2)
     expect("relaunch-1", mark("relaunch-1"), "preserved", app=app2, win=window2, probe=True)
 

@@ -1,10 +1,10 @@
 use corvid_async::oneshot;
 use corvid_client::ControlEndpoint;
-use corvid_client::view_state::windows::WindowRegistry;
 use gpui::App;
 use uuid::Uuid;
 
 use super::DesktopWindows;
+use super::storage::load_last_placement;
 use crate::terminal::session::focus::{FocusReply, FocusRequest};
 
 impl DesktopWindows {
@@ -38,11 +38,19 @@ impl DesktopWindows {
                 request.result.finish();
                 return;
             }
-            let allocation = self.0.storage.request(WindowRegistry::create);
+            let allocation = self.0.storage.request(|registry| {
+                let state = registry.create()?;
+                let last_placement = load_last_placement(registry);
+                Ok((state, last_placement))
+            });
             let windows = self.clone();
             self.complete_open(allocation, cx, move |state, mut cx| async move {
                 let result = match state {
-                    Ok(state) => windows.open(state, None, true, &mut cx).await,
+                    Ok((state, last_placement)) => {
+                        let placement =
+                            cx.update(|cx| windows.new_window_placement(last_placement, cx));
+                        windows.open(state, None, true, placement, &mut cx).await
+                    }
                     Err(error) => Err(error),
                 };
                 if let Err(error) = result {

@@ -289,6 +289,10 @@ impl ViewStore {
         }
     }
 
+    pub fn directory(&self) -> &Path {
+        &self.path
+    }
+
     pub fn last(&self) -> Option<SavedView> {
         self.read()
             .and_then(|stored| stored.views.into_iter().next())
