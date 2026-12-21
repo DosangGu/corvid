@@ -723,11 +723,35 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
         wait_for_icon("Corvid Settings")
         key(picker, "alt+F4")
         wait_for_saved_windows(1)
+        def read_geometry(target):
+            output = subprocess.check_output(
+                ["xdotool", "getwindowgeometry", "--shell", target], text=True, timeout=5
+            )
+            return tuple(
+                int(re.search(rf"^{name}=(-?\d+)$", output, re.M)[1])
+                for name in ("X", "Y", "WIDTH", "HEIGHT")
+            )
+
+        subprocess.run(["xdotool", "windowmove", "--sync", window, "40", "40"], check=True, timeout=10)
+        subprocess.run(["xdotool", "windowsize", "--sync", window, "940", "640"], check=True, timeout=10)
+        time.sleep(0.25)
+        saved_geometry = read_geometry(window)
         key(window, "alt+F4")  # Closing the final terminal window preserves it.
         assert desktop.wait(timeout=15) == 0, "Desktop failed while closing its last window"
         wait_for_saved_windows(1)
+        saved_ids = json.loads(manifest.read_text())["windows"]
+        placement_file = root / "state/corvid/companion/desktop-view/windows" / saved_ids[0] / "placement.json"
+        last_placement_file = root / "state/corvid/companion/desktop-view/last-placement.json"
+        assert placement_file.is_file(), f"Desktop did not save window placement: {placement_file}"
+        assert last_placement_file.is_file(), f"Desktop did not save last placement: {last_placement_file}"
+        assert json.loads(placement_file.read_text())["schema_version"] == 1
         desktop = subprocess.Popen([str(root / "corvid-desktop")], env=environment, start_new_session=True)
         window = wait_for_icon("Corvid Desktop")
+        restored_geometry = read_geometry(window)
+        assert abs(restored_geometry[2] - saved_geometry[2]) <= 32, (saved_geometry, restored_geometry)
+        assert abs(restored_geometry[3] - saved_geometry[3]) <= 32, (saved_geometry, restored_geometry)
+        assert abs(restored_geometry[0] - saved_geometry[0]) <= 48, (saved_geometry, restored_geometry)
+        assert abs(restored_geometry[1] - saved_geometry[1]) <= 48, (saved_geometry, restored_geometry)
         wait_for_writer(current)
         final_marker = root / "final"
         write_marker(window, final_marker, f"printf %s \"$kept\" > {shlex.quote(str(final_marker))}")

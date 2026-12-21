@@ -231,7 +231,15 @@ or input routes. Up to 32 windows and 64 connection targets per window are retai
 The previous shared `desktop-view/view.json` is imported into the first window once
 and left intact. Per-window process locks prevent simultaneous launches from restoring
 the same window. An interrupted process leaves its windows available for the next launch.
-Window size, position, and monitor restoration remain deferred to #49.
+Each workspace window also persists its placement (windowed/maximized/fullscreen mode,
+normal bounds, and display identity) separately in
+`desktop-view/windows/<internal-id>/placement.json` alongside a fallback
+`desktop-view/last-placement.json` for newly opened windows (such as reopening after
+closing the last window on macOS). Before applying saved placement, Desktop validates
+the bounds against the current monitor layout—clamping into the matched display's visible
+work area, translating relative offsets if a monitor moved, and falling back to centered
+placement on the primary display when a previously used monitor is disconnected.
+Auxiliary Settings and Plugins windows remain centered.
 
 ![Desktop's New window and Quit menu](../images/desktop-window-menu.png)
 

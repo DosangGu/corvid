@@ -41,9 +41,19 @@ pub struct WindowState {
     _lease: Lease,
 }
 
+impl WindowState {
+    pub fn directory(&self) -> &Path {
+        self.store.directory()
+    }
+}
+
 impl WindowRegistry {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.path
     }
 
     pub fn restore(&self) -> Result<Vec<WindowState>> {

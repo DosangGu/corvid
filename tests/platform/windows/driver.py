@@ -38,6 +38,8 @@ user.EnumWindows.argtypes = [window_callback, W.LPARAM]
 user.GetWindowThreadProcessId.argtypes = [W.HWND, W.LPDWORD]
 user.GetWindowTextW.argtypes = [W.HWND, W.LPWSTR, W.INT]
 user.GetWindowRect.argtypes = [W.HWND, POINTER(RECT)]
+user.MoveWindow.argtypes = [W.HWND, W.INT, W.INT, W.INT, W.INT, W.BOOL]
+user.MoveWindow.restype = W.BOOL
 user.SetCursorPos.argtypes = [W.INT, W.INT]
 user.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
 user.PostMessageW.restype = W.BOOL
@@ -267,6 +269,16 @@ class Desktop:
         if not user.GetWindowRect(window, byref(rect)):
             raise WinError()
         return rect.right - rect.left, rect.bottom - rect.top
+
+    def window_rect(self, window):
+        rect = RECT()
+        if not user.GetWindowRect(window, byref(rect)):
+            raise WinError()
+        return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+
+    def set_window_rect(self, window, x, y, width, height):
+        if not user.MoveWindow(window, int(x), int(y), int(width), int(height), True):
+            raise WinError()
 
     def window_pid(self, window):
         owner = W.DWORD()
