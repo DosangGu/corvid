@@ -569,6 +569,40 @@ impl Terminal {
         Ok(CompressionActivity(value))
     }
 
+    /// Query memory usage statistics for both primary and alternate screens.
+    ///
+    /// This never decompresses scrollback pages, but it inspects every page in
+    /// the page list, so callers should avoid querying it on every write.
+    pub fn memory_usage(&self) -> Result<MemoryUsage> {
+        let mut raw = ffi::TerminalMemoryUsage {
+            size: std::mem::size_of::<ffi::TerminalMemoryUsage>(),
+            ..Default::default()
+        };
+        let result = unsafe {
+            ffi::ghostty_terminal_get(
+                self.inner.as_ptr(),
+                ffi::TerminalData::MEMORY_USAGE,
+                (&raw mut raw).cast(),
+            )
+        };
+        from_result(result)?;
+        Ok(MemoryUsage {
+            compression_supported: raw.compression_supported,
+            primary_pages: raw.primary_pages,
+            primary_virtual_bytes: raw.primary_virtual_bytes,
+            primary_resident_bytes: raw.primary_resident_bytes,
+            primary_compressed_pages: raw.primary_compressed_pages,
+            primary_compressed_bytes: raw.primary_compressed_bytes,
+            primary_image_bytes: raw.primary_image_bytes,
+            alternate_pages: raw.alternate_pages,
+            alternate_virtual_bytes: raw.alternate_virtual_bytes,
+            alternate_resident_bytes: raw.alternate_resident_bytes,
+            alternate_compressed_pages: raw.alternate_compressed_pages,
+            alternate_compressed_bytes: raw.alternate_compressed_bytes,
+            alternate_image_bytes: raw.alternate_image_bytes,
+        })
+    }
+
     pub(crate) fn get<T>(&self, tag: ffi::TerminalData::Type) -> Result<T> {
         let mut value = MaybeUninit::<T>::zeroed();
         let result = unsafe {
@@ -2161,3 +2195,37 @@ pub enum CompressionResult {
 /// The token is opaque and only equality comparisons are meaningful.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompressionActivity(u64);
+
+/// Memory usage snapshot reported by `libghostty-vt` for a terminal.
+///
+/// Values are reported separately for the primary and alternate screens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUsage {
+    /// Whether compressing scrollback can reclaim physical memory on this target.
+    pub compression_supported: bool,
+    /// Number of pages in the primary screen, including compressed pages.
+    pub primary_pages: u64,
+    /// Bytes of virtual address space reserved for the primary screen's pages.
+    pub primary_virtual_bytes: u64,
+    /// Bytes of physical memory used by the primary screen's pages (counting
+    /// compressed pages at their compressed size).
+    pub primary_resident_bytes: u64,
+    /// Number of compressed pages in the primary screen.
+    pub primary_compressed_pages: u64,
+    /// Bytes of compressed data held for the primary screen's compressed pages.
+    pub primary_compressed_bytes: u64,
+    /// Bytes of Kitty graphics image data stored for the primary screen.
+    pub primary_image_bytes: u64,
+    /// Number of pages in the alternate screen, including compressed pages.
+    pub alternate_pages: u64,
+    /// Bytes of virtual address space reserved for the alternate screen's pages.
+    pub alternate_virtual_bytes: u64,
+    /// Bytes of physical memory used by the alternate screen's pages.
+    pub alternate_resident_bytes: u64,
+    /// Number of compressed pages in the alternate screen.
+    pub alternate_compressed_pages: u64,
+    /// Bytes of compressed data held for the alternate screen's compressed pages.
+    pub alternate_compressed_bytes: u64,
+    /// Bytes of Kitty graphics image data stored for the alternate screen.
+    pub alternate_image_bytes: u64,
+}

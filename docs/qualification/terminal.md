@@ -106,14 +106,18 @@ after all sessions retain scrollback. Unix CPU time covers the complete child
 process and is rounded at the OS clock resolution. These synthetic cases do
 not include PTY scheduling, clients, or external agent workloads.
 
-### Idle scrollback on Linux
+### Idle scrollback compression
 
-The libghostty worker compresses cold scrollback after two seconds without
-terminal output, resize, or a history read. While input and output are idle,
-it allows at most one incremental step every 250 ms. It resumes after the
-library reports new compressible activity. The same worker owns parsing,
-rendering, history, and compression. Unsupported kernels and compression
-errors leave the normal bounded scrollback in use for that terminal.
+On 64-bit Linux (`MADV_DONTNEED`), macOS (`MADV_FREE_REUSABLE` /
+`MADV_FREE_REUSE`), and Windows (`DiscardVirtualMemory`), `libghostty-vt`
+reclaims physical pages behind compressed cold scrollback while keeping their
+virtual mappings. Both the daemon terminal worker/host and Desktop Direct mode
+compress cold scrollback after two seconds without terminal output, resize, or
+a history read, allowing at most one incremental step every 250 ms while idle
+and stopping wakeups until new compressible activity occurs. The owner thread
+or task handles parsing, rendering, history, and compression. Unsupported
+targets and compression errors leave the normal bounded scrollback in use for
+that terminal.
 
 ### Kitty graphics qualification and proposed client transport
 

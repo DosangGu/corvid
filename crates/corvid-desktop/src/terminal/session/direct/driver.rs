@@ -621,6 +621,24 @@ async fn run(
                 std::future::pending::<()>().await;
             }
         };
+        let compress_deadline = deferred_event
+            .is_none()
+            .then(|| {
+                workspace
+                    .panes
+                    .values()
+                    .filter_map(|pane| pane.screen.next_compression_deadline())
+                    .min()
+            })
+            .flatten();
+        let compress_sleep = async {
+            if let Some(deadline) = compress_deadline {
+                let delay = deadline.saturating_duration_since(std::time::Instant::now());
+                corvid_async::time::sleep(delay).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         let next_pty_event = async {
             if let Some(ev) = deferred_event.take() {
                 Some(ev)
@@ -667,6 +685,12 @@ async fn run(
                     .is_some_and(|pane| !pane.screen.is_render_held(std::time::Instant::now()))
                 {
                     workspace.publish_active_screen(shared);
+                }
+            },
+            _ = compress_sleep => {
+                let now = std::time::Instant::now();
+                for pane in workspace.panes.values_mut() {
+                    pane.screen.compress_idle(now);
                 }
             },
             event = next_pty_event => match event {
