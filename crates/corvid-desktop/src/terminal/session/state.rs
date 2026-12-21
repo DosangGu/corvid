@@ -773,7 +773,7 @@ pub(super) enum Action {
     ),
     Close(CloseView),
     RestartTerminal(ViewSelection),
-    FocusAgent(FocusRequest),
+    FocusTerminal(FocusRequest),
     CommitNavigation,
     UpgradeDaemon,
 }

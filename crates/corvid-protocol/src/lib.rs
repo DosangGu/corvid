@@ -21,12 +21,9 @@ pub use framing::{
     CONTROL_LIMIT, FRAME_PREAMBLE, Frame, FrameError, FrameRole, RENDER_LIMIT, RenderFrame,
     decode_envelope,
 };
-pub use schema::controller;
 pub use schema::extension;
 pub use schema::upgrade;
-pub use terminal::{
-    dnd, execution_context, history, program_status, reported_directory, user_vars,
-};
+pub use terminal::{dnd, execution_context, history, reported_directory, user_vars};
 #[cfg(all(
     feature = "compio",
     any(target_os = "linux", target_os = "macos", windows)

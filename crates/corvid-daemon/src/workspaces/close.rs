@@ -312,9 +312,8 @@ impl Registry {
         &mut self,
         removed: &[Location],
         projections: &mut Vec<Projection>,
-    ) -> bool {
+    ) {
         let panes: HashSet<Uuid> = removed.iter().map(|location| location.pane).collect();
-        let mut any_retired = false;
         let mut titles_changed = false;
         for pane in &panes {
             self.pane_claims.remove(pane);
@@ -337,7 +336,7 @@ impl Registry {
             if !panes.contains(&location.pane) {
                 return true;
             }
-            any_retired |= self.attention.retire_terminal(*id);
+            self.terminal_observations.remove(id);
             self.terminal_hosts.remove(id);
             self.terminal_exits.remove(id);
             projections.push((Group::Terminal(*id), Vec::new()));
@@ -366,7 +365,6 @@ impl Registry {
                 }
             }
         }
-        any_retired
     }
 
     pub(super) fn close_pending_exit_panes(&mut self, client: Uuid) {
@@ -380,7 +378,6 @@ impl Registry {
         }
         let mut layout = self.metadata.layout();
         let mut projections = Vec::new();
-        let mut any_retired = false;
         let mut changed = false;
         for location in pending {
             self.pending_exit_closes.remove(&location.pane);
@@ -394,13 +391,9 @@ impl Registry {
                 continue;
             }
             if let Ok(removed) = Arc::make_mut(&mut layout).close(CloseTarget::Pane(location)) {
-                any_retired |= self.retire_closed_panes(&removed, &mut projections);
+                self.retire_closed_panes(&removed, &mut projections);
                 changed = true;
             }
-        }
-        if any_retired {
-            self.metadata
-                .publish_pending_input_panes(self.attention.pending_input_panes());
         }
         if changed {
             self.publish_layout(layout, projections);
@@ -417,10 +410,7 @@ impl Registry {
         next: Option<&super::View>,
     ) {
         let mut projections = Vec::new();
-        if self.retire_closed_panes(removed, &mut projections) {
-            self.metadata
-                .publish_pending_input_panes(self.attention.pending_input_panes());
-        }
+        self.retire_closed_panes(removed, &mut projections);
         if let Some(next) = next {
             self.set_view(next);
         } else if moved && let Some(entry) = self.clients.get_mut(&client) {

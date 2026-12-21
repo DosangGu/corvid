@@ -483,7 +483,7 @@ fn attach_workspace_macos_actions(
     .when(caps.restore_sessions, |root| {
         root.on_action(
             cx.listener(|view, _: &macos::RestoreWorkspaceSessions, window, cx| {
-                view.run_menu_action(title_bar::MenuAction::RestoreAgents, window, cx);
+                view.run_menu_action(title_bar::MenuAction::RestoreSessions, window, cx);
             }),
         )
     })

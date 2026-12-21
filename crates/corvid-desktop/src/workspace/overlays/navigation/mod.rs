@@ -425,7 +425,6 @@ mod tests {
                 }],
                 terminals: Vec::new(),
                 clients: Vec::new(),
-                attention: Vec::new(),
                 hub_snapshot: None,
             })),
             inventory_ready: true,

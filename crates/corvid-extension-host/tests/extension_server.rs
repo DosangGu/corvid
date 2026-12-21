@@ -11,10 +11,9 @@ use corvid_extension_host::server::{
 };
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    FocusDesktopTarget, InvokePluginAction, RegisterPlugin, ScmPrQueryRequest, ScmPrQueryResponse,
-    ServiceResponse, SessionRestoreMode, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
-    WorkspaceListDirRequest, WorkspaceListDirResponse, WorkspaceReadFileRequest,
-    WorkspaceReadFileResponse,
+    FocusDesktopTarget, InvokePluginAction, RegisterPlugin, ServiceResponse, SessionRestoreMode,
+    WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirRequest,
+    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
 use corvid_protocol::{
     CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
@@ -42,9 +41,7 @@ fn sample_agent_deck_json() -> &'static str {
         "permissions": [
             "read.hosts",
             "read.terminals",
-            "read.attention",
             "action.focus",
-            "action.ack_attention",
             "ui.settings",
             "ui.commands",
             "ui.surface"
@@ -1230,18 +1227,6 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
                 exit_code: 0,
             })
         }
-
-        fn scm_pr_query(
-            &self,
-            req: ScmPrQueryRequest,
-        ) -> Result<ScmPrQueryResponse, ProtocolFault> {
-            Ok(ScmPrQueryResponse {
-                stdout: req.op.into_bytes(),
-                stderr: Vec::new(),
-                exit_code: 0,
-                truncated: false,
-            })
-        }
     }
 
     let dir = tempdir().unwrap();
@@ -1264,7 +1249,7 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
             "kind": ["background-service"],
             "min_corvid_version": "0.15.0",
             "entrypoint": { "unix": "reviewer" },
-            "permissions": ["read.workspace_files", "read.workspace_git", "scm.pr.read"]
+            "permissions": ["read.workspace_files", "read.workspace_git"]
         }"#,
     )
     .unwrap();
@@ -1310,7 +1295,6 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
                 requested_permissions: vec![
                     "read.workspace_files".into(),
                     "read.workspace_git".into(),
-                    "scm.pr.read".into(),
                 ],
                 auth_token: Some(token_rev),
             }),
@@ -1372,48 +1356,6 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
     assert!(matches!(
         reader.next_envelope().await.unwrap().unwrap().body,
         Some(Body::WorkspaceGitQueryResponse(r)) if r.stdout == b"status"
-    ));
-
-    // Allowed scm.pr.read round-trip.
-    writer
-        .envelope(&session.envelope(
-            Some("pr-1".into()),
-            Body::ScmPrQueryRequest(ScmPrQueryRequest {
-                workspace_id: Uuid::new_v4().to_string(),
-                op: "list".into(),
-                pr_number: None,
-                args: Vec::new(),
-                body_text: None,
-                confirmed: false,
-                host_id: None,
-            }),
-        ))
-        .await
-        .unwrap();
-    assert!(matches!(
-        reader.next_envelope().await.unwrap().unwrap().body,
-        Some(Body::ScmPrQueryResponse(r)) if r.stdout == b"list"
-    ));
-
-    // Denied scm.pr.write without permission or confirmation.
-    writer
-        .envelope(&session.envelope(
-            Some("pr-write-denied".into()),
-            Body::ScmPrQueryRequest(ScmPrQueryRequest {
-                workspace_id: Uuid::new_v4().to_string(),
-                op: "review_comment".into(),
-                pr_number: Some(12),
-                args: Vec::new(),
-                body_text: Some("hi".into()),
-                confirmed: true,
-                host_id: None,
-            }),
-        ))
-        .await
-        .unwrap();
-    assert!(matches!(
-        reader.next_envelope().await.unwrap().unwrap().body,
-        Some(Body::Error(_))
     ));
 
     drop((writer, reader));
@@ -1529,7 +1471,7 @@ async fn token_auth_rejects_spoofed_or_missing_token_without_evicting_active_pee
 
 #[compio::test]
 async fn extension_server_proxies_hub_queries_with_manifest_permissions() {
-    use corvid_protocol::wire::{ListHubAttention, ListHubHosts};
+    use corvid_protocol::wire::{ListHubHosts, ListHubTerminals};
 
     #[derive(Default)]
     struct NoopActions;
@@ -1537,12 +1479,6 @@ async fn extension_server_proxies_hub_queries_with_manifest_permissions() {
         fn focus_terminal(
             &self,
             _target: corvid_hub::HubTerminalTarget,
-        ) -> std::result::Result<(), (String, String)> {
-            Ok(())
-        }
-        fn acknowledge_attention(
-            &self,
-            _key: corvid_hub::HubAttentionKey,
         ) -> std::result::Result<(), (String, String)> {
             Ok(())
         }
@@ -1636,11 +1572,11 @@ async fn extension_server_proxies_hub_queries_with_manifest_permissions() {
         Some(Body::HubHostList(r)) if r.hosts.len() == 1
     ));
 
-    // read.attention denied.
+    // read.terminals denied.
     writer
         .envelope(&session.envelope(
-            Some("attention".into()),
-            Body::ListHubAttention(ListHubAttention { host_id: None }),
+            Some("terminals".into()),
+            Body::ListHubTerminals(ListHubTerminals { host_id: None }),
         ))
         .await
         .unwrap();
@@ -1671,12 +1607,6 @@ async fn extension_server_enforces_read_terminals_and_redacts_user_vars_without_
         fn focus_terminal(
             &self,
             _target: corvid_hub::HubTerminalTarget,
-        ) -> std::result::Result<(), (String, String)> {
-            Ok(())
-        }
-        fn acknowledge_attention(
-            &self,
-            _key: corvid_hub::HubAttentionKey,
         ) -> std::result::Result<(), (String, String)> {
             Ok(())
         }
@@ -1739,7 +1669,6 @@ async fn extension_server_enforces_read_terminals_and_redacts_user_vars_without_
         HostSnapshot {
             epoch,
             sequence: 1,
-            attention: BTreeMap::new(),
             terminals: BTreeMap::from([(
                 term_key,
                 HubTerminalRecord {
@@ -1763,9 +1692,9 @@ async fn extension_server_enforces_read_terminals_and_redacts_user_vars_without_
                         key: "corvid_session_id".into(),
                         value: "secret-sess".into(),
                     }],
-                    program_observed_unix_ms: None,
-                    response_observed_unix_ms: None,
-                    response_pending: false,
+                    program_status_observed_unix_ms: None,
+                    last_input_unix_ms: None,
+                    last_notification: None,
                 },
             )]),
         },
@@ -2340,12 +2269,9 @@ async fn stops_extension_server_cleanly_with_connected_plugin() {
 async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() {
     use std::collections::BTreeMap;
 
-    use corvid_hub::{
-        HostSnapshot, HubAttentionKey, HubAttentionRecord, HubTerminalKey, HubTerminalRecord,
-    };
+    use corvid_hub::{HostSnapshot, HubTerminalKey, HubTerminalRecord};
     use corvid_protocol::wire::{
-        AttentionReason, CallService, HubAcknowledgeAttention, HubFocusTerminal, HubTopic,
-        LaunchPluginPane, ListHubAttention, ListHubHosts, ListHubTerminals,
+        CallService, HubFocusTerminal, HubTopic, LaunchPluginPane, ListHubHosts, ListHubTerminals,
         PluginLaunchTarget as WireLaunchTarget, RequestSessionRestore, SubscribeHubEvents,
     };
 
@@ -2355,12 +2281,6 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
         fn focus_terminal(
             &self,
             _target: corvid_hub::HubTerminalTarget,
-        ) -> std::result::Result<(), (String, String)> {
-            Ok(())
-        }
-        fn acknowledge_attention(
-            &self,
-            _key: corvid_hub::HubAttentionKey,
         ) -> std::result::Result<(), (String, String)> {
             Ok(())
         }
@@ -2430,18 +2350,6 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
                 exit_code: 0,
             })
         }
-
-        fn scm_pr_query(
-            &self,
-            _req: ScmPrQueryRequest,
-        ) -> std::result::Result<ScmPrQueryResponse, ProtocolFault> {
-            Ok(ScmPrQueryResponse {
-                stdout: b"ok".to_vec(),
-                stderr: Vec::new(),
-                exit_code: 0,
-                truncated: false,
-            })
-        }
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -2466,9 +2374,7 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
             "permissions": [
                 "read.hosts",
                 "read.terminals",
-                "read.attention",
                 "action.focus",
-                "action.ack_attention",
                 "action.launch_pane",
                 "action.restore_session",
                 "read.workspace_files",
@@ -2496,15 +2402,7 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
     let epoch_b = Uuid::new_v4();
     let term_a = Uuid::new_v4();
     let term_b = Uuid::new_v4();
-    let attn_a_id = Uuid::new_v4().to_string();
-    let attn_b_id = Uuid::new_v4().to_string();
-    let make_snapshot = |host: Uuid, epoch: Uuid, term: Uuid, attn_id: &str| {
-        let attn_key = HubAttentionKey {
-            host_id: host,
-            epoch,
-            terminal_id: term,
-            attention_id: attn_id.to_owned(),
-        };
+    let make_snapshot = |host: Uuid, epoch: Uuid, term: Uuid| {
         let term_key = HubTerminalKey {
             host_id: host,
             epoch,
@@ -2513,17 +2411,6 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
         HostSnapshot {
             epoch,
             sequence: 1,
-            attention: BTreeMap::from([(
-                attn_key.clone(),
-                HubAttentionRecord {
-                    key: attn_key,
-                    reason: AttentionReason::Input as i32,
-                    created_unix_ms: 100,
-                    app_id: None,
-                    session_title: None,
-                    acknowledged: false,
-                },
-            )]),
             terminals: BTreeMap::from([(
                 term_key,
                 HubTerminalRecord {
@@ -2538,9 +2425,9 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
                     reported_directory: None,
                     execution_context: None,
                     user_vars: Vec::new(),
-                    program_observed_unix_ms: None,
-                    response_observed_unix_ms: None,
-                    response_pending: false,
+                    program_status_observed_unix_ms: None,
+                    last_input_unix_ms: None,
+                    last_notification: None,
                 },
             )]),
         }
@@ -2548,12 +2435,12 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
     hub_handle.upsert_host_snapshot(
         host_a,
         "alpha".into(),
-        make_snapshot(host_a, epoch_a, term_a, &attn_a_id),
+        make_snapshot(host_a, epoch_a, term_a),
     );
     hub_handle.upsert_host_snapshot(
         host_b,
         "beta".into(),
-        make_snapshot(host_b, epoch_b, term_b, &attn_b_id),
+        make_snapshot(host_b, epoch_b, term_b),
     );
 
     let mut reg = ExtensionRegistry::from_discovered(discover_in_dirs(
@@ -2607,9 +2494,7 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
                 requested_permissions: vec![
                     "read.hosts".into(),
                     "read.terminals".into(),
-                    "read.attention".into(),
                     "action.focus".into(),
-                    "action.ack_attention".into(),
                     "action.launch_pane".into(),
                     "action.restore_session".into(),
                     "read.workspace_files".into(),
@@ -2659,8 +2544,8 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
 
     writer
         .envelope(&session.envelope(
-            Some("attn-denied".into()),
-            Body::ListHubAttention(ListHubAttention {
+            Some("terms-denied".into()),
+            Body::ListHubTerminals(ListHubTerminals {
                 host_id: Some(host_b.to_string()),
             }),
         ))
@@ -2679,25 +2564,6 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
                 host_id: host_b.to_string(),
                 epoch: epoch_b.to_string(),
                 terminal_id: term_b.to_string(),
-            }),
-        ))
-        .await
-        .unwrap();
-    assert!(matches!(
-        reader.next_envelope().await.unwrap().unwrap().body,
-        Some(Body::Error(e)) if e.code == "PermissionDenied"
-    ));
-
-    writer
-        .envelope(&session.envelope(
-            Some("hub-ack-denied".into()),
-            Body::HubAcknowledgeAttention(HubAcknowledgeAttention {
-                key: Some(corvid_protocol::wire::HubAttentionKey {
-                    host_id: host_b.to_string(),
-                    epoch: epoch_b.to_string(),
-                    terminal_id: term_b.to_string(),
-                    attention_id: attn_b_id.clone(),
-                }),
             }),
         ))
         .await

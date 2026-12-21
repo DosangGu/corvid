@@ -2,13 +2,12 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use corvid_async::mpsc;
-use corvid_client::{ControllerRequest, ControllerScope};
 use corvid_extension_host::{
     BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL, DiscoveredPlugin,
     ExtensionHostEvent, ExtensionRegistry, ExtensionServer, ExtensionServerHandle,
     PluginSupervisor, ReconcileMode, reconcile_registry_update, run_reconcile_loop,
 };
-use corvid_hub::{HubActionHandler, HubAttentionKey, HubHandle, HubServer, HubTerminalTarget};
+use corvid_hub::{HubActionHandler, HubHandle, HubServer, HubTerminalTarget};
 use gpui::{App, WindowId};
 use uuid::Uuid;
 
@@ -47,13 +46,8 @@ impl DesktopWindows {
         let ext_runtime_dir = corvid_protocol::paths::desktop_extension_runtime(None)?.prepare()?;
 
         let (focus_tx, mut focus_rx) = mpsc::channel::<(Uuid, Uuid, Uuid)>(8);
-        let (ack_tx, mut ack_rx) = mpsc::channel::<HubAttentionKey>(16);
         let host_router = self.0.host_router.clone();
-        let actions = std::sync::Arc::new(DesktopHubActions {
-            focus_tx,
-            ack_tx,
-            host_router: host_router.clone(),
-        });
+        let actions = std::sync::Arc::new(DesktopHubActions { focus_tx });
         let hub_id = Uuid::new_v4();
         let epoch = Uuid::new_v4();
         let (hub_server, hub_handle) =
@@ -266,63 +260,6 @@ impl DesktopWindows {
             }
         })
         .detach();
-
-        {
-            const MAX_INFLIGHT_ACKS: usize = 4;
-            let inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let bg = cx.background_executor().clone();
-            bg.spawn(async move {
-                while let Some(key) = ack_rx.recv().await {
-                    let Ok(attention) = Uuid::parse_str(&key.attention_id) else {
-                        continue;
-                    };
-                    let Some(endpoint) = host_router.endpoint_for_host(key.host_id) else {
-                        continue;
-                    };
-                    if inflight
-                        .try_update(
-                            std::sync::atomic::Ordering::AcqRel,
-                            std::sync::atomic::Ordering::Acquire,
-                            |n| (n < MAX_INFLIGHT_ACKS).then_some(n + 1),
-                        )
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    struct InflightGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-                    impl Drop for InflightGuard {
-                        fn drop(&mut self) {
-                            self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
-                        }
-                    }
-                    let inflight_guard = InflightGuard(std::sync::Arc::clone(&inflight));
-                    let terminal = key.terminal_id;
-                    let scope = ControllerScope {
-                        controller_id: Uuid::new_v4().to_string(),
-                        host_id: key.host_id.to_string(),
-                        server_epoch: key.epoch.to_string(),
-                    };
-                    if let Ok(runtime) = crate::terminal::session::session_runtime() {
-                        runtime.spawn_local(move || async move {
-                            let _guard = inflight_guard;
-                            let _ = corvid_async::time::timeout(
-                                corvid_protocol::COMMAND_TIMEOUT,
-                                endpoint.controller(
-                                    &scope,
-                                    Uuid::new_v4().to_string(),
-                                    ControllerRequest::Acknowledge {
-                                        terminal,
-                                        attention,
-                                    },
-                                ),
-                            )
-                            .await;
-                        });
-                    }
-                }
-            })
-            .detach();
-        }
 
         Ok(())
     }
@@ -587,7 +524,7 @@ impl DesktopWindows {
                             {
                                 return false;
                             }
-                            view.restore_agents_by_id(
+                            view.restore_sessions_by_id(
                                 &workspace_id,
                                 pane_id.as_deref(),
                                 Some(mode),
@@ -641,6 +578,7 @@ impl DesktopWindows {
                     &req.body,
                     req.sound,
                     target,
+                    cx,
                 );
             }
             ExtensionHostEvent::NotificationDismissRequested(req) => {
@@ -655,8 +593,6 @@ impl DesktopWindows {
 
 struct DesktopHubActions {
     focus_tx: mpsc::Sender<(Uuid, Uuid, Uuid)>,
-    ack_tx: mpsc::Sender<HubAttentionKey>,
-    host_router: HostRouter,
 }
 
 impl HubActionHandler for DesktopHubActions {
@@ -667,30 +603,6 @@ impl HubActionHandler for DesktopHubActions {
         self.focus_tx
             .try_send((target.host_id, target.epoch, target.terminal_id))
             .map_err(|_| ("Busy".to_owned(), "Desktop focus queue is full".to_owned()))
-    }
-
-    fn acknowledge_attention(
-        &self,
-        key: HubAttentionKey,
-    ) -> std::result::Result<(), (String, String)> {
-        if Uuid::parse_str(&key.attention_id).is_err() {
-            return Err((
-                "InvalidArgument".to_owned(),
-                "Invalid attention ID".to_owned(),
-            ));
-        }
-        if !self.host_router.contains_host(key.host_id) {
-            return Err((
-                "HostNotFound".to_owned(),
-                "Host is not connected".to_owned(),
-            ));
-        }
-        self.ack_tx.try_send(key).map_err(|_| {
-            (
-                "Busy".to_owned(),
-                "Desktop attention queue is full".to_owned(),
-            )
-        })
     }
 }
 
@@ -825,15 +737,6 @@ impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
         let endpoint = self.endpoint_for_workspace(&req.workspace_id, expected_host)?;
         self.run_on_endpoint(move || async move { endpoint.workspace_git_query(req).await })
     }
-
-    fn scm_pr_query(
-        &self,
-        req: corvid_protocol::wire::ScmPrQueryRequest,
-    ) -> Result<corvid_protocol::wire::ScmPrQueryResponse, corvid_protocol::ProtocolFault> {
-        let expected_host = Self::parse_expected_host(req.host_id.as_deref())?;
-        let endpoint = self.endpoint_for_workspace(&req.workspace_id, expected_host)?;
-        self.run_on_endpoint(move || async move { endpoint.scm_pr_query(req).await })
-    }
 }
 
 #[cfg(test)]
@@ -848,41 +751,27 @@ mod tests {
         let workspace_id = Uuid::new_v4();
         let tab_id = Uuid::new_v4();
         let pane_id = Uuid::new_v4();
-        let attention_id = Uuid::new_v4();
 
-        let entities = vec![
-            corvid_protocol::wire::SnapshotEntity {
-                body: Some(corvid_protocol::wire::snapshot_entity::Body::Terminal(
-                    corvid_protocol::wire::TerminalState {
-                        terminal_id: terminal_id.to_string(),
-                        location: Some(corvid_protocol::wire::ViewSelection {
-                            workspace_id: workspace_id.to_string(),
-                            tab_id: tab_id.to_string(),
-                            pane_id: pane_id.to_string(),
-                        }),
-                        program_status: Some(corvid_protocol::wire::ProgramStatus {
-                            phase: corvid_protocol::wire::ProgramPhase::Blocked as i32,
-                            app: "aider".into(),
-                            osc_7501: true,
-                            ..Default::default()
-                        }),
-                        program_observed_unix_ms: Some(1_000),
+        let entities = vec![corvid_protocol::wire::SnapshotEntity {
+            body: Some(corvid_protocol::wire::snapshot_entity::Body::Terminal(
+                corvid_protocol::wire::TerminalState {
+                    terminal_id: terminal_id.to_string(),
+                    location: Some(corvid_protocol::wire::ViewSelection {
+                        workspace_id: workspace_id.to_string(),
+                        tab_id: tab_id.to_string(),
+                        pane_id: pane_id.to_string(),
+                    }),
+                    program_status: Some(corvid_protocol::wire::ProgramStatus {
+                        phase: corvid_protocol::wire::ProgramPhase::Blocked as i32,
+                        app: "aider".into(),
+                        osc_7501: true,
                         ..Default::default()
-                    },
-                )),
-            },
-            corvid_protocol::wire::SnapshotEntity {
-                body: Some(corvid_protocol::wire::snapshot_entity::Body::Attention(
-                    corvid_protocol::wire::AttentionState {
-                        terminal_id: terminal_id.to_string(),
-                        attention_id: attention_id.to_string(),
-                        reason: corvid_protocol::wire::AttentionReason::Input as i32,
-                        created_unix_ms: 1_000,
-                        acknowledged_unix_ms: None,
-                    },
-                )),
-            },
-        ];
+                    }),
+                    program_status_observed_unix_ms: Some(1_000),
+                    ..Default::default()
+                },
+            )),
+        }];
 
         let snapshot =
             corvid_hub::extract_host_snapshot_from_entities(host_id, epoch, 0, &entities).unwrap();
@@ -896,10 +785,6 @@ mod tests {
                 .map(|status| status.app.as_str()),
             Some("aider")
         );
-        assert_eq!(terminal.program_observed_unix_ms, Some(1_000));
-        assert_eq!(snapshot.attention.len(), 1);
-        let attention = snapshot.attention.values().next().unwrap();
-        assert_eq!(attention.app_id.as_deref(), Some("aider"));
-        assert!(!attention.acknowledged);
+        assert_eq!(terminal.program_status_observed_unix_ms, Some(1_000));
     }
 }

@@ -1,10 +1,10 @@
 mod actions;
 mod chrome;
-mod deck_focus;
 mod host_watch;
 mod layout;
 mod lifetime;
 mod overlays;
+mod plugin_focus;
 mod plugins;
 mod session;
 

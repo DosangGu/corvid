@@ -6,7 +6,7 @@ use corvid_protocol::wire::{
     ClientList, ConnectionStatus, HostInfo, ListClients, ListWorkspaces, Ping, WorkspaceList,
 };
 
-use super::{ControlEndpoint, ControllerRequest, ControllerScope};
+use super::ControlEndpoint;
 
 pub async fn host(runtime: &Path) -> Result<HostInfo> {
     ControlEndpoint::Local(runtime.to_owned()).host().await
@@ -41,17 +41,6 @@ pub async fn clients(runtime: &Path) -> Result<ClientList> {
         Body::ClientList(clients) => Ok(clients),
         _ => bail!("unexpected response to ListClients"),
     }
-}
-
-pub async fn controller(
-    runtime: &Path,
-    scope: &ControllerScope,
-    request_id: String,
-    command: ControllerRequest,
-) -> Result<Body> {
-    ControlEndpoint::Local(runtime.to_owned())
-        .controller(scope, request_id, command)
-        .await
 }
 
 async fn request(runtime: &Path, request: Body, capability: &str) -> Result<Body> {

@@ -11,7 +11,7 @@ use corvid_hub::{
 
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    HubActionResult, HubAttentionList, HubEventBatch, HubHostList, HubTerminalList, HubTopic,
+    HubActionResult, HubEventBatch, HubHostList, HubTerminalList, HubTopic,
     PluginLaunchTarget as WirePluginLaunchTarget, PluginStorageResult, Pong, ServiceCallRequest,
     ServiceEventBatch, ServiceEventItem, ServiceProviderChanged, ServiceRegistered,
     SessionRestoreMode,
@@ -381,44 +381,6 @@ pub(super) async fn handle_rpc(
                         .workspace_git_query(req)
                         .map(Body::WorkspaceGitQueryResponse)
                 },
-            )
-        }
-        Body::ScmPrQueryRequest(req) => {
-            let is_write = req.op == "review_comment";
-            // `scm.pr.write` is granted at plugin install/enable time; `req.confirmed`
-            // is a plugin-side safety latch rather than an interactive host UI prompt.
-            if is_write && !req.confirmed {
-                return Some(Body::Error(
-                    ProtocolFault::new(
-                        "PermissionDenied",
-                        "scm.pr write operation requires explicit confirmation",
-                    )
-                    .into_wire(),
-                ));
-            }
-            let perm = if is_write {
-                PluginPermission::ScmPrWrite
-            } else {
-                PluginPermission::ScmPrRead
-            };
-            let mediator = match resolve_workspace_mediator(
-                handle,
-                plugin_id,
-                granted,
-                perm,
-                &req.workspace_id,
-                req.host_id.as_deref(),
-            ) {
-                Ok(mediator) => mediator,
-                Err(fault) => return Some(Body::Error(fault.into_wire())),
-            };
-            spawn_async_rpc(
-                handle,
-                plugin_id,
-                reply_tx,
-                request_id,
-                "corvid-workspace-mediator",
-                move || mediator.scm_pr_query(req).map(Body::ScmPrQueryResponse),
             )
         }
         Body::RegisterService(reg) => {
@@ -1307,51 +1269,6 @@ pub(super) async fn handle_rpc(
                 .collect();
             Some(Body::HubHostList(HubHostList { hosts }))
         }
-        Body::ListHubAttention(query) => {
-            let Some((hub, _, allowed_hosts)) =
-                authorize_hub_scoped(handle, plugin_id, granted, PluginPermission::ReadAttention)
-            else {
-                return Some(Body::Error(
-                    ProtocolFault::new(
-                        "PermissionDenied",
-                        "plugin lacks read.attention permission",
-                    )
-                    .into_wire(),
-                ));
-            };
-            let filter = match query.host_id.as_deref() {
-                Some(raw) => match Uuid::parse_str(raw) {
-                    Ok(id) => {
-                        if !host_allowed(&allowed_hosts, id) {
-                            return Some(Body::Error(
-                                ProtocolFault::new(
-                                    "PermissionDenied",
-                                    &format!(
-                                        "plugin '{plugin_id}' is not authorized for host '{id}'"
-                                    ),
-                                )
-                                .into_wire(),
-                            ));
-                        }
-                        Some(id)
-                    }
-                    Err(_) => {
-                        return Some(Body::Error(
-                            ProtocolFault::new("InvalidArgument", "invalid host_id").into_wire(),
-                        ));
-                    }
-                },
-                None => None,
-            };
-            let raw_attention: Vec<_> = hub
-                .attention(filter)
-                .iter()
-                .filter(|item| host_allowed(&allowed_hosts, item.key.host_id))
-                .map(hub_wire::attention_to_wire)
-                .collect();
-            let attention = hub_wire::budget_attention_list(raw_attention, 1024);
-            Some(Body::HubAttentionList(HubAttentionList { attention }))
-        }
         Body::ListHubTerminals(query) => {
             let Some((hub, _, allowed_hosts)) =
                 authorize_hub_scoped(handle, plugin_id, granted, PluginPermission::ReadTerminals)
@@ -1449,58 +1366,6 @@ pub(super) async fn handle_rpc(
             };
             Some(Body::HubActionResult(result))
         }
-        Body::HubAcknowledgeAttention(req) => {
-            let Some((_, actions, allowed_hosts)) = authorize_hub_scoped(
-                handle,
-                plugin_id,
-                granted,
-                PluginPermission::ActionAckAttention,
-            ) else {
-                return Some(Body::Error(
-                    ProtocolFault::new(
-                        "PermissionDenied",
-                        "plugin lacks action.ack_attention permission",
-                    )
-                    .into_wire(),
-                ));
-            };
-            let Some(key) = req
-                .key
-                .as_ref()
-                .and_then(|k| hub_wire::attention_key_from_wire(k).ok())
-            else {
-                return Some(Body::HubActionResult(HubActionResult {
-                    ok: false,
-                    error_code: Some("InvalidArgument".to_owned()),
-                    error_message: Some("invalid HubAttentionKey".to_owned()),
-                }));
-            };
-            if !host_allowed(&allowed_hosts, key.host_id) {
-                return Some(Body::Error(
-                    ProtocolFault::new(
-                        "PermissionDenied",
-                        &format!(
-                            "plugin '{plugin_id}' is not authorized for host '{}'",
-                            key.host_id
-                        ),
-                    )
-                    .into_wire(),
-                ));
-            }
-            let result = match actions.acknowledge_attention(key) {
-                Ok(()) => HubActionResult {
-                    ok: true,
-                    error_code: None,
-                    error_message: None,
-                },
-                Err((code, msg)) => HubActionResult {
-                    ok: false,
-                    error_code: Some(code),
-                    error_message: Some(msg),
-                },
-            };
-            Some(Body::HubActionResult(result))
-        }
         Body::SubscribeHubEvents(sub) => {
             let hub = {
                 let inner = handle.inner.lock().unwrap();
@@ -1517,9 +1382,6 @@ pub(super) async fn handle_rpc(
                 if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadHosts) {
                     allowed.push(HubTopic::Hosts as i32);
                 }
-                if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadAttention) {
-                    allowed.push(HubTopic::Attention as i32);
-                }
                 if has_hub_perm(handle, plugin_id, granted, PluginPermission::ReadTerminals) {
                     allowed.push(HubTopic::Terminals as i32);
                 }
@@ -1527,7 +1389,7 @@ pub(super) async fn handle_rpc(
                     return Some(Body::Error(
                         ProtocolFault::new(
                             "PermissionDenied",
-                            "plugin lacks read.hosts, read.attention, or read.terminals permission",
+                            "plugin lacks read.hosts or read.terminals permission",
                         )
                         .into_wire(),
                     ));
@@ -1537,7 +1399,6 @@ pub(super) async fn handle_rpc(
                 for &topic in &sub.topics {
                     let required = match HubTopic::try_from(topic) {
                         Ok(HubTopic::Hosts) => PluginPermission::ReadHosts,
-                        Ok(HubTopic::Attention) => PluginPermission::ReadAttention,
                         Ok(HubTopic::Terminals) => PluginPermission::ReadTerminals,
                         _ => {
                             return Some(Body::Error(
@@ -1662,8 +1523,6 @@ fn host_allowed(allowed_hosts: &Option<BTreeSet<Uuid>>, host_id: Uuid) -> bool {
 fn hub_event_host_id(event: &corvid_hub::HubEvent) -> Uuid {
     match event {
         corvid_hub::HubEvent::HostStateChanged(record) => record.host_id,
-        corvid_hub::HubEvent::AttentionAdded(record) => record.key.host_id,
-        corvid_hub::HubEvent::AttentionRemoved(key) => key.host_id,
         corvid_hub::HubEvent::TerminalUpserted(record) => record.key.host_id,
         corvid_hub::HubEvent::TerminalRemoved(key) => key.host_id,
     }

@@ -33,33 +33,25 @@ pub const MAX_SNAPSHOT_CHUNKS: u32 = 4096;
 
 pub use cache::{Snapshot, SnapshotAssembler, SynchronizedSnapshot};
 pub use project::{
-    ProjectedAttention, ProjectedLocation, ProjectedTerminal, SnapshotProjection, project_entities,
-    project_snapshot,
+    ProjectedLocation, ProjectedTerminal, SnapshotProjection, project_entities, project_snapshot,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EntityKey {
     pub kind: i32,
     pub id: String,
-    pub terminal_id: Option<String>,
 }
 
 impl EntityKey {
     pub fn from_entity(entity: &SnapshotEntity) -> Option<Self> {
-        let (kind, id, terminal_id) = match entity.body.as_ref()? {
-            Body::Workspace(item) => (EntityKind::Workspace, &item.workspace_id, None),
-            Body::Terminal(item) => (EntityKind::Terminal, &item.terminal_id, None),
-            Body::Client(item) => (EntityKind::Client, &item.client_id, None),
-            Body::Attention(item) => (
-                EntityKind::Attention,
-                &item.attention_id,
-                Some(&item.terminal_id),
-            ),
+        let (kind, id) = match entity.body.as_ref()? {
+            Body::Workspace(item) => (EntityKind::Workspace, &item.workspace_id),
+            Body::Terminal(item) => (EntityKind::Terminal, &item.terminal_id),
+            Body::Client(item) => (EntityKind::Client, &item.client_id),
         };
         Some(Self {
             kind: kind as i32,
             id: id.clone(),
-            terminal_id: terminal_id.cloned(),
         })
     }
 
@@ -67,7 +59,6 @@ impl EntityKey {
         Self {
             kind: reference.kind,
             id: reference.id.clone(),
-            terminal_id: reference.terminal_id.clone(),
         }
     }
 
@@ -75,7 +66,6 @@ impl EntityKey {
         EntityRef {
             kind: self.kind,
             id: self.id.clone(),
-            terminal_id: self.terminal_id.clone(),
         }
     }
 }

@@ -1,8 +1,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, ensure};
-use corvid_ai_agents::intelligence::{AgentBadge, ScoreRunInput, score_run_priority};
-use corvid_protocol::wire::{AttentionReason, ProgramStatus};
+use corvid_ai_agents::intelligence::{
+    AgentBadge, AttentionReason, ScoreRunInput, score_run_priority,
+};
+use corvid_protocol::wire::ProgramStatus;
 use uuid::Uuid;
 
 pub const MAX_SLOTS: u32 = 64;

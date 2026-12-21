@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use corvid_hub::{
-    HostConnectionState, HostSnapshot, HubActionHandler, HubAttentionKey, HubAttentionRecord,
-    HubClient, HubEvent, HubServer, HubTerminalKey, HubTerminalRecord, HubTerminalTarget,
+    HostConnectionState, HostSnapshot, HubActionHandler, HubClient, HubEvent, HubServer,
+    HubTerminalKey, HubTerminalRecord, HubTerminalTarget,
 };
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{HubTopic, ProgramResumeInfo, ProgramStatus};
@@ -12,7 +12,6 @@ use uuid::Uuid;
 #[derive(Default)]
 struct RecordingActions {
     focused: Mutex<Vec<HubTerminalTarget>>,
-    acked: Mutex<Vec<HubAttentionKey>>,
 }
 
 impl HubActionHandler for RecordingActions {
@@ -21,14 +20,6 @@ impl HubActionHandler for RecordingActions {
         target: HubTerminalTarget,
     ) -> std::result::Result<(), (String, String)> {
         self.focused.lock().unwrap().push(target);
-        Ok(())
-    }
-
-    fn acknowledge_attention(
-        &self,
-        key: HubAttentionKey,
-    ) -> std::result::Result<(), (String, String)> {
-        self.acked.lock().unwrap().push(key);
         Ok(())
     }
 }
@@ -59,9 +50,9 @@ fn sample_terminal(
         reported_directory: None,
         execution_context: None,
         user_vars: Vec::new(),
-        program_observed_unix_ms: Some(1234),
-        response_observed_unix_ms: None,
-        response_pending: false,
+        program_status_observed_unix_ms: Some(1234),
+        last_input_unix_ms: None,
+        last_notification: None,
     }
 }
 
@@ -86,20 +77,6 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
     let live_pane_a = Uuid::new_v4();
     let live_term_id = Uuid::new_v4();
     let live_term_a = sample_terminal(host_a, epoch_a, live_pane_a, live_term_id, "aider");
-    let att_key = HubAttentionKey {
-        host_id: host_a,
-        epoch: epoch_a,
-        terminal_id: live_term_id,
-        attention_id: "att-1".to_owned(),
-    };
-    let att_a = HubAttentionRecord {
-        key: att_key.clone(),
-        reason: 1,
-        created_unix_ms: 999,
-        app_id: Some("aider".to_owned()),
-        session_title: Some("Aider Session".to_owned()),
-        acknowledged: false,
-    };
     let term_pane = Uuid::new_v4();
     let term_key = HubTerminalKey {
         host_id: host_a,
@@ -124,9 +101,9 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
         reported_directory: None,
         execution_context: None,
         user_vars: Vec::new(),
-        program_observed_unix_ms: None,
-        response_observed_unix_ms: None,
-        response_pending: false,
+        program_status_observed_unix_ms: None,
+        last_input_unix_ms: None,
+        last_notification: None,
     };
     handle.upsert_host_snapshot(
         host_a,
@@ -134,7 +111,6 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
         HostSnapshot {
             epoch: epoch_a,
             sequence: 1,
-            attention: BTreeMap::from([(att_a.key.clone(), att_a.clone())]),
             terminals: BTreeMap::from([
                 (live_term_a.key, live_term_a.clone()),
                 (term_key, term_a.clone()),
@@ -144,7 +120,6 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
 
     let mut client = HubClient::connect(&runtime, "test-plugin").await.unwrap();
     assert_eq!(client.list_hosts().await.unwrap().len(), 1);
-    assert_eq!(client.list_attention(None).await.unwrap(), vec![att_a]);
     assert_eq!(client.list_terminals(Some(host_a)).await.unwrap().len(), 2);
 
     // Safe actions succeed and reach HubActionHandler.
@@ -156,9 +131,7 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
         })
         .await
         .unwrap();
-    client.acknowledge_attention(att_key.clone()).await.unwrap();
     assert_eq!(actions.focused.lock().unwrap().len(), 1);
-    assert_eq!(actions.acked.lock().unwrap().as_slice(), &[att_key]);
 
     // PTY input must be rejected on PeerRole::Hub.
     let err = client
@@ -172,13 +145,10 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
     // Subscribe on a second client with initial replay + live second-host event.
     let sub_client = HubClient::connect(&runtime, "sub-plugin").await.unwrap();
     let (initial, mut stream) = sub_client
-        .subscribe_events(
-            vec![HubTopic::Hosts, HubTopic::Attention, HubTopic::Terminals],
-            true,
-        )
+        .subscribe_events(vec![HubTopic::Hosts, HubTopic::Terminals], true)
         .await
         .unwrap();
-    assert_eq!(initial.len(), 4);
+    assert_eq!(initial.len(), 3);
     assert!(initial.iter().any(|ev| matches!(
         ev,
         HubEvent::TerminalUpserted(t) if t.key == term_key && !t.is_live
@@ -214,7 +184,6 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
         HostSnapshot {
             epoch: bulk_epoch,
             sequence: 1,
-            attention: BTreeMap::new(),
             terminals: bulk_terminals,
         },
     );

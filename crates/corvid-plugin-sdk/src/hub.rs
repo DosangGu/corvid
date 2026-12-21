@@ -1,16 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{
-    HubAcknowledgeAttention, ListHubAttention, ListHubHosts, ListHubTerminals, Ping,
-};
+use corvid_protocol::wire::{ListHubHosts, ListHubTerminals, Ping};
 use uuid::Uuid;
 
 use crate::error::SdkError;
-use crate::host::{decode_hub_attention, decode_hub_hosts, decode_hub_terminals, decode_unit};
-use crate::types::{
-    AttentionInfo, AttentionKey, HostInfo, HubEvent, HubTopic, TerminalInfo, TerminalTarget,
-};
+use crate::host::{decode_hub_hosts, decode_hub_terminals, decode_unit};
+use crate::types::{HostInfo, HubEvent, HubTopic, TerminalInfo, TerminalTarget};
 
 type ReplyTx<T> = async_channel::Sender<Result<T, SdkError>>;
 
@@ -131,28 +127,6 @@ impl HubClient {
             .await
     }
 
-    pub fn list_attention(&self, host_id: Option<Uuid>) -> Result<Vec<AttentionInfo>, SdkError> {
-        self.call_sync(
-            Body::ListHubAttention(ListHubAttention {
-                host_id: host_id.map(|id| id.to_string()),
-            }),
-            decode_hub_attention,
-        )
-    }
-
-    pub async fn list_attention_async(
-        &self,
-        host_id: Option<Uuid>,
-    ) -> Result<Vec<AttentionInfo>, SdkError> {
-        self.call_async(
-            Body::ListHubAttention(ListHubAttention {
-                host_id: host_id.map(|id| id.to_string()),
-            }),
-            decode_hub_attention,
-        )
-        .await
-    }
-
     pub fn list_terminals(&self, host_id: Option<Uuid>) -> Result<Vec<TerminalInfo>, SdkError> {
         self.call_sync(
             Body::ListHubTerminals(ListHubTerminals {
@@ -185,25 +159,6 @@ impl HubClient {
     pub async fn focus_terminal_async(&self, target: TerminalTarget) -> Result<(), SdkError> {
         self.call_async(
             Body::HubFocusTerminal(corvid_hub::wire::focus_terminal_to_wire(target.into())),
-            decode_unit,
-        )
-        .await
-    }
-
-    pub fn acknowledge_attention(&self, key: AttentionKey) -> Result<(), SdkError> {
-        self.call_sync(
-            Body::HubAcknowledgeAttention(HubAcknowledgeAttention {
-                key: Some(corvid_hub::wire::attention_key_to_wire(&key.into())),
-            }),
-            decode_unit,
-        )
-    }
-
-    pub async fn acknowledge_attention_async(&self, key: AttentionKey) -> Result<(), SdkError> {
-        self.call_async(
-            Body::HubAcknowledgeAttention(HubAcknowledgeAttention {
-                key: Some(corvid_hub::wire::attention_key_to_wire(&key.into())),
-            }),
             decode_unit,
         )
         .await

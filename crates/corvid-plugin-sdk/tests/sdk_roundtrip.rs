@@ -5,13 +5,12 @@ use corvid_extension_host::{
     ExtensionHostEvent, ExtensionRegistry, ExtensionServer, discover_in_dirs,
 };
 use corvid_hub::{
-    HostConnectionState, HostSnapshot, HubActionHandler, HubAttentionKey, HubAttentionRecord,
-    HubServer, HubTerminalKey, HubTerminalRecord, HubTerminalTarget,
+    HostConnectionState, HostSnapshot, HubActionHandler, HubServer, HubTerminalKey,
+    HubTerminalRecord, HubTerminalTarget,
 };
 use corvid_plugin_sdk::{
-    AttentionKey, AttentionReason, FocusTarget, HostClient, HostConnection, HostEvent, HubClient,
-    HubEvent, HubTopic, PluginNotification, PluginNotificationAction, PluginPermission, SdkError,
-    TerminalTarget,
+    FocusTarget, HostClient, HostConnection, HostEvent, HubClient, HubEvent, HubTopic,
+    PluginNotification, PluginNotificationAction, PluginPermission, SdkError, TerminalTarget,
 };
 use corvid_protocol::wire::ProgramResumeInfo;
 use uuid::Uuid;
@@ -19,7 +18,6 @@ use uuid::Uuid;
 #[derive(Default)]
 struct RecordingActions {
     focused: Mutex<Vec<HubTerminalTarget>>,
-    acked: Mutex<Vec<HubAttentionKey>>,
 }
 
 impl HubActionHandler for RecordingActions {
@@ -28,14 +26,6 @@ impl HubActionHandler for RecordingActions {
         target: HubTerminalTarget,
     ) -> std::result::Result<(), (String, String)> {
         self.focused.lock().unwrap().push(target);
-        Ok(())
-    }
-
-    fn acknowledge_attention(
-        &self,
-        key: HubAttentionKey,
-    ) -> std::result::Result<(), (String, String)> {
-        self.acked.lock().unwrap().push(key);
         Ok(())
     }
 }
@@ -63,9 +53,9 @@ fn sample_terminal(host_id: Uuid, epoch: Uuid, term_id: Uuid) -> HubTerminalReco
         reported_directory: None,
         execution_context: None,
         user_vars: Vec::new(),
-        program_observed_unix_ms: Some(1000),
-        response_observed_unix_ms: None,
-        response_pending: false,
+        program_status_observed_unix_ms: Some(1000),
+        last_input_unix_ms: None,
+        last_notification: None,
     }
 }
 
@@ -94,20 +84,6 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
     let host_id = Uuid::new_v4();
     let epoch = Uuid::new_v4();
     let term_id = Uuid::new_v4();
-    let att_key = HubAttentionKey {
-        host_id,
-        epoch,
-        terminal_id: term_id,
-        attention_id: "att-1".into(),
-    };
-    let att = HubAttentionRecord {
-        key: att_key.clone(),
-        reason: 1,
-        created_unix_ms: 2000,
-        app_id: Some("aider".into()),
-        session_title: Some("Aider".into()),
-        acknowledged: false,
-    };
     let term_record = sample_terminal(host_id, epoch, term_id);
     let term_pane = term_record.key.pane_id;
     handle.upsert_host_snapshot(
@@ -116,7 +92,6 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
         HostSnapshot {
             epoch,
             sequence: 1,
-            attention: BTreeMap::from([(att.key.clone(), att)]),
             terminals: BTreeMap::from([(term_record.key, term_record)]),
         },
     );
@@ -126,12 +101,9 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
 
     // Subscribe while continuing to issue RPCs on the same HubClient!
     let mut sub = client
-        .subscribe(
-            &[HubTopic::Hosts, HubTopic::Attention, HubTopic::Terminals],
-            true,
-        )
+        .subscribe(&[HubTopic::Hosts, HubTopic::Terminals], true)
         .unwrap();
-    assert_eq!(sub.initial_events().len(), 3);
+    assert_eq!(sub.initial_events().len(), 2);
     assert!(matches!(
         &sub.initial_events()[0],
         HubEvent::HostStateChanged(h) if h.connection == HostConnection::Ready
@@ -151,16 +123,11 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
     assert_eq!(terminals[0].key.pane_id, term_pane);
     assert_eq!(terminals[0].terminal_id, Some(term_id));
     assert!(!terminals[0].is_live);
-    assert_eq!(terminals[0].program_observed_unix_ms, Some(1000));
+    assert_eq!(terminals[0].program_status_observed_unix_ms, Some(1000));
     assert_eq!(
         terminals[0].program_resume.as_ref().unwrap().program,
         "claude"
     );
-
-    let attention = client.list_attention(None).unwrap();
-    assert_eq!(attention.len(), 1);
-    assert_eq!(attention[0].reason, AttentionReason::Input);
-    assert_eq!(attention[0].app_id.as_deref(), Some("aider"));
 
     client
         .focus_terminal(TerminalTarget {
@@ -169,16 +136,7 @@ fn hub_client_supports_sync_and_async_queries_concurrently_with_subscription() {
             terminal_id: term_id,
         })
         .unwrap();
-    client
-        .acknowledge_attention(AttentionKey {
-            host_id,
-            epoch,
-            terminal_id: term_id,
-            attention_id: "att-1".into(),
-        })
-        .unwrap();
     assert_eq!(actions.focused.lock().unwrap().len(), 1);
-    assert_eq!(actions.acked.lock().unwrap().len(), 1);
 
     // Runtime-agnostic async methods via compio::runtime::Runtime (same would work on tokio/smol/gpui).
     let host_b = Uuid::new_v4();
@@ -528,7 +486,6 @@ fn host_client_proxies_hub_queries_and_rpc_completes_while_events_backlog() {
         HostSnapshot {
             epoch,
             sequence: 1,
-            attention: BTreeMap::new(),
             terminals: BTreeMap::from([(term.key, term)]),
         },
     );
@@ -739,10 +696,10 @@ fn sdk_host_targeted_calls_forward_host_and_workspace_ids() {
     };
     use corvid_protocol::ProtocolFault;
     use corvid_protocol::wire::{
-        ScmPrQueryRequest as WireScmPrQueryRequest, ScmPrQueryResponse, ServiceResponse,
-        WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
-        WorkspaceListDirRequest as WireWorkspaceListDirRequest, WorkspaceListDirResponse,
-        WorkspaceReadFileRequest as WireWorkspaceReadFileRequest, WorkspaceReadFileResponse,
+        ServiceResponse, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
+        WorkspaceGitQueryResponse, WorkspaceListDirRequest as WireWorkspaceListDirRequest,
+        WorkspaceListDirResponse, WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
+        WorkspaceReadFileResponse,
     };
 
     struct RemoteHostMediator {
@@ -814,18 +771,6 @@ fn sdk_host_targeted_calls_forward_host_and_workspace_ids() {
                 exit_code: 0,
             })
         }
-
-        fn scm_pr_query(
-            &self,
-            req: WireScmPrQueryRequest,
-        ) -> Result<ScmPrQueryResponse, ProtocolFault> {
-            Ok(ScmPrQueryResponse {
-                stdout: req.host_id.unwrap_or_default().into_bytes(),
-                stderr: Vec::new(),
-                exit_code: 0,
-                truncated: false,
-            })
-        }
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -851,8 +796,7 @@ fn sdk_host_targeted_calls_forward_host_and_workspace_ids() {
                 "action.launch_pane",
                 "action.restore_session",
                 "read.workspace_files",
-                "read.workspace_git",
-                "scm.pr.read"
+                "read.workspace_git"
             ]
         }"#,
     )
@@ -888,7 +832,6 @@ fn sdk_host_targeted_calls_forward_host_and_workspace_ids() {
             PluginPermission::ActionRestoreSession,
             PluginPermission::ReadWorkspaceFiles,
             PluginPermission::ReadWorkspaceGit,
-            PluginPermission::ScmPrRead,
         ],
     )
     .unwrap();

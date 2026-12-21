@@ -1,20 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use corvid_protocol::ProtocolFault;
 use corvid_protocol::snapshot::{SynchronizedSnapshot, project_entities};
 use corvid_protocol::wire::SnapshotEntity;
 use uuid::Uuid;
 
-use crate::state::{
-    HubAttentionKey, HubAttentionRecord, HubTerminalKey, HubTerminalRecord, MAX_ATTENTION_PER_HOST,
-    MAX_TERMINALS_PER_HOST,
-};
+use crate::state::{HubTerminalKey, HubTerminalRecord, MAX_TERMINALS_PER_HOST};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostSnapshot {
     pub epoch: Uuid,
     pub sequence: u64,
-    pub attention: BTreeMap<HubAttentionKey, HubAttentionRecord>,
     pub terminals: BTreeMap<HubTerminalKey, HubTerminalRecord>,
 }
 
@@ -33,15 +29,9 @@ pub fn extract_host_snapshot_from_entities<'a>(
 ) -> Result<HostSnapshot, ProtocolFault> {
     let projected = project_entities(host_id, epoch, sequence, entities)?;
     let mut terminals = BTreeMap::new();
-    let mut live_terminal_ids = BTreeSet::new();
     for (pane_id, projected_terminal) in projected.terminals {
         if terminals.len() >= MAX_TERMINALS_PER_HOST {
             break;
-        }
-        if projected_terminal.is_live
-            && let Some(terminal_id) = projected_terminal.terminal_id
-        {
-            live_terminal_ids.insert(terminal_id);
         }
         let key = HubTerminalKey {
             host_id,
@@ -62,36 +52,9 @@ pub fn extract_host_snapshot_from_entities<'a>(
                 reported_directory: projected_terminal.reported_directory,
                 execution_context: projected_terminal.execution_context,
                 user_vars: projected_terminal.user_vars,
-                program_observed_unix_ms: projected_terminal.program_observed_unix_ms,
-                response_observed_unix_ms: projected_terminal.response_observed_unix_ms,
-                response_pending: projected_terminal.response_pending,
-            },
-        );
-    }
-
-    let mut attention = BTreeMap::new();
-    for alert in projected.attention {
-        if attention.len() >= MAX_ATTENTION_PER_HOST {
-            break;
-        }
-        if alert.acknowledged_unix_ms.is_some() || !live_terminal_ids.contains(&alert.terminal_id) {
-            continue;
-        }
-        let key = HubAttentionKey {
-            host_id,
-            epoch,
-            terminal_id: alert.terminal_id,
-            attention_id: alert.attention_id,
-        };
-        attention.insert(
-            key.clone(),
-            HubAttentionRecord {
-                key,
-                reason: alert.reason,
-                created_unix_ms: alert.created_unix_ms,
-                app_id: alert.app_id,
-                session_title: alert.session_title,
-                acknowledged: false,
+                program_status_observed_unix_ms: projected_terminal.program_status_observed_unix_ms,
+                last_input_unix_ms: projected_terminal.last_input_unix_ms,
+                last_notification: projected_terminal.last_notification,
             },
         );
     }
@@ -99,7 +62,6 @@ pub fn extract_host_snapshot_from_entities<'a>(
     Ok(HostSnapshot {
         epoch,
         sequence,
-        attention,
         terminals,
     })
 }
@@ -122,16 +84,15 @@ mod tests {
     use corvid_protocol::wire::layout_node_state::Body as NodeBody;
     use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
     use corvid_protocol::wire::{
-        AttentionReason, AttentionState, LayoutNodeState, ProgramPhase, ProgramStatus,
-        SnapshotBegin, SnapshotChunk, SnapshotEnd, SnapshotEntity, TabState, TerminalState,
-        ViewSelection, WatchReady, WorkspaceState,
+        LayoutNodeState, ProgramPhase, ProgramStatus, SnapshotBegin, SnapshotChunk, SnapshotEnd,
+        SnapshotEntity, TabState, TerminalState, ViewSelection, WatchReady, WorkspaceState,
     };
     use corvid_protocol::{PeerRole, accept_hello, hello};
 
     use super::*;
 
     #[test]
-    fn extracts_terminals_attention_titles_and_program_status_from_snapshot() {
+    fn extracts_terminals_titles_and_program_status_from_snapshot() {
         let host_id = Uuid::new_v4();
         let epoch = Uuid::new_v4();
         let ws_id = Uuid::new_v4();
@@ -187,28 +148,8 @@ mod tests {
                         osc_7501: true,
                         ..Default::default()
                     }),
-                    program_observed_unix_ms: Some(500),
-                    response_observed_unix_ms: None,
-                    response_pending: false,
+                    program_status_observed_unix_ms: Some(500),
                     ..Default::default()
-                })),
-            },
-            SnapshotEntity {
-                body: Some(EntityBody::Attention(AttentionState {
-                    terminal_id: term_id.to_string(),
-                    attention_id: "unseen".into(),
-                    reason: AttentionReason::Input as i32,
-                    created_unix_ms: 510,
-                    ..Default::default()
-                })),
-            },
-            SnapshotEntity {
-                body: Some(EntityBody::Attention(AttentionState {
-                    terminal_id: term_id.to_string(),
-                    attention_id: "acked".into(),
-                    reason: AttentionReason::Response as i32,
-                    created_unix_ms: 400,
-                    acknowledged_unix_ms: Some(450),
                 })),
             },
         ];
@@ -250,15 +191,10 @@ mod tests {
         let terminal = extracted.terminals.values().next().unwrap();
         assert_eq!(terminal.terminal_id, Some(term_id));
         assert_eq!(terminal.pane_title.as_deref(), Some("Custom Tab"));
-        assert_eq!(terminal.program_observed_unix_ms, Some(500));
+        assert_eq!(terminal.program_status_observed_unix_ms, Some(500));
         assert_eq!(
             terminal.program_status.as_ref().map(|s| s.app.as_str()),
             Some("aider")
         );
-        assert_eq!(extracted.attention.len(), 1);
-        let att = extracted.attention.values().next().unwrap();
-        assert_eq!(att.key.attention_id, "unseen");
-        assert_eq!(att.app_id.as_deref(), Some("aider"));
-        assert_eq!(att.session_title.as_deref(), Some("Custom Tab"));
     }
 }

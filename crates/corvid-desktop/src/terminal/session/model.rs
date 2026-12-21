@@ -33,11 +33,11 @@ pub enum Destination {
 
 #[derive(Clone)]
 pub enum AttachTarget {
-    Agent {
+    Terminal {
         endpoint: ControlEndpoint,
         run: super::focus::FocusRunKey,
     },
-    ResumeAgents {
+    RestoreSessions {
         view: ViewSelection,
         host_id: String,
         pane_only: bool,
@@ -239,7 +239,6 @@ pub struct Inventory {
     pub workspaces: Vec<WorkspaceState>,
     pub terminals: Vec<TerminalState>,
     pub clients: Vec<ClientState>,
-    pub attention: Vec<corvid_protocol::wire::AttentionState>,
     pub hub_snapshot: Option<corvid_hub::HostSnapshot>,
 }
 
@@ -253,9 +252,6 @@ impl Inventory {
                 }
                 Some(EntityBody::Terminal(terminal)) => inventory.terminals.push(terminal.clone()),
                 Some(EntityBody::Client(client)) => inventory.clients.push(client.clone()),
-                Some(EntityBody::Attention(attention)) => {
-                    inventory.attention.push(attention.clone());
-                }
                 _ => {}
             }
         }
@@ -422,7 +418,7 @@ pub enum WheelTarget {
     Cursor { application: bool },
 }
 
-pub struct DeckActivation {
+pub struct PluginFocusActivation {
     pub view_epoch: u64,
     pub revision: u64,
     pub reply: FocusReply,

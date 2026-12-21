@@ -7,10 +7,8 @@ use crate::runtime::platform::{FrameReader, FrameWriter, ReadHalf, Stream, Write
 use crate::server::incoming::Incoming;
 use crate::sync::metadata::{MetadataView, Recovery, SaveState};
 use crate::sync::snapshot::{self, LiveWatch};
-use crate::workspaces::{ControllerCommand, Workspaces};
+use crate::workspaces::Workspaces;
 use anyhow::{Context, Result};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_protocol::controller::ACK_CAPABILITY;
 use corvid_protocol::snapshot::{SNAPSHOT_CAPABILITY, WATCH_CAPABILITY};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
@@ -38,8 +36,6 @@ const CAPABILITIES: &[&str] = &[
     corvid_protocol::PROGRAM_RESUME_CAPABILITY,
     WORKSPACE_MEDIATION_CAPABILITY,
     REMOTE_SERVICE_BUS_CAPABILITY,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    ACK_CAPABILITY,
 ];
 
 #[derive(Clone, Copy)]
@@ -161,12 +157,6 @@ impl Control<'_> {
                     ),
                 }
             }
-            Ok(body @ Body::AcknowledgeAttention(_)) => {
-                match self.controller(&request, body).await {
-                    Ok(body) => body,
-                    Err(fault) => Body::Error(fault.into_wire()),
-                }
-            }
             Ok(Body::WorkspaceReadFileRequest(req)) => {
                 if !self.negotiated.mediation {
                     Body::Error(
@@ -248,33 +238,6 @@ impl Control<'_> {
                     .await
                 }
             }
-            Ok(Body::ScmPrQueryRequest(req)) => {
-                if !self.negotiated.mediation {
-                    Body::Error(
-                        ProtocolFault::new(
-                            "UnsupportedCapability",
-                            "workspace mediation was not negotiated",
-                        )
-                        .into_wire(),
-                    )
-                } else if let Err(fault) =
-                    validate_optional_host_id(req.host_id.as_deref(), &self.session.host_id)
-                {
-                    Body::Error(fault.into_wire())
-                } else {
-                    let req = req.clone();
-                    let metadata = self.metadata.clone();
-                    run_blocking_mediation(move || {
-                        let root = crate::workspaces::io::resolve_workspace_root(
-                            &metadata,
-                            &req.workspace_id,
-                        )?;
-                        crate::workspaces::scm_pr::query_scm_pr(&root, &req)
-                            .map(Body::ScmPrQueryResponse)
-                    })
-                    .await
-                }
-            }
             Ok(Body::CallService(call)) => {
                 if !self.negotiated.remote_service_bus {
                     Body::Error(
@@ -324,22 +287,6 @@ impl Control<'_> {
         let reply = self.session.envelope(request_id, body);
         timeout(COMMAND_TIMEOUT, self.writer.envelope(&reply)).await??;
         Ok(())
-    }
-
-    async fn controller(&self, request: &Envelope, body: &Body) -> Result<Body, ProtocolFault> {
-        let command = ControllerCommand::parse(&self.session, body)?;
-        let controller = self
-            .session
-            .controller_id
-            .as_deref()
-            .expect("control handshake has controller");
-        let id = request
-            .request_id
-            .as_deref()
-            .expect("validated request has ID");
-        self.workspaces
-            .controller_command(controller, id, command)
-            .await
     }
 
     async fn watch(mut self, reader: FrameReader<ReadHalf>, mut live: LiveWatch) -> Result<()> {

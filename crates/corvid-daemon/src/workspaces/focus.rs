@@ -5,8 +5,9 @@ use corvid_core::layout::Location;
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use uuid::Uuid;
 
-use super::controllers::no_client;
-use super::{Active, Registry, Reply, ReservedSwitch, Workspaces, open_pane, target_gone};
+use super::{
+    Active, Registry, Reply, ReservedSwitch, Workspaces, no_client, open_pane, target_gone,
+};
 use crate::terminal::InputMode;
 
 #[derive(Clone)]

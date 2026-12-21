@@ -301,9 +301,9 @@ impl DirectWorkspace {
                 user_vars: pane.screen.user_vars(),
                 host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                 host_outdated: false,
-                program_observed_unix_ms: None,
-                response_observed_unix_ms: None,
-                response_pending: false,
+                program_status_observed_unix_ms: None,
+                last_input_unix_ms: None,
+                last_notification: None,
                 exit_status: pane.exit_status.clone(),
             });
         }
@@ -315,7 +315,6 @@ impl DirectWorkspace {
             }],
             terminals,
             clients: Vec::new(),
-            attention: Vec::new(),
             hub_snapshot: None,
         })
     }
@@ -1009,7 +1008,7 @@ async fn run(
                             );
                             let _ = read.reply.send(result);
                         }
-                        Action::FocusAgent(request) => {
+                        Action::FocusTerminal(request) => {
                             request.result.finish();
                         }
                         Action::UpdateTerminalColors(colors) => {

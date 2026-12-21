@@ -14,7 +14,6 @@ pub use service::{
     UnavailableActions,
 };
 pub use state::{
-    HostConnectionState, HostRecord, HubAttentionKey, HubAttentionRecord, HubEvent, HubState,
-    HubTerminalKey, HubTerminalRecord, HubTerminalTarget, MAX_ATTENTION_PER_HOST, MAX_HOSTS,
-    MAX_TERMINALS_PER_HOST,
+    HostConnectionState, HostRecord, HubEvent, HubState, HubTerminalKey, HubTerminalRecord,
+    HubTerminalTarget, MAX_HOSTS, MAX_TERMINALS_PER_HOST,
 };

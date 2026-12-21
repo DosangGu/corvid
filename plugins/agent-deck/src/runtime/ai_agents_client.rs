@@ -6,20 +6,17 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use corvid_ai_agents::AI_AGENTS_SERVICE_ID;
 use corvid_ai_agents::intelligence::{
-    AgentKey, AgentSnapshot, PinAgentRequest, ResolveProviderRequest, ResolvedProviderMetadata,
-    TOPIC_AGENTS_UPDATED,
+    AcknowledgeAttentionRequest, AgentKey, AgentSnapshot, AttentionKey, PinAgentRequest,
+    ResolveProviderRequest, ResolvedProviderMetadata, TOPIC_AGENTS_UPDATED,
 };
 use corvid_async::watch;
-use corvid_plugin_sdk::{
-    AttentionKey, FocusTarget, HostClient, HostEvent, HostEventReceiver, PluginPermission,
-};
+use corvid_plugin_sdk::{FocusTarget, HostClient, HostEvent, HostEventReceiver, PluginPermission};
 
 use crate::app::signal::UiSignal;
 
 pub(crate) const AGENT_DECK_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::ServiceConsume,
     PluginPermission::ActionFocus,
-    PluginPermission::ActionAckAttention,
     PluginPermission::UiSettings,
     PluginPermission::UiCommands,
     PluginPermission::UiSurface,
@@ -125,7 +122,12 @@ impl AiAgentsBridge {
     }
 
     pub(crate) fn acknowledge_attention(&self, key: AttentionKey) -> Result<()> {
-        Ok(self.client()?.hub_acknowledge_attention(key)?)
+        let _: serde_json::Value = self.client()?.call_service_json(
+            AI_AGENTS_SERVICE_ID,
+            "acknowledge_attention",
+            &AcknowledgeAttentionRequest { key },
+        )?;
+        Ok(())
     }
 
     pub(crate) fn set_pinned(&self, key: AgentKey, pinned: bool) -> Result<bool> {
@@ -495,8 +497,8 @@ mod tests {
         ExtensionHostEvent, ExtensionRegistry, ExtensionServer, discover_in_dirs,
     };
     use corvid_hub::{
-        HostConnectionState, HostSnapshot, HubAttentionKey, HubAttentionRecord, HubServer,
-        HubTerminalKey, HubTerminalRecord, HubTerminalTarget, UnavailableActions,
+        HostConnectionState, HostSnapshot, HubServer, HubTerminalKey, HubTerminalRecord,
+        UnavailableActions,
     };
     use corvid_protocol::wire::{ProgramPhase, ProgramStatus};
     use uuid::Uuid;
@@ -582,22 +584,9 @@ mod tests {
             reported_directory: None,
             execution_context: None,
             user_vars: Vec::new(),
-            program_observed_unix_ms: Some(1_000_000),
-            response_observed_unix_ms: None,
-            response_pending: false,
-        };
-        let att_a = HubAttentionRecord {
-            key: HubAttentionKey {
-                host_id: host_a,
-                epoch: epoch_a,
-                terminal_id: term_a,
-                attention_id: "att-1".to_owned(),
-            },
-            reason: 1,
-            created_unix_ms: 1_000_000,
-            app_id: Some("aider".to_owned()),
-            session_title: Some("Aider".to_owned()),
-            acknowledged: false,
+            program_status_observed_unix_ms: Some(1_000_000),
+            last_input_unix_ms: None,
+            last_notification: None,
         };
         hub_handle.upsert_host_snapshot(
             host_a,
@@ -605,7 +594,6 @@ mod tests {
             HostSnapshot {
                 epoch: epoch_a,
                 sequence: 1,
-                attention: BTreeMap::from([(att_a.key.clone(), att_a)]),
                 terminals: BTreeMap::from([(term_a_key, rec_a)]),
             },
         );
@@ -678,7 +666,6 @@ mod tests {
             HostSnapshot {
                 epoch: epoch_b,
                 sequence: 1,
-                attention: BTreeMap::new(),
                 terminals: BTreeMap::from([(
                     term_b_key,
                     HubTerminalRecord {
@@ -698,9 +685,9 @@ mod tests {
                         reported_directory: None,
                         execution_context: None,
                         user_vars: Vec::new(),
-                        program_observed_unix_ms: Some(1_000_000),
-                        response_observed_unix_ms: None,
-                        response_pending: false,
+                        program_status_observed_unix_ms: Some(1_000_000),
+                        last_input_unix_ms: None,
+                        last_notification: None,
                     },
                 )]),
             },
@@ -883,28 +870,6 @@ mod tests {
         hub_thread.join().unwrap().unwrap();
     }
 
-    struct RecordingHubActions {
-        acked_tx: std::sync::mpsc::Sender<HubAttentionKey>,
-    }
-
-    impl corvid_hub::HubActionHandler for RecordingHubActions {
-        fn focus_terminal(
-            &self,
-            _target: HubTerminalTarget,
-        ) -> std::result::Result<(), (String, String)> {
-            Ok(())
-        }
-
-        fn acknowledge_attention(
-            &self,
-            key: HubAttentionKey,
-        ) -> std::result::Result<(), (String, String)> {
-            self.acked_tx
-                .send(key)
-                .map_err(|_| ("Internal".to_owned(), "channel closed".to_owned()))
-        }
-    }
-
     #[test]
     fn sdk_catalog_projects_snapshots_routes_focus_pins_acknowledges_and_honors_retire() {
         let dir = tempfile::tempdir().unwrap();
@@ -938,18 +903,10 @@ mod tests {
         )
         .unwrap();
 
-        let (acked_tx, acked_rx) = std::sync::mpsc::channel();
         let hub_id = Uuid::new_v4();
         let hub_epoch = Uuid::new_v4();
-        let (hub_server, hub_handle) = HubServer::new(
-            &hub_dir,
-            hub_id,
-            hub_epoch,
-            Arc::new(RecordingHubActions {
-                acked_tx: acked_tx.clone(),
-            }),
-        )
-        .unwrap();
+        let (hub_server, hub_handle) =
+            HubServer::new(&hub_dir, hub_id, hub_epoch, Arc::new(UnavailableActions)).unwrap();
         let (hub_stop_tx, hub_stop_rx) = async_channel::bounded(1);
         let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
         let hub_thread = std::thread::spawn(move || {
@@ -963,7 +920,6 @@ mod tests {
         let epoch_a = Uuid::new_v4();
         let term_a = Uuid::new_v4();
         let pane_a = Uuid::new_v4();
-        let att_uuid = Uuid::new_v4().to_string();
         let term_a_key = HubTerminalKey {
             host_id: host_a,
             epoch: epoch_a,
@@ -986,22 +942,9 @@ mod tests {
             reported_directory: None,
             execution_context: None,
             user_vars: Vec::new(),
-            program_observed_unix_ms: Some(1_000_000),
-            response_observed_unix_ms: None,
-            response_pending: false,
-        };
-        let att_a = HubAttentionRecord {
-            key: HubAttentionKey {
-                host_id: host_a,
-                epoch: epoch_a,
-                terminal_id: term_a,
-                attention_id: att_uuid.clone(),
-            },
-            reason: 1,
-            created_unix_ms: 1_000_000,
-            app_id: Some("aider".to_owned()),
-            session_title: Some("Aider SDK Session".to_owned()),
-            acknowledged: false,
+            program_status_observed_unix_ms: Some(1_000_000),
+            last_input_unix_ms: None,
+            last_notification: None,
         };
         hub_handle.upsert_host_snapshot(
             host_a,
@@ -1009,7 +952,6 @@ mod tests {
             HostSnapshot {
                 epoch: epoch_a,
                 sequence: 1,
-                attention: BTreeMap::from([(att_a.key.clone(), att_a)]),
                 terminals: BTreeMap::from([(term_a_key, rec_a)]),
             },
         );
@@ -1017,12 +959,7 @@ mod tests {
         let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
         let (ext_server, ext_handle, ext_events) =
             ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
-        ext_handle.set_hub(
-            hub_handle.clone(),
-            Arc::new(RecordingHubActions {
-                acked_tx: acked_tx.clone(),
-            }),
-        );
+        ext_handle.set_hub(hub_handle.clone(), Arc::new(UnavailableActions));
 
         let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
         let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
@@ -1151,7 +1088,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        // 4. Acknowledge via Catalog::submit routes to HubActionHandler::acknowledge_attention.
+        // 4. Acknowledge via Catalog::submit routes to ai.agents.v1 acknowledge_attention and clears unseen_attention.
         let ack_id = Uuid::new_v4();
         let attention_id = run.latest_unseen_attention_id.clone().unwrap();
         assert!(catalog.submit(
@@ -1162,13 +1099,25 @@ mod tests {
                 attention_id,
             },
         ));
-        let acked = acked_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("hub acknowledge_attention event");
-        assert_eq!(acked.host_id, host_a);
-        assert_eq!(acked.epoch, epoch_a);
-        assert_eq!(acked.terminal_id, term_a);
-        assert_eq!(acked.attention_id, att_uuid);
+        let ack_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if catalog
+                .views
+                .borrow()
+                .hosts
+                .get(&host_a)
+                .and_then(|h| h.pages.first())
+                .and_then(|s| s.data.slots[0].run.as_ref())
+                .is_some_and(|r| r.unseen_attention == 0)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < ack_deadline,
+                "timed out waiting for acknowledge_attention to clear unseen_attention"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
         // 5. invoke_or_queue_action("open_surface") triggers signal.take_presentation() == Open.
         let _ = signal.take_presentation();

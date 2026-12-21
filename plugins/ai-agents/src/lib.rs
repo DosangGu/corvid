@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use anyhow::Result;
 use corvid_plugin_sdk::{
-    HostClient, HostEvent, HostEventReceiver, HubTopic, PaneLaunchRequest, PaneLaunchTarget,
-    PluginPermission, ServiceCall,
+    FocusTarget, HostClient, HostEvent, HostEventReceiver, HubTopic, PaneLaunchRequest,
+    PaneLaunchTarget, PluginNotification, PluginNotificationAction, PluginPermission, ServiceCall,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::intelligence::{
-    AgentStateEngine, ClaimNotificationsRequest, ClaimNotificationsResponse, PinAgentRequest,
-    ResolveProviderRequest, ScoreRunsRequest, ScoreRunsResponse, TOPIC_AGENTS_UPDATED, now_unix_ms,
+    AcknowledgeAttentionRequest, AgentStateEngine, ClaimNotificationsRequest,
+    ClaimNotificationsResponse, PendingNotification, PinAgentRequest, ResolveProviderRequest,
+    ScoreRunsRequest, ScoreRunsResponse, TOPIC_AGENTS_UPDATED, now_unix_ms,
     resolve_provider_metadata, score_run_priority,
 };
 use crate::providers::ProviderCatalog;
@@ -45,14 +46,16 @@ pub const AI_SESSIONS_SERVICE_ID: &str = "ai.sessions.v1";
 
 pub const REQUIRED_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::ReadHosts,
-    PluginPermission::ReadAttention,
     PluginPermission::ReadTerminals,
     PluginPermission::ReadUserVars,
     PluginPermission::StoragePrivate,
     PluginPermission::ServiceProvide,
     PluginPermission::ActionLaunchPane,
     PluginPermission::UiCommands,
+    PluginPermission::UiNotifications,
 ];
+
+const NOTIFICATION_BURST_LIMIT: usize = 3;
 
 pub fn run_with_client(
     client: HostClient,
@@ -76,10 +79,7 @@ pub fn run_with_client(
     client.register_commands(&startup_catalog.launch_commands())?;
     let mut initial = None;
     for attempt in 0..3 {
-        match client.subscribe_hub_events(
-            &[HubTopic::Hosts, HubTopic::Attention, HubTopic::Terminals],
-            true,
-        ) {
+        match client.subscribe_hub_events(&[HubTopic::Hosts, HubTopic::Terminals], true) {
             Ok(events) => {
                 initial = Some(events);
                 break;
@@ -94,7 +94,8 @@ pub fn run_with_client(
         let catalog = load_catalog(providers_dir.as_deref());
         let dirty = {
             let mut guard = engine.lock().expect("agent state engine lock");
-            guard.apply_hub_events_with_catalog(&initial, &catalog, now_unix_ms() / 1000);
+            guard.apply_hub_events_with_catalog(&initial, &catalog, now_unix_ms());
+            guard.clear_pending_notifications();
             guard.take_saved_sessions_if_dirty()
         };
         persist_saved_sessions_if_dirty(&client, dirty);
@@ -123,16 +124,18 @@ pub fn run_with_client(
                 handle_service_call(&client, &engine, &catalog, &call)?;
             }
             HostEvent::HubEvents(batch) => {
-                let (snapshot, dirty) = {
+                let (snapshot, dirty, notifications, dismissals) = {
                     let catalog = load_catalog(providers_dir.as_deref());
+                    let now = now_unix_ms();
                     let mut guard = engine.lock().expect("agent state engine lock");
-                    let changed =
-                        guard.apply_hub_events_with_catalog(&batch, &catalog, now_unix_ms() / 1000);
+                    let changed = guard.apply_hub_events_with_catalog(&batch, &catalog, now);
+                    let (notifications, dismissals) = guard.take_notification_deltas(&catalog);
                     let dirty = guard.take_saved_sessions_if_dirty();
-                    let snapshot = changed.then(|| guard.snapshot(&catalog, now_unix_ms()));
-                    (snapshot, dirty)
+                    let snapshot = changed.then(|| guard.snapshot(&catalog, now));
+                    (snapshot, dirty, notifications, dismissals)
                 };
                 persist_saved_sessions_if_dirty(&client, dirty);
+                dispatch_notifications(&client, notifications, dismissals);
                 if let Some(snapshot) = snapshot {
                     let _ = client.publish_service_event_json(
                         AI_AGENTS_SERVICE_ID,
@@ -155,6 +158,44 @@ fn persist_saved_sessions_if_dirty(client: &HostClient, dirty: Option<Vec<u8>>) 
     };
     if let Err(err) = client.storage_set(sessions::SAVED_SESSIONS_STORAGE_KEY, &bytes) {
         eprintln!("corvid-ai-agents: failed to persist saved sessions: {err}");
+    }
+}
+
+fn dispatch_notifications(
+    client: &HostClient,
+    notifications: Vec<PendingNotification>,
+    dismissals: Vec<String>,
+) {
+    for id in dismissals {
+        let _ = client.dismiss_notification(&id);
+    }
+    if notifications.is_empty() {
+        return;
+    }
+    if notifications.len() > NOTIFICATION_BURST_LIMIT {
+        let count = notifications.len();
+        let _ = client.notify(PluginNotification {
+            id: Some(format!("summary-{}", uuid::Uuid::new_v4().simple())),
+            title: format!("{count} new agent notifications"),
+            body: "Open Corvid to review pending agent activity.".to_owned(),
+            sound: true,
+            action: None,
+        });
+        return;
+    }
+    for notif in notifications {
+        let _ = client.notify(PluginNotification {
+            id: Some(notif.id),
+            title: notif.title,
+            body: notif.body,
+            sound: true,
+            action: Some(PluginNotificationAction::FocusTerminal(FocusTarget {
+                host_id: notif.host_id,
+                remote_epoch: notif.epoch,
+                terminal_id: Some(notif.terminal_id),
+                pane_id: Some(notif.pane_id),
+            })),
+        });
     }
 }
 
@@ -225,6 +266,41 @@ fn handle_service_call(
                             let snapshot = changed.then(|| guard.snapshot(catalog, now_unix_ms()));
                             (changed, snapshot)
                         };
+                        if let Some(snapshot) = snapshot {
+                            let _ = client.publish_service_event_json(
+                                AI_AGENTS_SERVICE_ID,
+                                TOPIC_AGENTS_UPDATED,
+                                &snapshot,
+                            );
+                        }
+                        respond_json(
+                            client,
+                            &call.call_id,
+                            &serde_json::json!({ "changed": changed }),
+                        )
+                    }
+                    Err(err) => {
+                        client.respond_service_error(
+                            &call.call_id,
+                            "InvalidArgument",
+                            &format!("invalid request payload: {err}"),
+                        )?;
+                        Ok(())
+                    }
+                }
+            }
+            "acknowledge_attention" => {
+                match serde_json::from_slice::<AcknowledgeAttentionRequest>(&call.payload_json) {
+                    Ok(req) => {
+                        let (changed, snapshot) = {
+                            let mut guard = engine.lock().expect("agent state engine lock");
+                            let changed = guard.acknowledge_attention(&req.key);
+                            let snapshot = changed.then(|| guard.snapshot(catalog, now_unix_ms()));
+                            (changed, snapshot)
+                        };
+                        if changed {
+                            let _ = client.dismiss_notification(&req.key.attention_id);
+                        }
                         if let Some(snapshot) = snapshot {
                             let _ = client.publish_service_event_json(
                                 AI_AGENTS_SERVICE_ID,

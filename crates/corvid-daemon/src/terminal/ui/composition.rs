@@ -497,40 +497,14 @@ fn top_row(
             let mut title = corvid_core::layout::clean_title(&tab.label);
             let active = tab.id == location.tab;
             if let Some(display) = display {
-                let panes = || {
-                    display
-                        .layout
-                        .locations()
-                        .filter(|location| location.tab == tab.id)
-                };
-                let focused = active || Some(tab.id) == selected_tab;
-                let pending =
-                    panes().find(|location| display.pending_input_panes.contains(&location.pane));
-                let status = if let Some(pending) = pending {
-                    if focused {
-                        pane_status(display, pending.pane)
-                    } else {
-                        Some("Needs input".to_owned())
-                    }
-                } else {
-                    panes()
-                        .filter_map(|location| display.program_statuses.get(&location.pane))
-                        .max_by_key(|status| status.summary_priority())
-                        .map(|status| {
-                            if focused {
-                                status.detail()
-                            } else {
-                                status.summary()
-                            }
-                        })
-                        .or_else(|| {
-                            panes()
-                                .find_map(|location| display.exit_statuses.get(&location.pane))
-                                .map(corvid_protocol::format_exit_badge)
-                        })
-                };
-                if let Some(status) = status {
-                    title = format!("{status} · {title}");
+                let exit_badge = display
+                    .layout
+                    .locations()
+                    .filter(|location| location.tab == tab.id)
+                    .find_map(|location| display.exit_statuses.get(&location.pane))
+                    .map(corvid_protocol::format_exit_badge);
+                if let Some(badge) = exit_badge {
+                    title = format!("{badge} · {title}");
                 }
             }
             let size = number.len() + usize::from(active) * 2 + 1 + title.width();
@@ -580,18 +554,11 @@ fn top_row(
     (workspace_label, tabs)
 }
 
-pub(in crate::terminal) fn pane_status(display: &DisplayLayout, pane: Uuid) -> Option<String> {
-    if let Some(exit) = display.exit_statuses.get(&pane) {
-        return Some(corvid_protocol::format_exit_badge(exit));
-    }
-    let status = display.program_statuses.get(&pane);
-    if display.pending_input_panes.contains(&pane) {
-        return Some(status.map_or_else(
-            || "Needs input".to_owned(),
-            |status| format!("Needs input · {}", status.detail()),
-        ));
-    }
-    status.map(|status| status.detail())
+pub(in crate::terminal) fn pane_exit_status(display: &DisplayLayout, pane: Uuid) -> Option<String> {
+    display
+        .exit_statuses
+        .get(&pane)
+        .map(corvid_protocol::format_exit_badge)
 }
 
 fn right_header_hint(
@@ -886,9 +853,7 @@ impl super::super::lease::Lease {
         }
         let layout_changed = cache.layout.as_ref().is_none_or(|old| {
             !Arc::ptr_eq(&old.layout, &display.layout)
-                || !Arc::ptr_eq(&old.program_statuses, &display.program_statuses)
                 || !Arc::ptr_eq(&old.exit_statuses, &display.exit_statuses)
-                || !Arc::ptr_eq(&old.pending_input_panes, &display.pending_input_panes)
                 || (matches!(self.overlay, Some(super::navigation::Overlay::Panes(_)))
                     && !Arc::ptr_eq(&old.titles, &display.titles))
         });
@@ -1141,7 +1106,6 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
-            pending_input_panes: Default::default(),
         };
         let motion = HeaderMotion::default();
         let mut terminal = vt100::Parser::new(outer.rows, outer.cols, 0);
@@ -1177,7 +1141,6 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
-            pending_input_panes: Default::default(),
         };
         let motion = HeaderMotion::default();
         let view = Composition::new(outer, &layout, second, None, Some(&display));
@@ -1352,7 +1315,6 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
-            pending_input_panes: Default::default(),
         };
         let view = Composition::new(outer, &layout, top_right, None, Some(&display));
         let ansi = view.paint(
@@ -1399,7 +1361,6 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
-            pending_input_panes: Default::default(),
         };
         let motion = HeaderMotion::default();
 
@@ -1413,5 +1374,53 @@ mod tests {
         });
         assert!(!hidden.contains("\x1b[?25h"));
         assert!(hidden.contains("\x1b[?25l"));
+    }
+
+    #[test]
+    fn composition_tab_and_pane_headers_ignore_program_status_and_show_exit_badge() {
+        let outer = Viewport::new(60, 6).unwrap();
+        let layout = Layout::empty_terminal();
+        let location = layout.primary().unwrap();
+        let mut program_statuses = std::collections::HashMap::new();
+        program_statuses.insert(
+            location.pane,
+            corvid_protocol::wire::ProgramStatus {
+                phase: corvid_protocol::wire::ProgramPhase::Working as i32,
+                app: "claude".into(),
+                ..Default::default()
+            },
+        );
+        let running_display = DisplayLayout {
+            layout: Arc::new(layout.clone()),
+            titles: Default::default(),
+            program_statuses: Arc::new(program_statuses),
+            exit_statuses: Default::default(),
+            program_resumes: Default::default(),
+            reported_directories: Default::default(),
+            execution_contexts: Default::default(),
+            user_vars: Default::default(),
+        };
+        let running_view = Composition::new(outer, &layout, location, None, Some(&running_display));
+        assert_eq!(running_view.tabs[0].title, "Shell");
+        assert_eq!(pane_exit_status(&running_display, location.pane), None);
+
+        let mut exit_statuses = std::collections::HashMap::new();
+        exit_statuses.insert(
+            location.pane,
+            corvid_protocol::wire::TerminalExitStatus {
+                exit_code: 7,
+                signal: None,
+            },
+        );
+        let exited_display = DisplayLayout {
+            exit_statuses: Arc::new(exit_statuses),
+            ..running_display
+        };
+        let exited_view = Composition::new(outer, &layout, location, None, Some(&exited_display));
+        assert_eq!(exited_view.tabs[0].title, "Exited (7) · Shell");
+        assert_eq!(
+            pane_exit_status(&exited_display, location.pane).as_deref(),
+            Some("Exited (7)")
+        );
     }
 }

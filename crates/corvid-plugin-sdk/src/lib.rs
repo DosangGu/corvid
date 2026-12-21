@@ -9,13 +9,13 @@ pub use error::SdkError;
 pub use host::{HostClient, HostEventReceiver};
 pub use hub::{HubClient, HubSubscription};
 pub use types::{
-    AttentionInfo, AttentionKey, AttentionReason, CapabilityBoundary, ExecutionContextEntrySummary,
-    FocusTarget, HostConnection, HostEvent, HostInfo, HttpHeader, HttpRequest, HttpResponse,
-    HubEvent, HubTopic, PaneLaunchRequest, PaneLaunchTarget, PermissionTargetScope, PluginCommand,
-    PluginManifest, PluginNotification, PluginNotificationAction, PluginPermission, PluginTrust,
-    ProgramPhase, ProgramResumeSummary, ProgramStatusSummary, ProgramWaitKind,
-    ReportedDirectorySummary, RestoreSessionMode, RestoreSessionRequest, ScmPrQueryRequest,
-    ScmPrQueryResponse, ServiceCall, ServiceEvent, TerminalInfo, TerminalKey, TerminalTarget,
+    CapabilityBoundary, ExecutionContextEntrySummary, FocusTarget, HostConnection, HostEvent,
+    HostInfo, HttpHeader, HttpRequest, HttpResponse, HubEvent, HubTopic, PaneLaunchRequest,
+    PaneLaunchTarget, PermissionTargetScope, PluginCommand, PluginManifest, PluginNotification,
+    PluginNotificationAction, PluginPermission, PluginTrust, ProgramPhase, ProgramResumeSummary,
+    ProgramStatusSummary, ProgramWaitKind, ReportedDirectorySummary, RestoreSessionMode,
+    RestoreSessionRequest, ServiceCall, ServiceEvent, TerminalInfo, TerminalKey,
+    TerminalNotificationActionSummary, TerminalNotificationObservationSummary, TerminalTarget,
     UserVarSummary, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
