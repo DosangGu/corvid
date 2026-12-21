@@ -184,10 +184,10 @@ impl Worker {
                                 .take(256)
                                 .collect();
                             let msg = if detail.is_empty() {
-                                "could not launch the provider; check its installation on the daemon host"
+                                "could not start the saved command; check its installation on the daemon host"
                                     .to_owned()
                             } else {
-                                format!("could not launch the provider: {detail}")
+                                format!("could not start the saved command: {detail}")
                             };
                             ProtocolFault::new("TerminalStartFailed", &msg)
                         })

@@ -7,7 +7,7 @@ use super::WorkspaceView;
 use crate::terminal::session::{AttachTarget, Destination, Session, Ui};
 
 impl WorkspaceView {
-    pub(crate) fn deck_focus_rank(&self, run: &FocusRunKey) -> u8 {
+    pub(crate) fn plugin_focus_rank(&self, run: &FocusRunKey) -> u8 {
         let Some(ui) = self
             .session
             .as_ref()
@@ -16,14 +16,14 @@ impl WorkspaceView {
         else {
             return 0;
         };
-        match (ui.selected.as_ref(), agent_view(&ui, run)) {
+        match (ui.selected.as_ref(), terminal_view(&ui, run)) {
             (Some(selected), Some(target)) if selected == target => 3,
             (Some(selected), Some(target)) if selected.workspace_id == target.workspace_id => 2,
             _ => 1,
         }
     }
 
-    pub(crate) fn route_deck_focus(
+    pub(crate) fn route_plugin_focus_request(
         &mut self,
         endpoint: ControlEndpoint,
         FocusRequest { run, mut result }: FocusRequest,
@@ -34,10 +34,10 @@ impl WorkspaceView {
             result.finish();
             return;
         }
-        if self.deck_focus_rank(&run) >= 2
+        if self.plugin_focus_rank(&run) >= 2
             && let Some(session) = &self.session
         {
-            session.focus_agent(FocusRequest { run, result });
+            session.focus_terminal(FocusRequest { run, result });
             return;
         }
         let destination = match Destination::from_endpoint(&endpoint) {
@@ -62,7 +62,7 @@ impl WorkspaceView {
                 Some(Session::start(
                     destination.clone(),
                     store,
-                    AttachTarget::Agent { endpoint, run },
+                    AttachTarget::Terminal { endpoint, run },
                     false,
                     lifetime.parked(),
                 ))
@@ -109,7 +109,7 @@ impl WorkspaceView {
                         connection.0.commit_navigation();
                         view.show_connection(destination, connection, window, cx);
                         view.sync(window, cx);
-                        view.focus_from_deck(window, cx, result);
+                        view.focus_from_plugin(window, cx, result);
                     }
                     Some(Ok((_, job, _, _))) => lifetime.discard_job(job),
                     Some(Err(_)) => {
@@ -123,7 +123,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(super) fn focus_from_deck(
+    pub(super) fn focus_from_plugin(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -146,7 +146,7 @@ fn matching_host(ui: &Ui, run: &FocusRunKey) -> bool {
         && ui.epoch.as_deref() == Some(run.remote_epoch.as_str())
 }
 
-fn agent_view<'a>(ui: &'a Ui, run: &FocusRunKey) -> Option<&'a ViewSelection> {
+fn terminal_view<'a>(ui: &'a Ui, run: &FocusRunKey) -> Option<&'a ViewSelection> {
     let inventory = ui.inventory.as_ref().filter(|_| ui.inventory_ready)?;
     inventory
         .terminals

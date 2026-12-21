@@ -83,9 +83,9 @@ impl std::fmt::Display for AttachRecovery {
             return f.write_str(&error.message);
         }
         if self.pane.status() == PaneRestoreStatus::Starting {
-            return f.write_str("The saved agent conversation is being restored.");
+            return f.write_str("The saved session is being restored.");
         }
-        f.write_str("A saved agent conversation is available in this pane.")
+        f.write_str("A saved session is available in this pane.")
     }
 }
 

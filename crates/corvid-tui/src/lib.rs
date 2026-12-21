@@ -36,7 +36,7 @@ pub(crate) use corvid_client::runtime_path;
 #[command(
     name = "corvid",
     version,
-    about = "Terminal multiplexer with coding-agent integrations"
+    about = "Terminal multiplexer with extensible workspaces"
 )]
 #[command(
     before_help = "Workspace quick start:\n  corvid                Start or return to the last workspace\n  corvid list           List workspace names and IDs\n  corvid attach review  Open an existing workspace\n  corvid new review     Create a workspace in the current directory\n"
@@ -60,14 +60,14 @@ enum Command {
         /// Name of the workspace to create.
         name: String,
     },
-    /// Restore the saved agent conversation in each empty pane, without attaching.
+    /// Restore the saved session in each empty pane, without attaching.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Restore {
         #[arg(long)]
         workspace: Uuid,
         #[arg(long)]
         pane: Option<Uuid>,
-        /// Inspect saved sessions and restore outcomes without starting agents.
+        /// Inspect saved sessions and restore outcomes without starting programs.
         #[arg(long, conflicts_with = "retry")]
         inspect: bool,
         /// Retry failed panes as well as restoring available sessions.

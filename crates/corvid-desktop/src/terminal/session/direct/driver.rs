@@ -1009,7 +1009,7 @@ async fn run(
                             );
                             let _ = read.reply.send(result);
                         }
-                        Action::FocusAgent(request) => {
+                        Action::FocusTerminal(request) => {
                             request.result.finish();
                         }
                         Action::UpdateTerminalColors(colors) => {

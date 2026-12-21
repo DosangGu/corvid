@@ -30,7 +30,7 @@ mod state;
 mod tests;
 
 pub use model::{
-    AttachTarget, DeckActivation, Destination, Grid, Inventory, MAX_INPUT, Ui, WheelTarget,
+    AttachTarget, Destination, Grid, Inventory, MAX_INPUT, PluginFocusActivation, Ui, WheelTarget,
 };
 pub use parked::ParkedConnections;
 
@@ -47,7 +47,7 @@ pub type Connection = (
     Session,
     Job,
     mpsc::UnboundedReceiver<Prompt>,
-    mpsc::Receiver<DeckActivation>,
+    mpsc::Receiver<PluginFocusActivation>,
 );
 
 #[derive(Clone)]
@@ -804,9 +804,9 @@ impl Session {
         let _ = self.actions.try_send(Action::UpgradeDaemon);
     }
 
-    pub fn focus_agent(&self, request: FocusRequest) {
-        if let Err(error) = self.actions.try_send(Action::FocusAgent(request))
-            && let Action::FocusAgent(request) = error.into_inner()
+    pub fn focus_terminal(&self, request: FocusRequest) {
+        if let Err(error) = self.actions.try_send(Action::FocusTerminal(request))
+            && let Action::FocusTerminal(request) = error.into_inner()
         {
             request.result.finish();
         }

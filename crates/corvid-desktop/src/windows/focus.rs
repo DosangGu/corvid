@@ -26,10 +26,15 @@ impl DesktopWindows {
                 let _ = done.await;
             })
             .detach();
-        self.route_deck_focus(endpoint, request, cx);
+        self.route_plugin_focus_request(endpoint, request, cx);
     }
 
-    fn route_deck_focus(&self, endpoint: ControlEndpoint, request: FocusRequest, cx: &mut App) {
+    fn route_plugin_focus_request(
+        &self,
+        endpoint: ControlEndpoint,
+        request: FocusRequest,
+        cx: &mut App,
+    ) {
         if self.0.quitting.get() || request.result.is_closed() {
             return;
         }
@@ -50,7 +55,7 @@ impl DesktopWindows {
                     eprintln!("Could not open a Desktop window: {error:#}");
                     return;
                 }
-                cx.update(|cx| windows.route_deck_focus(endpoint, request, cx));
+                cx.update(|cx| windows.route_plugin_focus_request(endpoint, request, cx));
             });
             return;
         }
@@ -66,14 +71,14 @@ impl DesktopWindows {
             .into_iter()
             .filter_map(|(id, handle)| {
                 let rank = handle
-                    .update(cx, |view, _, _| view.deck_focus_rank(&request.run))
+                    .update(cx, |view, _, _| view.plugin_focus_rank(&request.run))
                     .ok()?;
                 Some(((rank, active == Some(handle.window_id()), id), handle))
             })
             .max_by_key(|(priority, _)| *priority);
         if let Some((_, handle)) = target {
             let _ = handle.update(cx, |view, window, cx| {
-                view.route_deck_focus(endpoint, request, window, cx)
+                view.route_plugin_focus_request(endpoint, request, window, cx)
             });
         } else {
             request.result.finish();

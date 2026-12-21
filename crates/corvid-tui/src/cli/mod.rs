@@ -190,7 +190,7 @@ pub(crate) enum PlatformCommand {
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum ControlRequest {
     Host,
-    /// Show control features and release-qualified provider profiles.
+    /// Show daemon control capabilities.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Capabilities,
     Ping,

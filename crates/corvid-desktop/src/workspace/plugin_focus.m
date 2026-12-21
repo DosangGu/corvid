@@ -39,9 +39,9 @@ static void activateDesktop(unsigned int peerPid) {
     NSRunningApplication *source = peerPid != 0
         ? [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)peerPid]
         : nil;
-    // The local socket identifies the Deck process that yielded activation.
-    // Deck is an accessory app, so NSWorkspace.frontmostApplication stays on the
-    // previous regular app even while Deck is active and yields activation.
+    // The local socket identifies the plugin process that yielded activation.
+    // An accessory plugin app does not replace NSWorkspace.frontmostApplication
+    // on macOS even while it is active and yields activation.
     bool requested = source != nil
         && [NSRunningApplication.currentApplication activateFromApplication:source options:0];
     if (!requested) [NSApp activate];
