@@ -123,7 +123,10 @@ pub mod local {
                 }
                 Err(error) => return Err(error),
             };
-            match role.into_windows().bind_compio(&runtime) {
+            match role
+                .into_windows()
+                .bind_compio_with_timeout(&runtime, std::time::Duration::from_secs(2))
+            {
                 Ok(listener) => {
                     return Ok(LocalListener {
                         inner: corvid_async::Mutex::new(listener),

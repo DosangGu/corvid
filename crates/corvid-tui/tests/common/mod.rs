@@ -12,6 +12,7 @@ use corvid_async::time::{sleep, timeout};
 use corvid_protocol::unix::{RuntimeDir, SocketRole};
 use corvid_protocol::{CompioFrameReader, CompioFrameWriter, FrameRole};
 
+#[allow(dead_code)]
 const BINARY: &str = env!("CARGO_BIN_EXE_corvid");
 #[cfg(windows)]
 pub const WAIT: Duration = Duration::from_secs(45);
@@ -86,6 +87,7 @@ fn write_raw_stderr(bytes: &[u8]) {
     eprint!("{}", String::from_utf8_lossy(bytes));
 }
 
+#[allow(dead_code)]
 pub fn command(runtime: &Path) -> Command {
     let mut command = Command::new(BINARY);
     command.arg("--runtime-dir").arg(runtime).kill_on_drop(true);
@@ -93,15 +95,18 @@ pub fn command(runtime: &Path) -> Command {
     command
 }
 
+#[allow(dead_code)]
 pub async fn daemon(runtime: &Path, state: &Path) -> Child {
     start_daemon(command(runtime), runtime, state).await
 }
 
+#[allow(dead_code)]
 pub async fn start_daemon(mut command: Command, runtime: &Path, state: &Path) -> Child {
     command.arg("daemon").arg("--state-dir").arg(state);
     wait_for_daemon(command.spawn().unwrap(), runtime).await
 }
 
+#[allow(dead_code)]
 pub async fn wait_for_daemon(mut daemon: Child, runtime: &Path) -> Child {
     let pid = daemon.id();
     if routing_diagnostics() {
@@ -137,6 +142,48 @@ pub async fn wait_for_daemon(mut daemon: Child, runtime: &Path) -> Child {
         eprintln!("daemon pid={pid} ready");
     }
     daemon
+}
+
+#[allow(dead_code)]
+pub async fn stop_daemon(daemon: &mut Child, runtime: &Path) {
+    let _ = daemon.kill();
+    let _ = daemon.status().await;
+    #[cfg(windows)]
+    {
+        let _ = timeout(WAIT, async {
+            loop {
+                match corvid_protocol::windows::StateDirectory::open(runtime) {
+                    Ok(dir) => match dir.lock_instance() {
+                        Ok(lock) => {
+                            drop(lock);
+                            break;
+                        }
+                        Err(error)
+                            if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                                io.raw_os_error()
+                                    == Some(
+                                        windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION
+                                            as i32,
+                                    )
+                            }) => {}
+                        Err(_) => break,
+                    },
+                    Err(error)
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        break;
+                    }
+                    Err(_) => break,
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+    #[cfg(not(windows))]
+    let _ = runtime;
 }
 
 #[cfg(unix)]

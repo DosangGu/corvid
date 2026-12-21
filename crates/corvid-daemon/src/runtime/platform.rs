@@ -64,7 +64,7 @@ mod windows_listener {
 
     impl Listener {
         pub(crate) fn bind(runtime: &StateDirectory, role: DaemonPipe) -> Result<Self> {
-            let pipe = role.bind_compio(runtime)?;
+            let pipe = role.bind_compio_with_timeout(runtime, std::time::Duration::from_secs(2))?;
             Ok(Self(Mutex::new(pipe)))
         }
 

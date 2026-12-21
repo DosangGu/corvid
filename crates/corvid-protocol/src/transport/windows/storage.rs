@@ -112,6 +112,10 @@ impl StateDirectory {
         self.lock("daemon.lock", None)
     }
 
+    pub(super) fn lock_role(&self, name: &str, timeout: Option<Duration>) -> Result<File> {
+        self.lock(name, timeout)
+    }
+
     pub(super) fn file_id(&self) -> Result<String> {
         let directory = self.ancestors.last().context("missing state directory")?;
         let info = file_information(directory)?;

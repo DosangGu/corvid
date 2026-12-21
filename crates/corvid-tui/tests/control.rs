@@ -204,8 +204,7 @@ async fn daemon_restart_preserves_host_identity_and_changes_epoch() {
     assert!(!duplicate.status.success());
     assert_eq!(first_identity, local_host(&runtime).await);
 
-    first.kill().unwrap();
-    first.status().await.unwrap();
+    common::stop_daemon(&mut first, &runtime).await;
     let mut second = daemon(&runtime, &state).await;
     let second_identity = local_host(&runtime).await;
     assert_eq!(
@@ -216,8 +215,7 @@ async fn daemon_restart_preserves_host_identity_and_changes_epoch() {
         first_identity.lines().nth(1),
         second_identity.lines().nth(1)
     );
-    second.kill().unwrap();
-    second.status().await.unwrap();
+    common::stop_daemon(&mut second, &runtime).await;
 
     fs::write(&identity_file, b"{incomplete").unwrap();
     let result = command(&runtime)
