@@ -275,7 +275,13 @@ impl Phase {
     }
 
     fn priority(self) -> u8 {
-        self.wire().summary_priority()
+        match self {
+            Self::Blocked => 5,
+            Self::Error => 4,
+            Self::Working => 3,
+            Self::Done => 2,
+            Self::Idle => 1,
+        }
     }
 }
 

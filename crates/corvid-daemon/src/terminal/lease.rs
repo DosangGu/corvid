@@ -85,7 +85,7 @@ pub(super) struct Status {
     layout: Arc<Layout>,
     mode: InputMode,
     cols: u16,
-    program: Option<String>,
+    exit_badge: Option<String>,
     exited: bool,
     ansi: String,
 }
@@ -527,7 +527,7 @@ impl Lease {
         }
         let display = metadata.display();
         let layout = Arc::clone(&display.layout);
-        let program = super::ui::composition::pane_status(&display, self.location.pane);
+        let exit_badge = super::ui::composition::pane_exit_status(&display, self.location.pane);
         let exited = display.exit_statuses.contains_key(&self.location.pane);
         let cols = self.viewport.outer.cols.get();
         let mode = self.input_mode();
@@ -535,7 +535,7 @@ impl Lease {
             Arc::ptr_eq(&previous.layout, &layout)
                 && previous.mode == mode
                 && previous.cols == cols
-                && previous.program == program
+                && previous.exit_badge == exit_badge
                 && previous.exited == exited
         }) {
             return false;
@@ -548,7 +548,7 @@ impl Lease {
                 tab.id == self.location.tab
                     && matches!(tab.root, corvid_core::layout::Node::Split { .. })
             });
-        let pane = program.clone().or_else(|| {
+        let pane = exit_badge.clone().or_else(|| {
             split
                 .then(|| layout.pane_title(self.location, &display.titles))
                 .flatten()
@@ -571,7 +571,7 @@ impl Lease {
             layout,
             mode,
             cols,
-            program,
+            exit_badge,
             exited,
             ansi,
         });
