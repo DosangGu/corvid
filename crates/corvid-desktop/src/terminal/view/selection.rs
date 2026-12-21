@@ -260,6 +260,7 @@ impl Selection {
         self.dragging
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(super) fn select_all_live(displayed: DisplayedScreen) -> Option<Self> {
         let (rows, cols) = displayed.screen.size();
         let last = (rows.get().checked_sub(1)?, cols.get().checked_sub(1)?);
@@ -269,6 +270,7 @@ impl Selection {
         Some(selection)
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(super) fn select_all_history(snapshot: Arc<TerminalHistory>) -> Option<Self> {
         let last_row = snapshot.lines.len().checked_sub(1)?;
         let cols = snapshot.columns.clamp(1, u32::from(u16::MAX)) as u16;
@@ -298,6 +300,7 @@ impl TerminalView {
         self.stop_autoscroll();
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn can_select_all(&self) -> bool {
         if let Some(history) = &self.history {
             return history
@@ -307,6 +310,7 @@ impl TerminalView {
         self.session.screen_snapshot(&self.pane).is_some() || self.displayed.borrow().is_some()
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn select_all(&mut self, cx: &mut Context<Self>) {
         let selection = if let Some(history) = &self.history {
             history

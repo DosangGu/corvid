@@ -210,6 +210,7 @@ impl Render for WorkspaceView {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::workspace) struct WorkspaceMenuCapabilities {
     pub(in crate::workspace) new_tab: bool,
@@ -231,6 +232,7 @@ pub(in crate::workspace) struct WorkspaceMenuCapabilities {
     pub(in crate::workspace) close_workspace: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl WorkspaceMenuCapabilities {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::workspace) fn compute(

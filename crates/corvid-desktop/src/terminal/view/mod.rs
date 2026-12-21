@@ -739,10 +739,12 @@ impl TerminalView {
         true
     }
 
+    #[cfg(target_os = "macos")]
     fn can_paste_from_menu(&self) -> bool {
         self.marked.is_empty() && !self.explicit_history_browse()
     }
 
+    #[cfg(target_os = "macos")]
     fn handle_copy_action(&mut self, cx: &mut Context<Self>) {
         self.cancel_link();
         if self.pending_wheel_back > 0 && self.marked.is_empty() {
@@ -756,6 +758,7 @@ impl TerminalView {
         self.copy_visible(cx);
     }
 
+    #[cfg(target_os = "macos")]
     fn handle_paste_action(&mut self, cx: &mut Context<Self>) {
         self.cancel_link();
         self.cancel_pending_wheel();
