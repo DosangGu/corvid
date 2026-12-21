@@ -87,6 +87,42 @@ impl CommonAttachArgs {
     }
 }
 
+#[derive(Args)]
+pub(crate) struct AttachArgs {
+    #[command(flatten)]
+    common: CommonAttachArgs,
+    /// Move a hidden live tab from the attached workspace.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(
+        long,
+        value_name = "TAB_ID",
+        requires = "to_workspace",
+        conflicts_with_all = ["new", "take_over", "new_workspace", "new_tab", "argv"]
+    )]
+    move_tab: Option<Uuid>,
+    /// Destination for --move-tab.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(long, value_name = "WORKSPACE_ID", requires = "move_tab")]
+    to_workspace: Option<Uuid>,
+    /// Start the shell in the last recorded directory if it still exists.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(long, requires = "new")]
+    restore_cwd: bool,
+    /// Milliseconds to wait for a fragmented escape sequence.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..=2000))]
+    escape_delay_ms: u64,
+    /// Outer TTY keyboard protocol mode (auto, kitty, or legacy).
+    #[arg(long)]
+    keyboard_protocol: Option<corvid_client::KeyboardProtocolMode>,
+    /// Custom leader keybinding (e.g. ctrl+b, ctrl+a, ctrl+]).
+    #[arg(long)]
+    leader_key: Option<corvid_client::KeyBinding>,
+    /// Command palette shortcut (repeatable; pass 'none' to disable direct shortcuts).
+    #[arg(long = "palette-key")]
+    palette_keys: Vec<String>,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum PlatformCommand {
     /// Run the daemon in the foreground.
@@ -126,40 +162,7 @@ pub(crate) enum PlatformCommand {
         ssh: bool,
     },
     /// Attach to the live terminal, or start one explicitly.
-    Attach {
-        #[command(flatten)]
-        common: CommonAttachArgs,
-        /// Move a hidden live tab from the attached workspace.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[arg(
-            long,
-            value_name = "TAB_ID",
-            requires = "to_workspace",
-            conflicts_with_all = ["new", "take_over", "new_workspace", "new_tab", "argv"]
-        )]
-        move_tab: Option<Uuid>,
-        /// Destination for --move-tab.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[arg(long, value_name = "WORKSPACE_ID", requires = "move_tab")]
-        to_workspace: Option<Uuid>,
-        /// Start the shell in the last recorded directory if it still exists.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[arg(long, requires = "new")]
-        restore_cwd: bool,
-        /// Milliseconds to wait for a fragmented escape sequence.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..=2000))]
-        escape_delay_ms: u64,
-        /// Outer TTY keyboard protocol mode (auto, kitty, or legacy).
-        #[arg(long)]
-        keyboard_protocol: Option<corvid_client::KeyboardProtocolMode>,
-        /// Custom leader keybinding (e.g. ctrl+b, ctrl+a, ctrl+]).
-        #[arg(long)]
-        leader_key: Option<corvid_client::KeyBinding>,
-        /// Command palette shortcut (repeatable; pass 'none' to disable direct shortcuts).
-        #[arg(long = "palette-key")]
-        palette_keys: Vec<String>,
-    },
+    Attach(Box<AttachArgs>),
     /// Send a read-only command or relay the control protocol over stdio.
     Control {
         #[arg(long, conflicts_with = "request")]
@@ -170,21 +173,6 @@ pub(crate) enum PlatformCommand {
     /// Relay the interactive writer protocol over a non-PTY SSH connection.
     #[command(hide = true)]
     TerminalRelay,
-    /// Acknowledge a terminal alert on an existing daemon.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Controller {
-        #[arg(long)]
-        controller_id: String,
-        #[arg(long)]
-        host_id: String,
-        #[arg(long)]
-        server_epoch: String,
-        /// Reuse this ID only to obtain the result of the same command.
-        #[arg(long)]
-        request_id: Option<String>,
-        #[command(subcommand)]
-        action: ControllerAction,
-    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -201,24 +189,11 @@ pub(crate) enum ControlRequest {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Terminals,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Attention,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Clients,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Snapshot,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Watch,
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[derive(Subcommand)]
-pub(crate) enum ControllerAction {
-    Ack {
-        #[arg(long)]
-        terminal_id: Uuid,
-        #[arg(long)]
-        attention_id: Uuid,
-    },
 }
 
 pub(crate) fn format_host(host: &HostInfo) -> String {
@@ -269,7 +244,7 @@ pub(crate) fn dispatch(
 }
 
 async fn execute(command: PlatformCommand, runtime_dir: Option<PathBuf>) -> Result<u32> {
-    let runtime = if matches!(command, PlatformCommand::Attach { .. }) {
+    let runtime = if matches!(command, PlatformCommand::Attach(_)) {
         corvid_client::tui_runtime(runtime_dir).await?
     } else {
         runtime_path(runtime_dir)?
@@ -332,20 +307,21 @@ async fn execute(command: PlatformCommand, runtime_dir: Option<PathBuf>) -> Resu
             crate::platform::windows::upgrade_local_daemon(&runtime, false).await?;
             Ok(0)
         }
-        PlatformCommand::Attach {
-            mut common,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            move_tab,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            to_workspace,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            restore_cwd,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            escape_delay_ms,
-            keyboard_protocol,
-            leader_key,
-            palette_keys,
-        } => {
+        PlatformCommand::Attach(attach) => {
+            let AttachArgs {
+                mut common,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                move_tab,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                to_workspace,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                restore_cwd,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                escape_delay_ms,
+                keyboard_protocol,
+                leader_key,
+                palette_keys,
+            } = *attach;
             let palette_override = if palette_keys.is_empty() {
                 None
             } else {
@@ -403,21 +379,6 @@ async fn execute(command: PlatformCommand, runtime_dir: Option<PathBuf>) -> Resu
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             other => crate::platform::unix::run_control_request(runtime, other).await,
         },
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        PlatformCommand::Controller {
-            controller_id,
-            host_id,
-            server_epoch,
-            request_id,
-            action,
-        } => {
-            let scope = corvid_client::ControllerScope {
-                controller_id,
-                host_id,
-                server_epoch,
-            };
-            crate::platform::unix::controller_action(&runtime, &scope, request_id, action).await
-        }
     }
 }
 

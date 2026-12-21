@@ -293,19 +293,15 @@ impl Session {
                 | Body::DismissPluginNotification(_)
                 | Body::SubscribeHubEvents(_)
                 | Body::ListHubHosts(_)
-                | Body::ListHubAttention(_)
                 | Body::ListHubTerminals(_)
-                | Body::HubFocusTerminal(_)
-                | Body::HubAcknowledgeAttention(_),
+                | Body::HubFocusTerminal(_),
             )
             | (
                 PeerRole::Hub,
                 Body::SubscribeHubEvents(_)
                 | Body::ListHubHosts(_)
-                | Body::ListHubAttention(_)
                 | Body::ListHubTerminals(_)
-                | Body::HubFocusTerminal(_)
-                | Body::HubAcknowledgeAttention(_),
+                | Body::HubFocusTerminal(_),
             )
             | (PeerRole::Upgrade, Body::UpgradeDaemon(_))
             | (
@@ -320,7 +316,6 @@ impl Session {
                 | Body::GetSnapshotPolicy(_)
                 | Body::SetSnapshotPolicy(_)
                 | Body::ClearSnapshots(_)
-                | Body::AcknowledgeAttention(_)
                 | Body::WorkspaceReadFileRequest(_)
                 | Body::WorkspaceListDirRequest(_)
                 | Body::WorkspaceGitQueryRequest(_)

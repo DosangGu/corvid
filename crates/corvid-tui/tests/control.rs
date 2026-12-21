@@ -320,7 +320,6 @@ async fn relays_real_control_session_over_binary_stdio() {
         assert!(snap.snapshot().entities().all(|entity| !matches!(
             &entity.body,
             Some(corvid_protocol::wire::snapshot_entity::Body::Terminal(_))
-                | Some(corvid_protocol::wire::snapshot_entity::Body::Attention(_))
         )));
         assert!(
             !probe.exists(),

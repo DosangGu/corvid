@@ -6,7 +6,6 @@ use uuid::Uuid;
 use crate::extract::HostSnapshot;
 
 pub const MAX_HOSTS: usize = 32;
-pub const MAX_ATTENTION_PER_HOST: usize = 256;
 pub const MAX_TERMINALS_PER_HOST: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,35 +53,15 @@ pub struct HubTerminalRecord {
     pub reported_directory: Option<corvid_protocol::wire::ReportedDirectory>,
     pub execution_context: Option<corvid_protocol::wire::ExecutionContext>,
     pub user_vars: Vec<corvid_protocol::wire::UserVar>,
-    pub program_observed_unix_ms: Option<u64>,
-    pub response_observed_unix_ms: Option<u64>,
-    pub response_pending: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct HubAttentionKey {
-    pub host_id: Uuid,
-    pub epoch: Uuid,
-    pub terminal_id: Uuid,
-    pub attention_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HubAttentionRecord {
-    pub key: HubAttentionKey,
-    pub reason: i32,
-    pub created_unix_ms: u64,
-    pub app_id: Option<String>,
-    pub session_title: Option<String>,
-    pub acknowledged: bool,
+    pub program_status_observed_unix_ms: Option<u64>,
+    pub last_input_unix_ms: Option<u64>,
+    pub last_notification: Option<corvid_protocol::wire::TerminalNotificationObservation>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum HubEvent {
     HostStateChanged(HostRecord),
-    AttentionAdded(HubAttentionRecord),
-    AttentionRemoved(HubAttentionKey),
     TerminalUpserted(HubTerminalRecord),
     TerminalRemoved(HubTerminalKey),
 }
@@ -90,7 +69,6 @@ pub enum HubEvent {
 #[derive(Default)]
 pub struct HubState {
     hosts: BTreeMap<Uuid, HostRecord>,
-    attention: BTreeMap<HubAttentionKey, HubAttentionRecord>,
     terminals: BTreeMap<HubTerminalKey, HubTerminalRecord>,
 }
 
@@ -115,24 +93,6 @@ impl HubState {
                 events.push(HubEvent::HostStateChanged(next_host));
             } else {
                 return events;
-            }
-        }
-
-        let removed_attention: Vec<HubAttentionKey> = self
-            .attention
-            .keys()
-            .filter(|key| key.host_id == host_id && !snapshot.attention.contains_key(key))
-            .cloned()
-            .collect();
-        for key in removed_attention {
-            self.attention.remove(&key);
-            events.push(HubEvent::AttentionRemoved(key));
-        }
-
-        for (key, record) in snapshot.attention.into_iter().take(MAX_ATTENTION_PER_HOST) {
-            if self.attention.get(&key) != Some(&record) {
-                self.attention.insert(key, record.clone());
-                events.push(HubEvent::AttentionAdded(record));
             }
         }
 
@@ -195,16 +155,6 @@ impl HubState {
             record.connection = HostConnectionState::Offline;
             events.push(HubEvent::HostStateChanged(record));
         }
-        let removed_attention: Vec<HubAttentionKey> = self
-            .attention
-            .keys()
-            .filter(|key| key.host_id == host_id)
-            .cloned()
-            .collect();
-        for key in removed_attention {
-            self.attention.remove(&key);
-            events.push(HubEvent::AttentionRemoved(key));
-        }
         let removed_terminals: Vec<HubTerminalKey> = self
             .terminals
             .keys()
@@ -220,14 +170,6 @@ impl HubState {
 
     pub fn hosts(&self) -> Vec<HostRecord> {
         self.hosts.values().cloned().collect()
-    }
-
-    pub fn attention(&self, host_filter: Option<Uuid>) -> Vec<HubAttentionRecord> {
-        self.attention
-            .values()
-            .filter(|record| host_filter.is_none_or(|host| record.key.host_id == host))
-            .cloned()
-            .collect()
     }
 
     pub fn terminals(&self, host_filter: Option<Uuid>) -> Vec<HubTerminalRecord> {
@@ -249,7 +191,7 @@ mod tests {
         pane_id: Uuid,
         terminal_id: Uuid,
         app: &str,
-        response_pending: bool,
+        observed_unix_ms: u64,
     ) -> HubTerminalRecord {
         HubTerminalRecord {
             key: HubTerminalKey {
@@ -270,35 +212,14 @@ mod tests {
             reported_directory: None,
             execution_context: None,
             user_vars: Vec::new(),
-            program_observed_unix_ms: Some(100),
-            response_observed_unix_ms: response_pending.then_some(200),
-            response_pending,
-        }
-    }
-
-    fn attention_record(
-        host_id: Uuid,
-        epoch: Uuid,
-        terminal_id: Uuid,
-        attention_id: &str,
-    ) -> HubAttentionRecord {
-        HubAttentionRecord {
-            key: HubAttentionKey {
-                host_id,
-                epoch,
-                terminal_id,
-                attention_id: attention_id.to_owned(),
-            },
-            reason: 1,
-            created_unix_ms: 200,
-            app_id: Some("aider".to_owned()),
-            session_title: Some("demo".to_owned()),
-            acknowledged: false,
+            program_status_observed_unix_ms: Some(observed_unix_ms),
+            last_input_unix_ms: None,
+            last_notification: None,
         }
     }
 
     #[test]
-    fn multi_host_diffing_is_idempotent_and_handles_epoch_and_attention_changes() {
+    fn multi_host_diffing_is_idempotent_and_handles_epoch_changes() {
         let mut hub = HubState::default();
         let host_a = Uuid::new_v4();
         let host_b = Uuid::new_v4();
@@ -309,22 +230,19 @@ mod tests {
         let term_a = Uuid::new_v4();
         let term_b = Uuid::new_v4();
 
-        let a_rec = terminal_record(host_a, epoch_a1, pane_a, term_a, "aider", false);
-        let a_att = attention_record(host_a, epoch_a1, term_a, "att-1");
+        let a_rec = terminal_record(host_a, epoch_a1, pane_a, term_a, "aider", 100);
         let events = hub.upsert_host_snapshot(
             host_a,
             "alpha".to_owned(),
             HostSnapshot {
                 epoch: epoch_a1,
                 sequence: 10,
-                attention: BTreeMap::from([(a_att.key.clone(), a_att.clone())]),
                 terminals: BTreeMap::from([(a_rec.key, a_rec.clone())]),
             },
         );
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 2);
         assert!(matches!(events[0], HubEvent::HostStateChanged(_)));
-        assert!(matches!(events[1], HubEvent::AttentionAdded(_)));
-        assert!(matches!(events[2], HubEvent::TerminalUpserted(_)));
+        assert!(matches!(events[1], HubEvent::TerminalUpserted(_)));
 
         // Re-ingesting identical snapshot emits no events.
         let empty = hub.upsert_host_snapshot(
@@ -333,21 +251,19 @@ mod tests {
             HostSnapshot {
                 epoch: epoch_a1,
                 sequence: 10,
-                attention: BTreeMap::from([(a_att.key.clone(), a_att.clone())]),
                 terminals: BTreeMap::from([(a_rec.key, a_rec.clone())]),
             },
         );
         assert!(empty.is_empty());
 
         // Host B ingest + host filter query.
-        let b_rec = terminal_record(host_b, epoch_b1, pane_b, term_b, "claude", true);
+        let b_rec = terminal_record(host_b, epoch_b1, pane_b, term_b, "claude", 200);
         hub.upsert_host_snapshot(
             host_b,
             "beta".to_owned(),
             HostSnapshot {
                 epoch: epoch_b1,
                 sequence: 3,
-                attention: BTreeMap::new(),
                 terminals: BTreeMap::from([(b_rec.key, b_rec.clone())]),
             },
         );
@@ -356,24 +272,22 @@ mod tests {
         assert_eq!(hub.terminals(Some(host_a)), vec![a_rec.clone()]);
         assert_eq!(hub.terminals(Some(host_b)), vec![b_rec.clone()]);
 
-        // Epoch rotation on host A removes old terminal & attention and inserts new ones.
+        // Epoch rotation on host A removes old terminal and inserts new one.
         let epoch_a2 = Uuid::new_v4();
-        let a_rec_v2 = terminal_record(host_a, epoch_a2, pane_a, term_a, "aider", true);
+        let a_rec_v2 = terminal_record(host_a, epoch_a2, pane_a, term_a, "aider", 300);
         let events = hub.upsert_host_snapshot(
             host_a,
             "alpha".to_owned(),
             HostSnapshot {
                 epoch: epoch_a2,
                 sequence: 1,
-                attention: BTreeMap::new(),
                 terminals: BTreeMap::from([(a_rec_v2.key, a_rec_v2.clone())]),
             },
         );
         assert!(events.contains(&HubEvent::TerminalRemoved(a_rec.key)));
         assert!(events.contains(&HubEvent::TerminalUpserted(a_rec_v2)));
-        assert!(events.contains(&HubEvent::AttentionRemoved(a_att.key)));
 
-        // Removing a host emits HostStateChanged(Offline) as well as removing its terminals/attention.
+        // Removing a host emits HostStateChanged(Offline) as well as removing its terminals.
         let remove_events = hub.remove_host(host_b);
         assert!(remove_events.iter().any(|ev| matches!(
             ev,

@@ -36,24 +36,6 @@ impl SettingsView {
                         settings.plugins,
                         NotificationToggle::Plugins,
                     ),
-                    (
-                        "notify-input",
-                        "Questions and approvals",
-                        settings.input,
-                        NotificationToggle::Input,
-                    ),
-                    (
-                        "notify-responses",
-                        "New responses",
-                        settings.responses,
-                        NotificationToggle::Responses,
-                    ),
-                    (
-                        "notify-failures",
-                        "Errors",
-                        settings.failures,
-                        NotificationToggle::Failures,
-                    ),
                 ],
                 caps.sound.ready().then_some(settings.sound),
                 theme,
@@ -77,9 +59,6 @@ enum NotificationToggle {
     Enabled,
     TerminalOsc,
     Plugins,
-    Input,
-    Responses,
-    Failures,
     Sound,
 }
 
@@ -166,9 +145,6 @@ fn toggle_button(
             NotificationToggle::Enabled => next.enabled = !next.enabled,
             NotificationToggle::TerminalOsc => next.terminal_osc = !next.terminal_osc,
             NotificationToggle::Plugins => next.plugins = !next.plugins,
-            NotificationToggle::Input => next.input = !next.input,
-            NotificationToggle::Responses => next.responses = !next.responses,
-            NotificationToggle::Failures => next.failures = !next.failures,
             NotificationToggle::Sound => next.sound = !next.sound,
         }
         view.notification_feedback =

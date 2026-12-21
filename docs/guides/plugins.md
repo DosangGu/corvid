@@ -6,7 +6,7 @@ Corvid supports out-of-process plugins that extend Desktop and the daemon TUI wi
 
 Plugins **never** connect directly to `client.sock` or `control.sock`. Instead they connect only to two permission-gated local channels:
 
-1. **Hub (`hub.sock` / Windows `corvid-hub-v1`, `PeerRole::Hub`)** — Read multi-host state (`hosts`, `agents`, `attention`, `terminals`), subscribe to live diffs, and invoke safe actions (`focus_agent`, `acknowledge_attention`).
+1. **Hub (`hub.sock` / Windows `corvid-hub-v1`, `PeerRole::Hub`)** — Read multi-host state (`hosts`, `terminals`), subscribe to live diffs, and invoke safe focus actions (`focus_terminal`).
 2. **ExtensionHost (`extension.sock` / Windows `corvid-extension-host-v1`, `PeerRole::Extension`)** — Register manifest permissions, proxy permission-gated Hub queries/subscriptions, receive `InvokePluginAction` / `RetirePlugin`, dynamically register Command Palette commands (`RegisterPluginCommands`), and request `LaunchPluginPane`, `FocusDesktopTarget`, `RequestSessionRestore`, `SendPluginNotification`, or `DismissPluginNotification`.
 
 Forbidden capabilities (`pty.write`, `agent.approve`, `terminal.spawn`) do not exist in the protocol or permission schema. Plugins never parse raw PTY OSC sequences directly; see [Native OSC Policy & OSC 7577](../architecture/osc-policy.md). For the two-axis scope/capability model, security boundaries, and multi-host routing architecture, see [Plugin Access Architecture](../architecture/plugins.md).
@@ -37,7 +37,7 @@ Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.j
     "windows": "needs-input-badge.exe",
     "args": []
   },
-  "permissions": ["read.terminals", "read.attention", "ui.commands"]
+  "permissions": ["read.terminals", "ui.commands"]
 }
 ```
 
@@ -103,9 +103,7 @@ Non-Rust plugins (Python, Node/Bun, Go, Shell) can consume the exact same Hub DT
 
 ```bash
 corvid hub hosts --json
-corvid hub attention --json
 corvid hub terminals --json
-corvid hub events --topics hosts,terminals,attention --json
+corvid hub events --topics hosts,terminals --json
 corvid hub focus --host <UUID> --epoch <UUID> --terminal <UUID>
-corvid hub ack --host <UUID> --epoch <UUID> --terminal <UUID> --attention <ID>
 ```

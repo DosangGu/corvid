@@ -7,18 +7,15 @@ use crate::framing::session::valid_id;
 use crate::wire::layout_node_state::Body as NodeBody;
 use crate::wire::snapshot_entity::Body;
 use crate::wire::{
-    AttentionReason, ClientState, EntityKind, LayoutNodeState, SnapshotEntity, SplitAxis,
-    TuiInputMode, ViewSelection, WorkspaceState,
+    ClientState, EntityKind, LayoutNodeState, SnapshotEntity, SplitAxis, TuiInputMode,
+    ViewSelection, WorkspaceState,
 };
 
 type Result<T> = std::result::Result<T, ProtocolFault>;
 
 pub(super) fn key(item: &SnapshotEntity) -> Result<EntityKey> {
     let key = EntityKey::from_entity(item).ok_or_else(|| resync("unknown snapshot entity"))?;
-    require(
-        valid_id(&key.id) && key.terminal_id.as_deref().is_none_or(valid_id),
-        "invalid entity ID",
-    )?;
+    require(valid_id(&key.id), "invalid entity ID")?;
     Ok(key)
 }
 
@@ -74,16 +71,6 @@ pub(super) fn entity(entries: &Entries, item: &SnapshotEntity) -> Result<()> {
             )
         }
         Body::Client(client) => client_state(entries, client),
-        Body::Attention(attention) => {
-            require(
-                lookup(entries, EntityKind::Terminal, &attention.terminal_id).is_some(),
-                "attention owner is missing",
-            )?;
-            require(
-                known_state::<AttentionReason>(attention.reason),
-                "invalid attention reason",
-            )
-        }
     }
 }
 
@@ -221,13 +208,8 @@ fn lookup<'a>(entries: &'a Entries, kind: EntityKind, id: &str) -> Option<&'a Bo
     let key = EntityKey {
         kind: kind as i32,
         id: id.to_owned(),
-        terminal_id: None,
     };
     entries.get(&key)?.body.as_ref()
-}
-
-fn known_state<E: TryFrom<i32>>(value: i32) -> bool {
-    value != 0 && E::try_from(value).is_ok()
 }
 
 fn valid_display(value: &str) -> bool {

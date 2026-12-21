@@ -1,7 +1,7 @@
 # Native Terminal OSC Policy & OSC 7577 (Program Resume Protocol)
 
 > See [Architecture Overview](overview.md) for state ownership, [Terminal Runtime](terminal-runtime.md) for VT/PTY bounds,
-> [Providers and Exact Focus](providers-and-focus.md) for `TerminalAttentionTracker`, and [Plugins & SDK](../guides/plugins.md) for Hub/ExtensionHost permissions.
+> [Providers and Exact Focus](providers-and-focus.md) for passive terminal observation and `corvid.ai-agents` attention synthesis, and [Plugins & SDK](../guides/plugins.md) for Hub/ExtensionHost permissions.
 
 ## 1. Core Architectural Policy
 
@@ -32,12 +32,12 @@ Every supported OSC sequence belongs to one of four trust tiers that define what
 | `OSC 8` | Hyperlinks | Tier 0 | Bounded URI/ID in VT engine | Cleared | Rendered frame / Desktop link clicks |
 | `OSC 7` | Working directory (`file://host/path`) | Tier 1 | 4 KiB; host/path validated; cross-checked against OS namespace | Cleared | `TerminalState.reported_directory`, `HubTerminalRecord.reported_directory` |
 | `OSC 9;9` | ConEmu / Windows Terminal CWD | Tier 1 | 4 KiB; absolute path validated | Cleared | `TerminalState.reported_directory`, `HubTerminalRecord.reported_directory` |
-| `OSC 9;4` | ConEmu progress indicator | Tier 1 | State `0..=4`, progress `0..=100`; fallback when `OSC 7501` inactive | Cleared (restores fallback eligibility) | `TerminalState.program_status`, `TerminalAttentionTracker`, `HubTerminalRecord.program_status` |
-| `OSC 9`, `OSC 777;notify`, `OSC 99` | Terminal notifications | Tier 1 | 4 KiB; sanitized & rate-limited; suppressed when `OSC 7501` active | Cleared | `terminal_notifications.v1`, `TerminalAttentionTracker` transient attention |
+| `OSC 9;4` | ConEmu progress indicator | Tier 1 | State `0..=4`, progress `0..=100`; fallback when `OSC 7501` inactive | Cleared (restores fallback eligibility) | `TerminalState.program_status`, `HubTerminalRecord.program_status` |
+| `OSC 9`, `OSC 777;notify`, `OSC 99` | Terminal notifications | Tier 1 | 4 KiB; sanitized & rate-limited | Cleared | `terminal_notifications.v1`, `TerminalState.last_notification`, `HubTerminalRecord.last_notification` |
 | `OSC 133`, `OSC 633` | Shell integration & command boundaries | Tier 1 | Up to 256 anchors on primary screen; `633;P;Cwd` accepted; untrusted `633;E` & arbitrary `633;P` discarded | Cleared | `command_history.v1`, `reported_directory` |
 | `OSC 1337;SetUserVar` | Key/value user variables | Tier 1 | Bounded map; base64 value decoded & UTF-8 validated | Cleared | `TerminalState.user_vars`, `HubTerminalRecord.user_vars` (gated by `read.user_vars`); consumed by `corvid.ai-agents` for AI session hints |
 | `OSC 3008` | Execution context stack (SSH, container, sudo) | Tier 1 | Bounded context stack in `corvid-vt` | Cleared | `TerminalState.execution_context`, `HubTerminalRecord.execution_context`; suppresses nested-remote `OSC 7577` |
-| `OSC 7501` | Program Status Protocol | Tier 1 | 4 KiB; structured `state`, `kind`, `app`, `message`, `session` | Cleared | `TerminalState.program_status`, `TerminalAttentionTracker`, `HubTerminalRecord.program_status`, `HubAttentionRecord`; consumed by `corvid.ai-agents` for AI session tracking |
+| `OSC 7501` | Program Status Protocol | Tier 1 | 4 KiB; structured `state`, `kind`, `app`, `message`, `session` | Cleared | `TerminalState.program_status`, `HubTerminalRecord.program_status`; consumed by `corvid.ai-agents` for attention synthesis and AI session tracking |
 | `OSC 52` | Clipboard write | Tier 2 | Up to 64 KiB decoded UTF-8; write-only (read disabled); active writer route + client policy | Transient | `clipboard_write.v1` interactive stream event |
 | `OSC 72` | Kitty drag-and-drop | Tier 2 | Registrations `t=a`/`t=A`; payload up to 16 MiB | Cleared | `kitty_dnd.v1` interactive stream events |
 | `OSC 7577` | Program Resume Protocol (rev 0.6) | Tier 3 | 4096 B raw payload; max 64 `argv` items; SHA-256 MAC + ±60 s monotonic `time` + same UID + non-root + non-remote | **Immune** (token & authenticated records survive `RIS`) | `TerminalState.program_resume`, `LayoutNodeState.resume_info`, `HubTerminalRecord.program_resume`, `state.json` `program_resumes` |

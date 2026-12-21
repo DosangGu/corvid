@@ -239,7 +239,6 @@ pub struct Inventory {
     pub workspaces: Vec<WorkspaceState>,
     pub terminals: Vec<TerminalState>,
     pub clients: Vec<ClientState>,
-    pub attention: Vec<corvid_protocol::wire::AttentionState>,
     pub hub_snapshot: Option<corvid_hub::HostSnapshot>,
 }
 
@@ -253,9 +252,6 @@ impl Inventory {
                 }
                 Some(EntityBody::Terminal(terminal)) => inventory.terminals.push(terminal.clone()),
                 Some(EntityBody::Client(client)) => inventory.clients.push(client.clone()),
-                Some(EntityBody::Attention(attention)) => {
-                    inventory.attention.push(attention.clone());
-                }
                 _ => {}
             }
         }

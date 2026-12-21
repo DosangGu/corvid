@@ -1,10 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
-use corvid_protocol::controller::ACK_CAPABILITY;
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    AcknowledgeAttention, ClearSnapshots, ConnectionStatus, Envelope, GetCapabilities,
-    GetConnectionStatus, GetHost, GetSnapshotPolicy, HelloResult, HostInfo, SetSnapshotPolicy,
-    SnapshotPolicyConfig, SnapshotPolicyState, SnapshotsCleared,
+    ClearSnapshots, ConnectionStatus, Envelope, GetCapabilities, GetConnectionStatus, GetHost,
+    GetSnapshotPolicy, HelloResult, HostInfo, SetSnapshotPolicy, SnapshotPolicyConfig,
+    SnapshotPolicyState, SnapshotsCleared,
 };
 use corvid_protocol::{
     CAPABILITY_QUERY, COLD_SNAPSHOT_CAPABILITY, COMMAND_TIMEOUT, ProtocolFault, Session,
@@ -21,17 +20,7 @@ pub(crate) mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod upgrade;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use local::{clients, controller, host, ping, status, workspaces};
-
-pub struct ControllerScope {
-    pub controller_id: String,
-    pub host_id: String,
-    pub server_epoch: String,
-}
-
-pub enum ControllerRequest {
-    Acknowledge { terminal: Uuid, attention: Uuid },
-}
+pub use local::{clients, host, ping, status, workspaces};
 
 impl ControlEndpoint {
     pub async fn host(&self) -> Result<HostInfo> {
@@ -131,45 +120,6 @@ impl ControlEndpoint {
             "capability response contradicts HelloResult"
         );
         Ok(description)
-    }
-
-    pub async fn controller(
-        &self,
-        scope: &ControllerScope,
-        request_id: String,
-        command: ControllerRequest,
-    ) -> Result<Body> {
-        let (capability, body) = command.body(scope.controller_id.clone());
-        let connection = self
-            .connect(capability, Some(scope.controller_id.clone()))
-            .await?;
-        if connection.wire.session.host_id != scope.host_id {
-            return Err(ProtocolFault::new("HostMismatch", "daemon host has changed").into());
-        }
-        if connection.wire.session.server_epoch != scope.server_epoch {
-            return Err(ProtocolFault::new("EpochMismatch", "daemon epoch has changed").into());
-        }
-        timeout(COMMAND_TIMEOUT, exchange(connection, body, request_id))
-            .await
-            .context("controller result timed out")?
-    }
-}
-
-impl ControllerRequest {
-    fn body(self, controller_id: String) -> (&'static str, Body) {
-        match self {
-            ControllerRequest::Acknowledge {
-                terminal,
-                attention,
-            } => (
-                ACK_CAPABILITY,
-                Body::AcknowledgeAttention(AcknowledgeAttention {
-                    controller_id,
-                    terminal_id: terminal.to_string(),
-                    attention_id: attention.to_string(),
-                }),
-            ),
-        }
     }
 }
 

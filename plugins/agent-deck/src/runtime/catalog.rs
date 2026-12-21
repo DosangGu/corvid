@@ -6,9 +6,9 @@ use anyhow::{Context, Result, ensure};
 use corvid_agent_deck_ui::deck_core::model::{
     Completion, ConnectionState, DeckRun, DeckRunKey, Link, Snapshot,
 };
-use corvid_ai_agents::intelligence::{AgentKey, AgentSnapshot};
+use corvid_ai_agents::intelligence::{AgentKey, AgentSnapshot, AttentionKey};
 use corvid_async::{mpsc, watch};
-use corvid_plugin_sdk::{AttentionKey, FocusTarget};
+use corvid_plugin_sdk::FocusTarget;
 use uuid::Uuid;
 
 use crate::app::signal::UiSignal;

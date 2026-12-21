@@ -8,8 +8,7 @@ use corvid_agent_deck_ui::deck_core::model::{
 use corvid_ai_agents::intelligence::{
     AgentBadge, AgentKey, AgentSnapshot, NormalizedAttention, NormalizedAvailability,
 };
-use corvid_plugin_sdk::{AttentionReason, HostConnection, HostInfo};
-use corvid_protocol::wire::AttentionReason as WireAttentionReason;
+use corvid_plugin_sdk::{HostConnection, HostInfo};
 use uuid::Uuid;
 
 use crate::runtime::catalog::Host;
@@ -183,7 +182,7 @@ fn project_host_attention(
                 terminal_id: att.key.terminal_id.to_string(),
             }),
             attention_id: att.key.attention_id.clone(),
-            reason: to_wire_attention_reason(att.reason),
+            reason: att.reason,
             created_unix_ms: att.created_unix_ms,
             provider_id: Some(att.provider_id.clone()),
             session_title: att.session_title.clone(),
@@ -233,19 +232,10 @@ fn to_deck_run(agent: &corvid_ai_agents::intelligence::NormalizedAgent) -> DeckR
     }
 }
 
-fn to_wire_attention_reason(reason: AttentionReason) -> WireAttentionReason {
-    match reason {
-        AttentionReason::Unknown => WireAttentionReason::Unspecified,
-        AttentionReason::Input => WireAttentionReason::Input,
-        AttentionReason::Response => WireAttentionReason::Response,
-        AttentionReason::Failure => WireAttentionReason::Failure,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corvid_ai_agents::intelligence::NormalizedAgent;
+    use corvid_ai_agents::intelligence::{AttentionKey, AttentionReason, NormalizedAgent};
 
     fn sample_agent(host_id: Uuid, epoch: Uuid, id: u128, pinned: bool) -> NormalizedAgent {
         NormalizedAgent {
@@ -318,7 +308,7 @@ mod tests {
             ],
             agents,
             attention: vec![NormalizedAttention {
-                key: corvid_plugin_sdk::AttentionKey {
+                key: AttentionKey {
                     host_id: host_ready,
                     epoch: epoch_ready,
                     terminal_id: Uuid::from_u128(1),

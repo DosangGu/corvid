@@ -34,14 +34,14 @@ Plugin capabilities are classified along two orthogonal axes: **Target Scope** (
 | Scope | Addressing Key | Purpose & Typical Operations | Status |
 |---|---|---|---|
 | **Client-local** | Local process / window | Desktop UI (`ui.surface`, `ui.settings`, `ui.commands`), OS notifications (`ui.notifications`), `storage.private`, allowlisted `net.http` | Implemented |
-| **Pane / Terminal** | `(host_id, epoch, pane_id \| terminal_id)` | Focus routing, attention acknowledgment, normalized OSC/`user_vars` observation, session resume | Implemented |
+| **Pane / Terminal** | `(host_id, epoch, pane_id \| terminal_id)` | Focus routing, normalized OSC/`user_vars` observation, session resume | Implemented |
 | **Workspace** | `(host_id, workspace_id)` | Workspace file read (`read.workspace_files`), directory listing, git queries (`read.workspace_git`), session restore, pane launch | Implemented |
 | **Host (`= Daemon`)** | `host_id` | Single-daemon status, remote plugin execution (`PluginScope::Remote`), host-scoped control actions such as reconnect | Partial (host state implemented; host-scoped control actions such as reconnect proposed) |
 | **Fleet (Multi-Host)** | `host_id = None` | Cross-host aggregation across local and all connected SSH/WSL daemons (`corvid.ai-agents`, `corvid.agent-deck`, cross-host attention) | Target architecture tracked in `#938` |
 
 ### Axis B — Capability Boundary (Resource Tier)
 
-1. **Control-plane (Daemon metadata & safe actions)** — Implemented for `PluginTrust::Bundled` and `PluginTrust::User`. Exposes host records, terminal metadata, attention records, exact focus, attention acknowledgment, pane launch, and session restore through `HubServer` and `ExtensionServer`.
+1. **Control-plane (Daemon metadata & safe actions)** — Implemented for `PluginTrust::Bundled` and `PluginTrust::User`. Exposes host records, terminal metadata, exact focus, pane launch, and session restore through `HubServer` and `ExtensionServer`.
 2. **Workspace-sandboxed** — Implemented for `PluginTrust::Bundled` and `PluginTrust::User` (high-trust authorization at install/enable time). Mediated by `ExtensionHostMediator` (`DesktopMediator` / `DaemonMediator`), strictly confined to the target workspace root (`workspace_read_file`, `workspace_list_dir`, `workspace_git_query`). Path traversal or access outside the workspace root is rejected.
 
 ### Absolute Forbidden / Excluded Capabilities (Locked Invariant)
@@ -78,10 +78,9 @@ snapshot_hub (shared Watch stream per endpoint/host)
   └──► DesktopHostRegistry (owned by DesktopWindows; app lifetime)
          │
          ├──► HubServer (Fleet: upsert_host_snapshot / set_host_connection / remove_host)
-         ├──► NotificationService::observe_inventory (all tracked hosts; active pane suppressed)
          ├──► Switcher / Connections / Creation UI (read-only view across all windows)
          └──► HostRouter
-                ├── endpoint_for_host(host_id) ──────► Focus, Attention Ack, host reconnect / future host-scoped control RPCs
+                ├── endpoint_for_host(host_id) ──────► Focus, host reconnect / future host-scoped control RPCs
                 └── endpoint_for_workspace(ws_id) ───► DesktopMediator (Workspace RPCs), Restore
 ```
 

@@ -3252,14 +3252,7 @@ async fn nonzero_exit_holds_pane_for_inspection_and_closes_explicitly() {
         let snapshot = corvid_client::snapshot(&runtime).await.unwrap();
         let projected = corvid_protocol::snapshot::project_snapshot(&snapshot).unwrap();
         let failing_pane_uuid = Uuid::parse_str(&failing_sel.pane_id).unwrap();
-        let failing_terminal_uuid = Uuid::parse_str(&tui.route.terminal_id).unwrap();
         assert!(!projected.terminals[&failing_pane_uuid].is_live);
-        assert!(
-            !projected
-                .attention
-                .iter()
-                .any(|item| item.terminal_id == failing_terminal_uuid)
-        );
         step(
             "Exited (7) render",
             wait_for_text(&mut tui, &mut output, "Exited (7)"),

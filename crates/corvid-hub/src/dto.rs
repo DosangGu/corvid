@@ -2,8 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::state::{
-    HostConnectionState, HostRecord, HubAttentionKey, HubAttentionRecord, HubTerminalKey,
-    HubTerminalRecord, HubTerminalTarget,
+    HostConnectionState, HostRecord, HubTerminalKey, HubTerminalRecord, HubTerminalTarget,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,31 +25,10 @@ impl From<HostConnectionState> for HostConnection {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttentionReason {
-    Unknown,
-    Input,
-    Response,
-    Failure,
-}
-
-impl AttentionReason {
-    fn from_wire_i32(value: i32) -> Self {
-        match value {
-            1 => Self::Input,
-            2 => Self::Response,
-            3 => Self::Failure,
-            _ => Self::Unknown,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HubTopic {
     Hosts,
-    Attention,
     Terminals,
 }
 
@@ -58,8 +36,50 @@ impl From<HubTopic> for corvid_protocol::wire::HubTopic {
     fn from(topic: HubTopic) -> Self {
         match topic {
             HubTopic::Hosts => Self::Hosts,
-            HubTopic::Attention => Self::Attention,
             HubTopic::Terminals => Self::Terminals,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalNotificationActionSummary {
+    Unspecified,
+    Show,
+    Close,
+}
+
+impl TerminalNotificationActionSummary {
+    fn from_wire_i32(value: i32) -> Self {
+        match value {
+            1 => Self::Show,
+            2 => Self::Close,
+            _ => Self::Unspecified,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalNotificationObservationSummary {
+    pub sequence: u64,
+    pub observed_unix_ms: u64,
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub action: TerminalNotificationActionSummary,
+}
+
+impl From<corvid_protocol::wire::TerminalNotificationObservation>
+    for TerminalNotificationObservationSummary
+{
+    fn from(value: corvid_protocol::wire::TerminalNotificationObservation) -> Self {
+        Self {
+            sequence: value.sequence,
+            observed_unix_ms: value.observed_unix_ms,
+            id: value.id,
+            title: value.title,
+            body: value.body,
+            action: TerminalNotificationActionSummary::from_wire_i32(value.action),
         }
     }
 }
@@ -289,11 +309,11 @@ pub struct TerminalInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_vars: Vec<UserVarSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub program_observed_unix_ms: Option<u64>,
+    pub program_status_observed_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_observed_unix_ms: Option<u64>,
-    #[serde(default)]
-    pub response_pending: bool,
+    pub last_input_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_notification: Option<TerminalNotificationObservationSummary>,
 }
 
 impl From<HubTerminalRecord> for TerminalInfo {
@@ -322,9 +342,11 @@ impl From<HubTerminalRecord> for TerminalInfo {
                 .into_iter()
                 .map(UserVarSummary::from)
                 .collect::<Vec<UserVarSummary>>(),
-            program_observed_unix_ms: value.program_observed_unix_ms,
-            response_observed_unix_ms: value.response_observed_unix_ms,
-            response_pending: value.response_pending,
+            program_status_observed_unix_ms: value.program_status_observed_unix_ms,
+            last_input_unix_ms: value.last_input_unix_ms,
+            last_notification: value
+                .last_notification
+                .map(TerminalNotificationObservationSummary::from),
         }
     }
 }
@@ -350,67 +372,11 @@ impl From<HostRecord> for HostInfo {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AttentionKey {
-    pub host_id: Uuid,
-    pub epoch: Uuid,
-    pub terminal_id: Uuid,
-    pub attention_id: String,
-}
-
-impl From<HubAttentionKey> for AttentionKey {
-    fn from(value: HubAttentionKey) -> Self {
-        Self {
-            host_id: value.host_id,
-            epoch: value.epoch,
-            terminal_id: value.terminal_id,
-            attention_id: value.attention_id,
-        }
-    }
-}
-
-impl From<AttentionKey> for HubAttentionKey {
-    fn from(value: AttentionKey) -> Self {
-        Self {
-            host_id: value.host_id,
-            epoch: value.epoch,
-            terminal_id: value.terminal_id,
-            attention_id: value.attention_id,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttentionInfo {
-    pub key: AttentionKey,
-    pub reason: AttentionReason,
-    pub created_unix_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_id: Option<String>,
-    pub session_title: Option<String>,
-    pub acknowledged: bool,
-}
-
-impl From<HubAttentionRecord> for AttentionInfo {
-    fn from(value: HubAttentionRecord) -> Self {
-        Self {
-            key: AttentionKey::from(value.key),
-            reason: AttentionReason::from_wire_i32(value.reason),
-            created_unix_ms: value.created_unix_ms,
-            app_id: value.app_id,
-            session_title: value.session_title,
-            acknowledged: value.acknowledged,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum HubEvent {
     HostStateChanged(HostInfo),
-    AttentionAdded(AttentionInfo),
-    AttentionRemoved { key: AttentionKey },
     TerminalUpserted(TerminalInfo),
     TerminalRemoved { key: TerminalKey },
 }
@@ -421,12 +387,6 @@ impl From<crate::state::HubEvent> for HubEvent {
             crate::state::HubEvent::HostStateChanged(host) => {
                 Self::HostStateChanged(HostInfo::from(host))
             }
-            crate::state::HubEvent::AttentionAdded(att) => {
-                Self::AttentionAdded(AttentionInfo::from(att))
-            }
-            crate::state::HubEvent::AttentionRemoved(key) => Self::AttentionRemoved {
-                key: AttentionKey::from(key),
-            },
             crate::state::HubEvent::TerminalUpserted(term) => {
                 Self::TerminalUpserted(TerminalInfo::from(term))
             }
@@ -507,48 +467,15 @@ mod tests {
                     key: "k".to_owned(),
                     value: "v".to_owned(),
                 }],
-                program_observed_unix_ms: Some(123),
-                response_observed_unix_ms: Some(456),
-                response_pending: false,
+                program_status_observed_unix_ms: Some(123),
+                last_input_unix_ms: Some(456),
+                last_notification: None,
             },
         ));
         let term_json = serde_json::to_string(&term_event).unwrap();
         assert_eq!(
             serde_json::from_str::<HubEvent>(&term_json).unwrap(),
             term_event
-        );
-
-        let att_event =
-            HubEvent::from(crate::state::HubEvent::AttentionAdded(HubAttentionRecord {
-                key: HubAttentionKey {
-                    host_id,
-                    epoch,
-                    terminal_id,
-                    attention_id: "att-1".to_owned(),
-                },
-                reason: 1,
-                created_unix_ms: 999,
-                app_id: Some("codex".to_owned()),
-                session_title: Some("review".to_owned()),
-                acknowledged: false,
-            }));
-        let att_json = serde_json::to_string(&att_event).unwrap();
-        assert_eq!(
-            serde_json::from_str::<HubEvent>(&att_json).unwrap(),
-            att_event
-        );
-
-        let removed_att =
-            HubEvent::from(crate::state::HubEvent::AttentionRemoved(HubAttentionKey {
-                host_id,
-                epoch,
-                terminal_id,
-                attention_id: "att-1".to_owned(),
-            }));
-        let removed_att_json = serde_json::to_string(&removed_att).unwrap();
-        assert_eq!(
-            serde_json::from_str::<HubEvent>(&removed_att_json).unwrap(),
-            removed_att
         );
 
         let removed_term =

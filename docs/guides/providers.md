@@ -55,7 +55,8 @@ explicit `OSC 7501` report (and restored after a full terminal reset `RIS`):
 
 Terminal notification sequences (`OSC 9;<msg>`, `OSC 777;notify;<title>;<body>`,
 `OSC 99;...`) emitted by tools such as Claude Code, Codex CLI, or build scripts
-automatically update `TerminalState` and attention records via `TerminalAttentionTracker` when `OSC 7501` is not active on
+are recorded passively on `TerminalState.last_notification` and synthesized into
+transient response attention by `corvid.ai-agents` when `OSC 7501` is not active on
 that PTY:
 
 - Raises a `ResponseObserved` attention record and surfaces the terminal in

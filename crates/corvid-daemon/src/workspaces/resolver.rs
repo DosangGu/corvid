@@ -541,13 +541,11 @@ mod title_tests {
     use uuid::Uuid;
 
     use super::{Destination, Registry, View, new_launch, resolve_switch};
-    use crate::programs::attention::TerminalAttentionTracker;
     use crate::programs::resume::ProgramResumeTracker;
     use crate::sync::metadata::MetadataUpdates;
     use crate::sync::projection;
     use crate::sync::publication::Publication;
     use crate::terminal::{TabCommand, TuiViewport};
-    use crate::workspaces::controllers::Controllers;
 
     #[test]
     fn launched_agent_tab_follows_automatic_terminal_title() {
@@ -555,15 +553,14 @@ mod title_tests {
         let initial = layout.primary().expect("initial pane");
         let metadata = MetadataUpdates::in_memory((*layout).clone());
         let registry = Registry {
-            attention: TerminalAttentionTracker::default(),
             metadata,
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
             terminals: HashMap::new(),
+            terminal_observations: HashMap::new(),
             terminal_hosts: HashMap::new(),
             terminal_exits: HashMap::new(),
             clients: HashMap::new(),
-            controllers: Controllers::default(),
             generation: 0,
             pane_claims: HashMap::new(),
             pending_exit_closes: HashMap::new(),
@@ -627,15 +624,14 @@ mod title_tests {
         let initial = layout.primary().expect("initial pane");
         let metadata = MetadataUpdates::in_memory((*layout).clone());
         let registry = Registry {
-            attention: TerminalAttentionTracker::default(),
             metadata,
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
             terminals: HashMap::new(),
+            terminal_observations: HashMap::new(),
             terminal_hosts: HashMap::new(),
             terminal_exits: HashMap::new(),
             clients: HashMap::new(),
-            controllers: Controllers::default(),
             generation: 0,
             pane_claims: HashMap::new(),
             pending_exit_closes: HashMap::new(),
@@ -692,15 +688,14 @@ mod title_tests {
         let initial = layout.primary().expect("initial pane");
         let metadata = MetadataUpdates::in_memory((*layout).clone());
         let registry = Registry {
-            attention: TerminalAttentionTracker::default(),
             metadata,
             publication: Publication::seed(projection::layout(&layout)),
             titles: Arc::default(),
             terminals: HashMap::new(),
+            terminal_observations: HashMap::new(),
             terminal_hosts: HashMap::new(),
             terminal_exits: HashMap::new(),
             clients: HashMap::new(),
-            controllers: Controllers::default(),
             generation: 0,
             pane_claims: HashMap::new(),
             pending_exit_closes: HashMap::new(),

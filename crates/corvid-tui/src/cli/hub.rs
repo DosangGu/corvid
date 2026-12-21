@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
-use corvid_hub::dto::{AttentionInfo, HostInfo, HubEvent, HubTopic, TerminalInfo};
-use corvid_hub::{HubAttentionKey, HubClient, HubTerminalTarget};
+use corvid_hub::dto::{HostInfo, HubEvent, HubTopic, TerminalInfo};
+use corvid_hub::{HubClient, HubTerminalTarget};
 use uuid::Uuid;
 
 #[derive(Args)]
@@ -23,13 +23,6 @@ enum HubCommand {
         #[arg(long)]
         json: bool,
     },
-    /// List unresolved or recent attention records.
-    Attention {
-        #[arg(long)]
-        host: Option<Uuid>,
-        #[arg(long)]
-        json: bool,
-    },
     /// List live terminals and empty panes carrying persisted OSC resume metadata.
     Terminals {
         #[arg(long)]
@@ -39,7 +32,7 @@ enum HubCommand {
     },
     /// Stream Hub events (one JSON object per line with --json).
     Events {
-        /// Comma-separated topics: hosts, attention, terminals.
+        /// Comma-separated topics: hosts, terminals.
         #[arg(long, value_delimiter = ',')]
         topics: Vec<String>,
         /// Skip replaying current Hub state on subscribe.
@@ -56,17 +49,6 @@ enum HubCommand {
         epoch: Uuid,
         #[arg(long)]
         terminal: Uuid,
-    },
-    /// Acknowledge an attention record.
-    Ack {
-        #[arg(long)]
-        host: Uuid,
-        #[arg(long)]
-        epoch: Uuid,
-        #[arg(long)]
-        terminal: Uuid,
-        #[arg(long)]
-        attention: String,
     },
 }
 
@@ -113,35 +95,6 @@ async fn run_async(options: Options) -> Result<u32> {
                         corvid_core::layout::clean_title(&host.label),
                         host.connection,
                         host.sequence
-                    )?;
-                }
-            }
-        }
-        HubCommand::Attention { host, json } => {
-            let records: Vec<AttentionInfo> = client
-                .list_attention(host)
-                .await?
-                .into_iter()
-                .map(AttentionInfo::from)
-                .collect();
-            if json {
-                serde_json::to_writer(&mut stdout, &records)?;
-                writeln!(stdout)?;
-            } else {
-                for record in records {
-                    let app = record
-                        .app_id
-                        .as_deref()
-                        .map(corvid_core::layout::clean_title)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "terminal".to_owned());
-                    writeln!(
-                        stdout,
-                        "{}  {}  {:?}  ack={}",
-                        corvid_core::layout::clean_title(&record.key.attention_id),
-                        app,
-                        record.reason,
-                        record.acknowledged
                     )?;
                 }
             }
@@ -221,21 +174,6 @@ async fn run_async(options: Options) -> Result<u32> {
                 })
                 .await?;
         }
-        HubCommand::Ack {
-            host,
-            epoch,
-            terminal,
-            attention,
-        } => {
-            client
-                .acknowledge_attention(HubAttentionKey {
-                    host_id: host,
-                    epoch,
-                    terminal_id: terminal,
-                    attention_id: attention,
-                })
-                .await?;
-        }
     }
     stdout.flush()?;
     Ok(0)
@@ -243,20 +181,15 @@ async fn run_async(options: Options) -> Result<u32> {
 
 fn parse_topics(raw: &[String]) -> Result<Vec<HubTopic>> {
     if raw.is_empty() {
-        return Ok(vec![
-            HubTopic::Hosts,
-            HubTopic::Attention,
-            HubTopic::Terminals,
-        ]);
+        return Ok(vec![HubTopic::Hosts, HubTopic::Terminals]);
     }
     let mut topics = Vec::with_capacity(raw.len());
     for item in raw {
         match item.trim().to_ascii_lowercase().as_str() {
             "hosts" => topics.push(HubTopic::Hosts),
-            "attention" => topics.push(HubTopic::Attention),
             "terminals" => topics.push(HubTopic::Terminals),
             other => {
-                bail!("unknown Hub topic '{other}' (expected hosts, attention, or terminals)")
+                bail!("unknown Hub topic '{other}' (expected hosts or terminals)")
             }
         }
     }
@@ -282,7 +215,7 @@ mod tests {
     fn parses_hub_topics_and_rejects_unknown() {
         assert_eq!(
             parse_topics(&[]).unwrap(),
-            vec![HubTopic::Hosts, HubTopic::Attention, HubTopic::Terminals]
+            vec![HubTopic::Hosts, HubTopic::Terminals]
         );
         assert_eq!(
             parse_topics(&["hosts".into(), "Terminals".into()]).unwrap(),

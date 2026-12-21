@@ -17,12 +17,7 @@ use super::{
 };
 
 const MAX_ACTIVE_TOASTS: usize = 64;
-const TOAST_GROUPS: [&str; 4] = [
-    "desktop-terminal",
-    "desktop-attention",
-    "desktop-plugin",
-    "desktop-system",
-];
+const TOAST_GROUPS: [&str; 3] = ["desktop-terminal", "desktop-plugin", "desktop-system"];
 
 enum Command {
     Send(NotificationRequest),
@@ -374,9 +369,9 @@ mod tests {
                 document.LoadXml(&HSTRING::from(xml))?;
                 let toast = ToastNotification::CreateToastNotification(&document)?;
                 toast.SetTag(&HSTRING::from(tag.as_str()))?;
-                toast.SetGroup(&HSTRING::from("desktop-attention"))?;
+                toast.SetGroup(&HSTRING::from("desktop-plugin"))?;
                 assert_eq!(toast.Tag()?.to_string(), tag);
-                assert_eq!(toast.Group()?.to_string(), "desktop-attention");
+                assert_eq!(toast.Group()?.to_string(), "desktop-plugin");
             }
             Ok(())
         })
@@ -400,7 +395,7 @@ mod tests {
             title: "Title".into(),
             body: "Body".into(),
             sound: false,
-            group: "desktop-attention",
+            group: "desktop-plugin",
             target: ActivationTarget::OpenSettings,
         };
 

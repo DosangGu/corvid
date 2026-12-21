@@ -95,6 +95,8 @@ def run_case(case, *, build, assets, artifacts, target, release):
         cmd = [sys.executable, HERE / "test_remote_update.py", "--build", build]
         if target:
             cmd += ["--target", target]
+        if release:
+            cmd.append("--release")
         if dest := env.get("CORVID_REMOTE_UPDATE_SCREENSHOT"):
             cmd += ["--screenshot", dest]
         subprocess.run(["xvfb-run", "-a", *cmd], cwd=ROOT, env=env, check=True)

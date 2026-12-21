@@ -14,8 +14,8 @@ use corvid_extension_host::{
     PluginSupervisor,
 };
 use corvid_hub::{
-    HostSnapshot, HubAttentionKey, HubAttentionRecord, HubServer, HubTerminalKey,
-    HubTerminalRecord, ProgramResumeInfo, UnavailableActions,
+    HostSnapshot, HubServer, HubTerminalKey, HubTerminalRecord, ProgramResumeInfo,
+    UnavailableActions,
 };
 use corvid_plugin_sdk::{HostClient, HostEvent};
 use corvid_protocol::wire::{ProgramPhase, ProgramStatus, ReportedDirectory, UserVar};
@@ -142,27 +142,6 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
         HostSnapshot {
             epoch: epoch_a,
             sequence: 1,
-            attention: BTreeMap::from([(
-                HubAttentionKey {
-                    host_id: host_a,
-                    epoch: epoch_a,
-                    terminal_id: term_a,
-                    attention_id: "att-1".to_owned(),
-                },
-                HubAttentionRecord {
-                    key: HubAttentionKey {
-                        host_id: host_a,
-                        epoch: epoch_a,
-                        terminal_id: term_a,
-                        attention_id: "att-1".to_owned(),
-                    },
-                    reason: 1,
-                    created_unix_ms: 1_000_000,
-                    app_id: Some("claude".to_owned()),
-                    session_title: Some("Claude Code".to_owned()),
-                    acknowledged: false,
-                },
-            )]),
             terminals: BTreeMap::from([
                 (
                     term_a_key,
@@ -183,9 +162,9 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                         reported_directory: None,
                         execution_context: None,
                         user_vars: Vec::new(),
-                        program_observed_unix_ms: Some(1_000_000),
-                        response_observed_unix_ms: None,
-                        response_pending: false,
+                        program_status_observed_unix_ms: Some(1_000_000),
+                        last_input_unix_ms: None,
+                        last_notification: None,
                     },
                 ),
                 (
@@ -208,9 +187,9 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                         reported_directory: None,
                         execution_context: None,
                         user_vars: Vec::new(),
-                        program_observed_unix_ms: None,
-                        response_observed_unix_ms: None,
-                        response_pending: false,
+                        program_status_observed_unix_ms: None,
+                        last_input_unix_ms: None,
+                        last_notification: None,
                     },
                 ),
             ]),
@@ -362,7 +341,6 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
         HostSnapshot {
             epoch: epoch_b,
             sequence: 1,
-            attention: BTreeMap::new(),
             terminals: BTreeMap::from([(
                 term_b_key,
                 HubTerminalRecord {
@@ -382,9 +360,9 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                     reported_directory: None,
                     execution_context: None,
                     user_vars: Vec::new(),
-                    program_observed_unix_ms: Some(1_000_100),
-                    response_observed_unix_ms: None,
-                    response_pending: false,
+                    program_status_observed_unix_ms: Some(1_000_100),
+                    last_input_unix_ms: None,
+                    last_notification: None,
                 },
             )]),
         },
@@ -501,7 +479,6 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
         HostSnapshot {
             epoch: epoch_1,
             sequence: 1,
-            attention: BTreeMap::new(),
             terminals: BTreeMap::from([
                 (
                     HubTerminalKey {
@@ -534,9 +511,9 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
                         }),
                         execution_context: None,
                         user_vars: Vec::new(),
-                        program_observed_unix_ms: None,
-                        response_observed_unix_ms: None,
-                        response_pending: false,
+                        program_status_observed_unix_ms: None,
+                        last_input_unix_ms: None,
+                        last_notification: None,
                     },
                 ),
                 (
@@ -573,9 +550,9 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
                                 value: "ses_e2e_codex".into(),
                             },
                         ],
-                        program_observed_unix_ms: None,
-                        response_observed_unix_ms: None,
-                        response_pending: false,
+                        program_status_observed_unix_ms: None,
+                        last_input_unix_ms: None,
+                        last_notification: None,
                     },
                 ),
             ]),
@@ -668,7 +645,6 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
         HostSnapshot {
             epoch: epoch_2,
             sequence: 2,
-            attention: BTreeMap::new(),
             terminals: BTreeMap::new(),
         },
     );

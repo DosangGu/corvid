@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use corvid_protocol::wire::hub_event_item::Event as WireEvent;
 use corvid_protocol::wire::{
-    HubAttentionKey as WireAttentionKey, HubAttentionRecord as WireAttentionRecord,
     HubConnectionState as WireConnectionState, HubEventItem, HubFocusTerminal as WireFocusTerminal,
     HubHostRecord as WireHostRecord, HubTerminalKey as WireTerminalKey,
     HubTerminalRecord as WireTerminalRecord,
@@ -9,8 +8,7 @@ use corvid_protocol::wire::{
 use uuid::Uuid;
 
 use crate::state::{
-    HostConnectionState, HostRecord, HubAttentionKey, HubAttentionRecord, HubEvent, HubTerminalKey,
-    HubTerminalRecord, HubTerminalTarget,
+    HostConnectionState, HostRecord, HubEvent, HubTerminalKey, HubTerminalRecord, HubTerminalTarget,
 };
 
 pub fn connection_to_wire(state: HostConnectionState) -> i32 {
@@ -97,9 +95,9 @@ pub fn terminal_to_wire(record: &HubTerminalRecord) -> WireTerminalRecord {
         reported_directory: record.reported_directory.clone(),
         execution_context: record.execution_context.clone(),
         user_vars: record.user_vars.clone(),
-        program_observed_unix_ms: record.program_observed_unix_ms,
-        response_observed_unix_ms: record.response_observed_unix_ms,
-        response_pending: record.response_pending,
+        program_status_observed_unix_ms: record.program_status_observed_unix_ms,
+        last_input_unix_ms: record.last_input_unix_ms,
+        last_notification: record.last_notification.clone(),
     }
 }
 
@@ -121,58 +119,15 @@ pub fn terminal_from_wire(record: &WireTerminalRecord) -> Result<HubTerminalReco
         reported_directory: record.reported_directory.clone(),
         execution_context: record.execution_context.clone(),
         user_vars: record.user_vars.clone(),
-        program_observed_unix_ms: record.program_observed_unix_ms,
-        response_observed_unix_ms: record.response_observed_unix_ms,
-        response_pending: record.response_pending,
-    })
-}
-
-pub fn attention_key_to_wire(key: &HubAttentionKey) -> WireAttentionKey {
-    WireAttentionKey {
-        host_id: key.host_id.to_string(),
-        epoch: key.epoch.to_string(),
-        terminal_id: key.terminal_id.to_string(),
-        attention_id: key.attention_id.clone(),
-    }
-}
-
-pub fn attention_key_from_wire(key: &WireAttentionKey) -> Result<HubAttentionKey> {
-    Ok(HubAttentionKey {
-        host_id: Uuid::parse_str(&key.host_id)?,
-        epoch: Uuid::parse_str(&key.epoch)?,
-        terminal_id: Uuid::parse_str(&key.terminal_id)?,
-        attention_id: key.attention_id.clone(),
-    })
-}
-
-pub fn attention_to_wire(record: &HubAttentionRecord) -> WireAttentionRecord {
-    WireAttentionRecord {
-        key: Some(attention_key_to_wire(&record.key)),
-        reason: record.reason,
-        created_unix_ms: record.created_unix_ms,
-        app_id: record.app_id.clone(),
-        session_title: record.session_title.clone(),
-        acknowledged: record.acknowledged,
-    }
-}
-
-pub fn attention_from_wire(record: &WireAttentionRecord) -> Result<HubAttentionRecord> {
-    let key = attention_key_from_wire(record.key.as_ref().context("missing HubAttentionKey")?)?;
-    Ok(HubAttentionRecord {
-        key,
-        reason: record.reason,
-        created_unix_ms: record.created_unix_ms,
-        app_id: record.app_id.clone(),
-        session_title: record.session_title.clone(),
-        acknowledged: record.acknowledged,
+        program_status_observed_unix_ms: record.program_status_observed_unix_ms,
+        last_input_unix_ms: record.last_input_unix_ms,
+        last_notification: record.last_notification.clone(),
     })
 }
 
 pub fn event_to_wire(event: &HubEvent) -> HubEventItem {
     let inner = match event {
         HubEvent::HostStateChanged(host) => WireEvent::HostStateChanged(host_to_wire(host)),
-        HubEvent::AttentionAdded(att) => WireEvent::AttentionAdded(attention_to_wire(att)),
-        HubEvent::AttentionRemoved(key) => WireEvent::AttentionRemoved(attention_key_to_wire(key)),
         HubEvent::TerminalUpserted(term) => WireEvent::TerminalUpserted(terminal_to_wire(term)),
         HubEvent::TerminalRemoved(key) => WireEvent::TerminalRemoved(terminal_key_to_wire(*key)),
     };
@@ -182,10 +137,6 @@ pub fn event_to_wire(event: &HubEvent) -> HubEventItem {
 pub fn event_from_wire(item: &HubEventItem) -> Result<HubEvent> {
     match item.event.as_ref().context("missing HubEventItem body")? {
         WireEvent::HostStateChanged(host) => Ok(HubEvent::HostStateChanged(host_from_wire(host)?)),
-        WireEvent::AttentionAdded(att) => Ok(HubEvent::AttentionAdded(attention_from_wire(att)?)),
-        WireEvent::AttentionRemoved(key) => {
-            Ok(HubEvent::AttentionRemoved(attention_key_from_wire(key)?))
-        }
         WireEvent::TerminalUpserted(term) => {
             Ok(HubEvent::TerminalUpserted(terminal_from_wire(term)?))
         }
@@ -196,25 +147,6 @@ pub fn event_from_wire(item: &HubEventItem) -> Result<HubEvent> {
 }
 
 pub const HUB_BODY_BUDGET: usize = corvid_protocol::CONTROL_LIMIT - 4096;
-
-pub fn budget_attention_list(
-    items: Vec<WireAttentionRecord>,
-    max_items: usize,
-) -> Vec<WireAttentionRecord> {
-    use prost::Message as _;
-
-    let mut out = Vec::new();
-    let mut bytes = 16usize;
-    for item in items.into_iter().take(max_items) {
-        let item_bytes = item.encoded_len() + 4;
-        if !out.is_empty() && bytes.saturating_add(item_bytes) > HUB_BODY_BUDGET {
-            break;
-        }
-        bytes = bytes.saturating_add(item_bytes);
-        out.push(item);
-    }
-    out
-}
 
 pub fn budget_terminal_list(
     items: Vec<WireTerminalRecord>,
@@ -298,9 +230,9 @@ mod tests {
                 reported_directory: None,
                 execution_context: None,
                 user_vars: Vec::new(),
-                program_observed_unix_ms: Some(1),
-                response_observed_unix_ms: None,
-                response_pending: false,
+                program_status_observed_unix_ms: Some(1),
+                last_input_unix_ms: None,
+                last_notification: None,
             };
             terminals.push(terminal_to_wire(&rec));
             events.push(HubEvent::TerminalUpserted(rec));

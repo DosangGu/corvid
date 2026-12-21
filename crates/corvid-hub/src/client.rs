@@ -4,19 +4,14 @@ use anyhow::{Context, Result};
 use compio::io::util::Splittable;
 use compio::time::timeout;
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{
-    HubAcknowledgeAttention, HubTopic, ListHubAttention, ListHubHosts, ListHubTerminals,
-    SubscribeHubEvents,
-};
+use corvid_protocol::wire::{HubTopic, ListHubHosts, ListHubTerminals, SubscribeHubEvents};
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, FrameRole, HUB_ACTIONS_CAPABILITY,
     HUB_EVENTS_CAPABILITY, PeerRole, ProtocolFault, Session, check_hello_result, hello,
 };
 use uuid::Uuid;
 
-use crate::state::{
-    HostRecord, HubAttentionKey, HubAttentionRecord, HubEvent, HubTerminalRecord, HubTerminalTarget,
-};
+use crate::state::{HostRecord, HubEvent, HubTerminalRecord, HubTerminalTarget};
 use crate::transport::{self, ClientStream};
 use crate::wire;
 
@@ -65,25 +60,6 @@ impl HubClient {
         }
     }
 
-    pub async fn list_attention(
-        &mut self,
-        host_id: Option<Uuid>,
-    ) -> Result<Vec<HubAttentionRecord>> {
-        match self
-            .call(Body::ListHubAttention(ListHubAttention {
-                host_id: host_id.map(|id| id.to_string()),
-            }))
-            .await?
-        {
-            Body::HubAttentionList(list) => list
-                .attention
-                .iter()
-                .map(wire::attention_from_wire)
-                .collect(),
-            other => anyhow::bail!("unexpected Hub reply: {other:?}"),
-        }
-    }
-
     pub async fn list_terminals(
         &mut self,
         host_id: Option<Uuid>,
@@ -106,23 +82,6 @@ impl HubClient {
     pub async fn focus_terminal(&mut self, target: HubTerminalTarget) -> Result<()> {
         match self
             .call(Body::HubFocusTerminal(wire::focus_terminal_to_wire(target)))
-            .await?
-        {
-            Body::HubActionResult(res) if res.ok => Ok(()),
-            Body::HubActionResult(res) => anyhow::bail!(
-                "{}: {}",
-                res.error_code.unwrap_or_else(|| "ActionFailed".into()),
-                res.error_message.unwrap_or_default()
-            ),
-            other => anyhow::bail!("unexpected Hub reply: {other:?}"),
-        }
-    }
-
-    pub async fn acknowledge_attention(&mut self, key: HubAttentionKey) -> Result<()> {
-        match self
-            .call(Body::HubAcknowledgeAttention(HubAcknowledgeAttention {
-                key: Some(wire::attention_key_to_wire(&key)),
-            }))
             .await?
         {
             Body::HubActionResult(res) if res.ok => Ok(()),

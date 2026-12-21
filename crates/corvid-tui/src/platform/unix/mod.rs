@@ -3,17 +3,14 @@ mod start;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use corvid_client::{ControlEndpoint, ControllerRequest, ControllerScope};
+use corvid_client::ControlEndpoint;
 use corvid_protocol::snapshot::SynchronizedSnapshot;
-use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
-    AttentionReason, HelloResult, LayoutRecovery, PersistenceState, ProgramPhase, TerminalState,
-    TuiInputMode,
+    HelloResult, LayoutRecovery, PersistenceState, ProgramPhase, TerminalState, TuiInputMode,
 };
-use uuid::Uuid;
 
-use crate::cli::{ControlRequest, ControllerAction};
+use crate::cli::ControlRequest;
 
 pub(crate) use start::{desktop_handoff, ensure, start, upgrade};
 
@@ -63,11 +60,6 @@ pub(crate) async fn run_control_request(runtime: PathBuf, request: ControlReques
         ControlRequest::Terminals => {
             let cache = corvid_client::snapshot(&runtime).await?;
             print_terminals(&cache);
-            Ok(0)
-        }
-        ControlRequest::Attention => {
-            let cache = corvid_client::snapshot(&runtime).await?;
-            print_attention(&cache);
             Ok(0)
         }
         ControlRequest::Clients => {
@@ -127,64 +119,20 @@ fn print_capabilities(description: HelloResult) -> Result<()> {
     Ok(())
 }
 
-fn print_attention(cache: &SynchronizedSnapshot) {
-    for entry in cache.snapshot().entities() {
-        let Some(EntityBody::Attention(alert)) = &entry.body else {
-            continue;
-        };
-        let reason =
-            AttentionReason::try_from(alert.reason).unwrap_or(AttentionReason::Unspecified);
-        println!(
-            "terminal_id={} attention_id={} reason={reason:?} acknowledged={}",
-            alert.terminal_id,
-            alert.attention_id,
-            alert.acknowledged_unix_ms.is_some(),
-        );
-    }
-}
-
-pub(crate) async fn controller_action(
-    runtime: &std::path::Path,
-    scope: &ControllerScope,
-    request_id: Option<String>,
-    action: ControllerAction,
-) -> Result<u32> {
-    let command = match action {
-        ControllerAction::Ack {
-            terminal_id,
-            attention_id,
-        } => ControllerRequest::Acknowledge {
-            terminal: terminal_id,
-            attention: attention_id,
-        },
-    };
-    let request_id = request_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-    match corvid_client::controller(runtime, scope, request_id, command).await? {
-        Body::AttentionAcknowledged(ack) => println!(
-            "attention_id={} acknowledged_unix_ms={} sequence={}",
-            ack.attention_id, ack.acknowledged_unix_ms, ack.commit_sequence,
-        ),
-        _ => bail!("unexpected controller response"),
-    }
-    Ok(0)
-}
-
 fn print_snapshot(cache: &SynchronizedSnapshot) {
     let mut workspaces = 0;
     let mut terminals = 0;
     let mut clients = 0;
-    let mut attention = 0;
     for entry in cache.snapshot().entities() {
         match &entry.body {
             Some(EntityBody::Workspace(_)) => workspaces += 1,
             Some(EntityBody::Terminal(_)) => terminals += 1,
             Some(EntityBody::Client(_)) => clients += 1,
-            Some(EntityBody::Attention(_)) => attention += 1,
             None => {}
         }
     }
     println!(
-        "host_id={} server_epoch={} sequence={} workspaces={workspaces} terminals={terminals} clients={clients} attention={attention}",
+        "host_id={} server_epoch={} sequence={} workspaces={workspaces} terminals={terminals} clients={clients}",
         cache.session().host_id,
         cache.session().server_epoch,
         cache.snapshot().sequence(),
@@ -223,7 +171,7 @@ fn print_terminal(terminal: &TerminalState) {
         }
     });
     println!(
-        "{} pane={pane} workspace={workspace} tab={tab} app={app} phase={phase} response_pending={}",
-        terminal.terminal_id, terminal.response_pending,
+        "{} pane={pane} workspace={workspace} tab={tab} app={app} phase={phase}",
+        terminal.terminal_id,
     );
 }
