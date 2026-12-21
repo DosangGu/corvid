@@ -181,16 +181,8 @@ impl SettingsView {
         }
         let key = &event.keystroke;
         if key.key == "escape" {
-            self.windows.close_window(window, cx);
-            if let Some(origin) = self.live_origin() {
-                let terminal = origin.window;
-                cx.defer(move |cx| {
-                    let _ = terminal.update(cx, |view, window, cx| {
-                        window.activate_window();
-                        view.focus_terminal(window, cx);
-                    });
-                });
-            }
+            self.windows
+                .close_auxiliary_window(window, self.live_origin(), cx);
             cx.stop_propagation();
             return;
         }

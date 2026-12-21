@@ -221,6 +221,12 @@ impl WorkspaceView {
             view.lifetime.stop();
         })
         .detach();
+        cx.observe_window_activation(window, |view, window, cx| {
+            if window.is_window_active() && window.focused(cx).is_none() {
+                view.restore_focus_if_idle(window, cx);
+            }
+        })
+        .detach();
         if picker {
             view.show_switcher(window, cx);
         } else {
@@ -395,6 +401,22 @@ impl WorkspaceView {
         if let Some(terminal) = &self.terminal {
             let focus = terminal.read(cx).focus_handle().clone();
             window.focus(&focus, cx);
+        }
+    }
+
+    pub(crate) fn restore_focus_if_idle(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.switcher_open
+            || self.menu_open
+            || self.navigation.is_some()
+            || self.creation.is_some()
+            || self.naming.is_some()
+        {
+            return;
+        }
+        if self.terminal.is_some() {
+            self.focus_terminal(window, cx);
+        } else {
+            window.focus(&self.setup_focus, cx);
         }
     }
 

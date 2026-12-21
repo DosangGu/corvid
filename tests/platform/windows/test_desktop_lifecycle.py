@@ -467,13 +467,23 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
         sub = next(h for h in ui.windows(desktop.pid) if h != window)
         ui.keys(sub, "escape")
         wait_for(f"{title} window closed",
-                 lambda: len(ui.windows(desktop.pid)) == 1 and title not in ui.window_titles(desktop.pid),
+                 lambda: (
+                     len(ui.windows(desktop.pid)) == 1
+                     and title not in ui.window_titles(desktop.pid)
+                     and ui.foreground_window() == window
+                 ),
                  desktop)
 
     print("CHECK Quit & relaunch shell continuity", flush=True)
     wait_for_saved_windows(1)
     ui.run_command(window, "Quit Corvid Desktop")
-    assert desktop.wait(timeout=30) == 0, "Windows Desktop failed while quitting"
+    try:
+        assert desktop.wait(timeout=30) == 0, "Windows Desktop failed while quitting"
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(
+            f"Windows Desktop timed out while quitting: windows={ui.windows(desktop.pid)!r}, "
+            f"titles={ui.window_titles(desktop.pid)!r}, fg={ui.foreground_pid()!r}"
+        ) from exc
     wait_for_saved_windows(1)
 
     app2 = processes.enter_context(running([desktop_bin, "--state-dir", state], env, root, log))
@@ -496,7 +506,13 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     wait_for("two Desktop windows before quit", lambda: len(ui.windows(app2.pid)) == 2, app2)
     wait_for_saved_windows(2)
     ui.run_command(window2, "Quit Corvid Desktop")
-    assert app2.wait(timeout=30) == 0, "Windows Desktop failed while quitting with 2 windows"
+    try:
+        assert app2.wait(timeout=30) == 0, "Windows Desktop failed while quitting with 2 windows"
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(
+            f"Windows Desktop timed out while quitting with 2 windows: windows={ui.windows(app2.pid)!r}, "
+            f"titles={ui.window_titles(app2.pid)!r}, fg={ui.foreground_pid()!r}"
+        ) from exc
     wait_for_saved_windows(2)
 
     app3 = processes.enter_context(running([desktop_bin, "--state-dir", state], env, root, log))

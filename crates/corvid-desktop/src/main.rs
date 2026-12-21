@@ -181,14 +181,20 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             cx.text_system(),
         ));
         let quitting = app_windows.clone();
-        #[cfg(unix)]
-        let quit_done = std::sync::Arc::clone(&app_shutdown_done);
-        cx.on_app_quit(move |_| {
+        cx.on_app_quit(move |cx| {
             let pending = quitting.start_shutdown();
+            let timer = cx
+                .background_executor()
+                .timer(desktop_windows::SHUTDOWN_TIMEOUT);
             #[cfg(unix)]
-            let quit_done = std::sync::Arc::clone(&quit_done);
+            let quit_done = std::sync::Arc::clone(&app_shutdown_done);
             async move {
-                desktop_windows::wait_for_shutdown(pending).await;
+                if !desktop_windows::wait_for_shutdown_or_timeout(pending, timer).await {
+                    eprintln!(
+                        "Corvid Desktop shutdown timed out after {:?}; exiting anyway",
+                        desktop_windows::SHUTDOWN_TIMEOUT
+                    );
+                }
                 #[cfg(unix)]
                 quit_done.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -212,7 +218,10 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
 
     let pending = windows.start_shutdown();
     if !pending.is_empty() {
-        corvid_async::task::block_on(desktop_windows::wait_for_shutdown(pending))?;
+        let _ = corvid_async::task::block_on(corvid_async::time::timeout(
+            desktop_windows::SHUTDOWN_TIMEOUT,
+            desktop_windows::wait_for_shutdown(pending),
+        ))?;
     }
     #[cfg(unix)]
     unix_shutdown_done.store(true, std::sync::atomic::Ordering::Release);
