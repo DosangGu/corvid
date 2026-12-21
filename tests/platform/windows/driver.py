@@ -174,6 +174,7 @@ def focus(window):
         time.sleep(0.05)
     if user.GetForegroundWindow() != window:
         raise RuntimeError(f"Cannot activate fixture window {window}; foreground window is {foreground}")
+    time.sleep(0.05)
 
 
 def clipboard(text):

@@ -59,6 +59,8 @@ pub(crate) type PluginShutdownSlot = std::sync::Arc<
     >,
 >;
 
+pub(crate) const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(crate) fn shutdown_plugins_from_slot(slot: &PluginShutdownSlot) {
     let taken = slot
         .lock()
@@ -679,10 +681,21 @@ impl DesktopWindows {
         if self.0.quitting.replace(true) {
             return;
         }
+        if let Some(handle) = self.0.plugins_window.borrow_mut().take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        if let Some(handle) = self.0.settings_window.borrow_mut().take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
         let pending = self.start_shutdown();
         let windows = self.clone();
+        let timer = cx.background_executor().timer(SHUTDOWN_TIMEOUT);
         cx.spawn(async move |cx| {
-            wait_for_shutdown(pending).await;
+            if !wait_for_shutdown_or_timeout(pending, timer).await {
+                eprintln!(
+                    "Corvid Desktop shutdown timed out after {SHUTDOWN_TIMEOUT:?}; quitting anyway"
+                );
+            }
             cx.update(|cx| windows.quit_after_shutdown(cx));
         })
         .detach();
@@ -693,6 +706,38 @@ impl DesktopWindows {
         cx.quit();
     }
 
+    pub(crate) fn close_auxiliary_window(
+        &self,
+        window: &mut Window,
+        origin: Option<WorkspaceOrigin>,
+        cx: &mut App,
+    ) {
+        let id = window.window_handle().window_id();
+        {
+            let mut slot = self.0.plugins_window.borrow_mut();
+            if slot.is_some_and(|h| h.window_id() == id) {
+                *slot = None;
+            }
+        }
+        {
+            let mut slot = self.0.settings_window.borrow_mut();
+            if slot.is_some_and(|h| h.window_id() == id) {
+                *slot = None;
+            }
+        }
+        window.remove_window();
+        if !self.0.quitting.get()
+            && let Some(origin) = origin
+        {
+            cx.defer(move |cx| {
+                let _ = origin.window.update(cx, |view, window, cx| {
+                    window.activate_window();
+                    view.restore_focus_if_idle(window, cx);
+                });
+            });
+        }
+    }
+
     pub fn close_window(&self, window: &mut Window, cx: &mut App) {
         let handle = window.window_handle();
         if self
@@ -700,19 +745,13 @@ impl DesktopWindows {
             .plugins_window
             .borrow()
             .is_some_and(|h| h.window_id() == handle.window_id())
+            || self
+                .0
+                .settings_window
+                .borrow()
+                .is_some_and(|h| h.window_id() == handle.window_id())
         {
-            *self.0.plugins_window.borrow_mut() = None;
-            window.remove_window();
-            return;
-        }
-        if self
-            .0
-            .settings_window
-            .borrow()
-            .is_some_and(|h| h.window_id() == handle.window_id())
-        {
-            *self.0.settings_window.borrow_mut() = None;
-            window.remove_window();
+            self.close_auxiliary_window(window, self.fallback_workspace_origin(), cx);
             return;
         }
         let id = self
@@ -1221,10 +1260,21 @@ impl DesktopWindows {
 
     pub fn start_shutdown(&self) -> Vec<watch::Receiver<()>> {
         self.0.quitting.set(true);
-        if let Some(mut notifications) = self.0.notifications.borrow_mut().take() {
-            notifications.shutdown();
-        }
         let mut pending = Vec::new();
+        if let Some(mut notifications) = self.0.notifications.borrow_mut().take() {
+            let (done_tx, done_rx) = watch::channel(());
+            if std::thread::Builder::new()
+                .name("corvid-notify-shutdown".into())
+                .spawn(move || {
+                    notifications.shutdown();
+                    drop(notifications);
+                    let _ = done_tx.send(());
+                })
+                .is_ok()
+            {
+                pending.push(done_rx);
+            }
+        }
         pending.extend(self.0.host_registry.borrow_mut().take_shutdown_watchers());
         if let Some(mut services) = self.0.plugins.borrow_mut().take() {
             services.supervisor_stop.take();
@@ -1268,5 +1318,46 @@ impl DesktopWindows {
 pub async fn wait_for_shutdown(pending: Vec<watch::Receiver<()>>) {
     for mut shutdown in pending {
         let _ = shutdown.changed().await;
+    }
+}
+
+pub async fn wait_for_shutdown_or_timeout(
+    pending: Vec<watch::Receiver<()>>,
+    timer: impl std::future::Future<Output = ()>,
+) -> bool {
+    corvid_async::pin!(timer);
+    let wait = wait_for_shutdown(pending);
+    corvid_async::pin!(wait);
+    corvid_async::select! {
+        () = &mut wait => true,
+        () = &mut timer => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_shutdown_or_timeout_reports_completion_and_timeout() {
+        corvid_async::task::block_on(async {
+            let (tx, rx) = watch::channel(());
+            drop(tx);
+            let completed = wait_for_shutdown_or_timeout(
+                vec![rx],
+                corvid_async::time::sleep(std::time::Duration::from_secs(5)),
+            )
+            .await;
+            assert!(completed);
+
+            let (_stalled_tx, stalled_rx) = watch::channel(());
+            let timed_out = wait_for_shutdown_or_timeout(
+                vec![stalled_rx],
+                corvid_async::time::sleep(std::time::Duration::from_millis(20)),
+            )
+            .await;
+            assert!(!timed_out);
+        })
+        .unwrap();
     }
 }
