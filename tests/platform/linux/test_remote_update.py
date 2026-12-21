@@ -61,9 +61,15 @@ def verify(args, root, test_binary):
     target = f"{platform.machine()}-unknown-linux-musl"
     bundle = root / "daemon" / target
     bundle.mkdir(parents=True)
-    payload = (root / "corvidd").read_bytes()
-    # The fixture only verifies dispatch, so the host-native test binary can stand
-    # in for the release's musl bundle without claiming musl runtime coverage.
+    # The fixture only verifies dispatch, not remote binary execution. Release
+    # qualification reuses the release corvidd binary; unstripped debug
+    # binaries can exceed the 32 MiB remote bundle cap, so debug runs use a
+    # synthetic payload instead.
+    payload = (
+        (root / "corvidd").read_bytes()
+        if args.release
+        else b"corvid-debug-fixture-daemon-payload\n"
+    )
     (bundle / "corvid").write_bytes(payload)
     (bundle / "manifest.json").write_text(json.dumps({
         "schema_version": 1, "target": target, "version": current,
