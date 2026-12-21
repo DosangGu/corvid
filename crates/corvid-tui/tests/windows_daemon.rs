@@ -209,8 +209,9 @@ async fn tab_rename_survives_a_split_and_panes_follow_their_terminals() -> Resul
     tui.wait_for("Tab 1")?;
 
     tui.send(b"\x1dpx")?;
-    tui.wait_without("SPLIT_AUTO")?;
     wait_for_title(&runtime, "AUTO_TWO", "AUTO_TWO").await?;
+    tui.wait_without("│")?;
+    tui.wait_for("[1 AUTO_TWO")?;
     tui.send(b"exit\r")?;
     tui.expect_exit(0)?;
     Ok(())
@@ -874,8 +875,10 @@ async fn retains_the_windows_shell_across_tui_detach() -> Result<()> {
     second.send(b"\x1dpx")?;
     wait_for_layout(&runtime, 2, &original, false).await?;
     second.wait_without("CLOSE_SOURCE")?;
+    second.wait_without("│")?;
     second.send(b"\x1dtx")?;
     wait_for_layout(&runtime, 1, &original, true).await?;
+    second.wait_without("[2 ")?;
     second.wait_for("[1 ")?;
 
     second.send(b"exit 7\r")?;
@@ -1393,8 +1396,13 @@ impl Tui {
     fn wait_without(&mut self, marker: &str) -> Result<()> {
         let deadline = Instant::now() + WAIT;
         while self.screen_contains(marker) {
-            self.read(deadline)
-                .with_context(|| format!("waiting for the screen to retire {marker}"))?;
+            self.read(deadline).with_context(|| {
+                let console = self.console.lock().unwrap();
+                format!(
+                    "waiting for the screen to retire {marker}; screen: {:?}",
+                    console.screen.screen().contents()
+                )
+            })?;
         }
         Ok(())
     }
@@ -1414,7 +1422,17 @@ impl Tui {
                 }
                 return Ok(());
             }
-            ensure!(Instant::now() < deadline, "TUI did not exit");
+            if Instant::now() >= deadline {
+                let console = self.console.lock().unwrap();
+                let queries = console.screen.callbacks();
+                bail!(
+                    "TUI did not exit; ConPTY queries: attributes={}, cursor={}, screen: {:?}, console tail: {:?}",
+                    queries.attributes,
+                    queries.cursor_position,
+                    console.screen.screen().contents(),
+                    String::from_utf8_lossy(&console.output_tail),
+                );
+            }
             let _ = self.read(Instant::now() + Duration::from_millis(25));
         }
     }
