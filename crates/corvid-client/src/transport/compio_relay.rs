@@ -115,12 +115,6 @@ async fn forward(
 }
 
 fn is_peer_closed(error: &io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
-    ) {
-        return true;
-    }
     #[cfg(windows)]
     if error.raw_os_error().is_some_and(|code| {
         matches!(
@@ -132,7 +126,10 @@ fn is_peer_closed(error: &io::Error) -> bool {
     }) {
         return true;
     }
-    false
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
+    )
 }
 
 async fn bootstrap_fault(
