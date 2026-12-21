@@ -14,9 +14,8 @@ use corvid_extension_host::{
 };
 use corvid_hub::{HubHandle, HubServer, UnavailableActions, extract_host_snapshot_from_entities};
 use corvid_protocol::wire::{
-    ScmPrQueryRequest, ScmPrQueryResponse, ServiceResponse, WorkspaceGitQueryRequest,
-    WorkspaceGitQueryResponse, WorkspaceListDirRequest, WorkspaceListDirResponse,
-    WorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    ServiceResponse, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirRequest,
+    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use uuid::Uuid;
@@ -615,12 +614,6 @@ impl ExtensionHostMediator for DaemonMediator {
         let root =
             crate::workspaces::io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
         crate::workspaces::io::query_workspace_git(&root, &req)
-    }
-
-    fn scm_pr_query(&self, req: ScmPrQueryRequest) -> Result<ScmPrQueryResponse, ProtocolFault> {
-        let root =
-            crate::workspaces::io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
-        crate::workspaces::scm_pr::query_scm_pr(&root, &req)
     }
 }
 

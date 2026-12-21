@@ -11,9 +11,8 @@ use corvid_protocol::wire::{
     LaunchPluginPane, ListHubAttention, ListHubHosts, ListHubTerminals, PluginCommandContribution,
     PluginHttpHeader, PluginHttpRequest, PluginLaunchTarget as WireLaunchTarget, PluginRetired,
     PluginStorageDelete, PluginStorageGet, PluginStorageSet, PublishServiceEvent, RegisterPlugin,
-    RegisterPluginCommands, RegisterService, RequestSessionRestore,
-    ScmPrQueryRequest as WireScmPrQueryRequest, SendPluginNotification, ServiceResponse,
-    SessionRestoreMode, SubscribeHubEvents, SubscribeService,
+    RegisterPluginCommands, RegisterService, RequestSessionRestore, SendPluginNotification,
+    ServiceResponse, SessionRestoreMode, SubscribeHubEvents, SubscribeService,
     WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
     WorkspaceListDirRequest as WireWorkspaceListDirRequest,
     WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
@@ -31,9 +30,9 @@ use crate::types::{
     AttentionInfo, AttentionKey, FocusTarget, HostEvent, HostInfo, HttpHeader, HttpRequest,
     HttpResponse, HubEvent, HubTopic, PaneLaunchRequest, PaneLaunchTarget, PluginCommand,
     PluginNotification, PluginNotificationAction, RestoreSessionMode, RestoreSessionRequest,
-    ScmPrQueryRequest, ScmPrQueryResponse, ServiceCall, ServiceEvent, TerminalInfo,
-    WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
-    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    ServiceCall, ServiceEvent, TerminalInfo, WorkspaceDirEntry, WorkspaceGitQueryRequest,
+    WorkspaceGitQueryResponse, WorkspaceListDirResponse, WorkspaceReadFileRequest,
+    WorkspaceReadFileResponse,
 };
 
 const SDK_RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -851,30 +850,6 @@ impl HostClient {
         .await
     }
 
-    fn scm_pr_query_body(request: ScmPrQueryRequest) -> Body {
-        Body::ScmPrQueryRequest(WireScmPrQueryRequest {
-            workspace_id: request.workspace_id.to_string(),
-            op: request.op,
-            pr_number: request.pr_number,
-            args: request.args,
-            body_text: request.body_text,
-            confirmed: request.confirmed,
-            host_id: request.host_id.map(|id| id.to_string()),
-        })
-    }
-
-    pub fn scm_pr_query(&self, request: ScmPrQueryRequest) -> Result<ScmPrQueryResponse, SdkError> {
-        self.call_rpc_sync(Self::scm_pr_query_body(request), decode_scm_pr_query)
-    }
-
-    pub async fn scm_pr_query_async(
-        &self,
-        request: ScmPrQueryRequest,
-    ) -> Result<ScmPrQueryResponse, SdkError> {
-        self.call_rpc_async(Self::scm_pr_query_body(request), decode_scm_pr_query)
-            .await
-    }
-
     fn register_commands_body(&self, commands: &[PluginCommand]) -> Body {
         Body::RegisterPluginCommands(RegisterPluginCommands {
             plugin_id: self.plugin_id.clone(),
@@ -1151,18 +1126,6 @@ fn decode_workspace_git_query(body: Body) -> Result<WorkspaceGitQueryResponse, S
             exit_code: r.exit_code,
         }),
         other => Err(unexpected_reply("WorkspaceGitQueryResponse", other)),
-    }
-}
-
-fn decode_scm_pr_query(body: Body) -> Result<ScmPrQueryResponse, SdkError> {
-    match body {
-        Body::ScmPrQueryResponse(r) => Ok(ScmPrQueryResponse {
-            stdout: r.stdout,
-            stderr: r.stderr,
-            exit_code: r.exit_code,
-            truncated: r.truncated,
-        }),
-        other => Err(unexpected_reply("ScmPrQueryResponse", other)),
     }
 }
 

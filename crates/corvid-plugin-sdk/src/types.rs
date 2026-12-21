@@ -155,26 +155,6 @@ pub struct WorkspaceGitQueryResponse {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScmPrQueryRequest {
-    pub workspace_id: Uuid,
-    pub op: String,
-    pub pr_number: Option<u32>,
-    pub args: Vec<String>,
-    pub body_text: Option<String>,
-    pub confirmed: bool,
-    #[serde(default)]
-    pub host_id: Option<Uuid>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScmPrQueryResponse {
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub exit_code: i32,
-    pub truncated: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PluginNotificationAction {
     FocusTerminal(FocusTarget),

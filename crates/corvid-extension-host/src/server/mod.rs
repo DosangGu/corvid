@@ -19,10 +19,9 @@ use corvid_protocol::local::{
 };
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    HubEventBatch, ScmPrQueryRequest, ScmPrQueryResponse, ServiceCallRequest, ServiceEventBatch,
-    ServiceProviderChanged, ServiceResponse, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
-    WorkspaceListDirRequest, WorkspaceListDirResponse, WorkspaceReadFileRequest,
-    WorkspaceReadFileResponse,
+    HubEventBatch, ServiceCallRequest, ServiceEventBatch, ServiceProviderChanged, ServiceResponse,
+    WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirRequest,
+    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
 use uuid::Uuid;
 
@@ -199,7 +198,6 @@ pub trait ExtensionHostMediator: Send + Sync {
         &self,
         req: WorkspaceGitQueryRequest,
     ) -> Result<WorkspaceGitQueryResponse, ProtocolFault>;
-    fn scm_pr_query(&self, req: ScmPrQueryRequest) -> Result<ScmPrQueryResponse, ProtocolFault>;
 }
 
 pub struct UnavailableMediator;
@@ -229,13 +227,6 @@ impl ExtensionHostMediator for UnavailableMediator {
         &self,
         _req: WorkspaceGitQueryRequest,
     ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
-        Err(ProtocolFault::new(
-            "UnsupportedCapability",
-            "workspace mediation is unavailable on this host",
-        ))
-    }
-
-    fn scm_pr_query(&self, _req: ScmPrQueryRequest) -> Result<ScmPrQueryResponse, ProtocolFault> {
         Err(ProtocolFault::new(
             "UnsupportedCapability",
             "workspace mediation is unavailable on this host",

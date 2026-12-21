@@ -14,10 +14,10 @@ pub use types::{
     HubEvent, HubTopic, PaneLaunchRequest, PaneLaunchTarget, PermissionTargetScope, PluginCommand,
     PluginManifest, PluginNotification, PluginNotificationAction, PluginPermission, PluginTrust,
     ProgramPhase, ProgramResumeSummary, ProgramStatusSummary, ProgramWaitKind,
-    ReportedDirectorySummary, RestoreSessionMode, RestoreSessionRequest, ScmPrQueryRequest,
-    ScmPrQueryResponse, ServiceCall, ServiceEvent, TerminalInfo, TerminalKey, TerminalTarget,
-    UserVarSummary, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
-    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    ReportedDirectorySummary, RestoreSessionMode, RestoreSessionRequest, ServiceCall, ServiceEvent,
+    TerminalInfo, TerminalKey, TerminalTarget, UserVarSummary, WorkspaceDirEntry,
+    WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirResponse,
+    WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
 
 #[cfg(any(unix, test))]

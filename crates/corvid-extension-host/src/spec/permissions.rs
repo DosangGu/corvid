@@ -27,13 +27,6 @@ pub enum PluginPermission {
     ReadWorkspaceFiles,
     #[serde(rename = "read.workspace_git")]
     ReadWorkspaceGit,
-    #[serde(rename = "scm.pr.read")]
-    ScmPrRead,
-    /// High-trust PR write permission (e.g. posting review comments via `gh`).
-    /// Granted at install/enable time; `ScmPrQueryRequest::confirmed` is a
-    /// plugin-side acknowledgement safety latch, not an interactive host prompt.
-    #[serde(rename = "scm.pr.write")]
-    ScmPrWrite,
     #[serde(rename = "storage.private")]
     StoragePrivate,
     #[serde(rename = "net.http")]
@@ -71,9 +64,9 @@ pub enum PermissionTargetScope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityBoundary {
-    /// Reads Corvid or mediated workspace/SCM metadata without side effects.
+    /// Reads Corvid or mediated workspace metadata without side effects.
     ReadOnly,
-    /// Mutates Corvid runtime state, focus, workspaces, or external SCM state.
+    /// Mutates Corvid runtime state, focus, or workspaces.
     Mutating,
     /// Performs mediated outbound HTTP or cross-plugin service calls.
     ExternalIo,
@@ -94,8 +87,6 @@ impl PluginPermission {
         Self::ActionRestoreSession,
         Self::ReadWorkspaceFiles,
         Self::ReadWorkspaceGit,
-        Self::ScmPrRead,
-        Self::ScmPrWrite,
         Self::StoragePrivate,
         Self::NetHttp,
         Self::ServiceProvide,
@@ -118,8 +109,6 @@ impl PluginPermission {
             Self::ActionRestoreSession => "action.restore_session",
             Self::ReadWorkspaceFiles => "read.workspace_files",
             Self::ReadWorkspaceGit => "read.workspace_git",
-            Self::ScmPrRead => "scm.pr.read",
-            Self::ScmPrWrite => "scm.pr.write",
             Self::StoragePrivate => "storage.private",
             Self::NetHttp => "net.http",
             Self::ServiceProvide => "service.provide",
@@ -143,8 +132,6 @@ impl PluginPermission {
             "action.restore_session" => Some(Self::ActionRestoreSession),
             "read.workspace_files" => Some(Self::ReadWorkspaceFiles),
             "read.workspace_git" => Some(Self::ReadWorkspaceGit),
-            "scm.pr.read" => Some(Self::ScmPrRead),
-            "scm.pr.write" => Some(Self::ScmPrWrite),
             "storage.private" => Some(Self::StoragePrivate),
             "net.http" => Some(Self::NetHttp),
             "service.provide" => Some(Self::ServiceProvide),
@@ -167,10 +154,7 @@ impl PluginPermission {
             | Self::ActionAckAttention
             | Self::ActionLaunchPane
             | Self::ActionRestoreSession => PermissionTargetScope::Daemon,
-            Self::ReadWorkspaceFiles
-            | Self::ReadWorkspaceGit
-            | Self::ScmPrRead
-            | Self::ScmPrWrite => PermissionTargetScope::Workspace,
+            Self::ReadWorkspaceFiles | Self::ReadWorkspaceGit => PermissionTargetScope::Workspace,
             Self::StoragePrivate
             | Self::NetHttp
             | Self::ServiceProvide
@@ -190,13 +174,11 @@ impl PluginPermission {
             | Self::ReadUserVars
             | Self::ReadAttention
             | Self::ReadWorkspaceFiles
-            | Self::ReadWorkspaceGit
-            | Self::ScmPrRead => CapabilityBoundary::ReadOnly,
+            | Self::ReadWorkspaceGit => CapabilityBoundary::ReadOnly,
             Self::ActionFocus
             | Self::ActionAckAttention
             | Self::ActionLaunchPane
-            | Self::ActionRestoreSession
-            | Self::ScmPrWrite => CapabilityBoundary::Mutating,
+            | Self::ActionRestoreSession => CapabilityBoundary::Mutating,
             Self::NetHttp | Self::ServiceProvide | Self::ServiceConsume => {
                 CapabilityBoundary::ExternalIo
             }
@@ -245,10 +227,6 @@ mod tests {
         assert_eq!(
             PluginPermission::ReadWorkspaceFiles.target_scope(),
             PermissionTargetScope::Workspace
-        );
-        assert_eq!(
-            PluginPermission::ScmPrWrite.capability_boundary(),
-            CapabilityBoundary::Mutating
         );
         assert_eq!(
             PluginPermission::NetHttp.target_scope(),

@@ -248,33 +248,6 @@ impl Control<'_> {
                     .await
                 }
             }
-            Ok(Body::ScmPrQueryRequest(req)) => {
-                if !self.negotiated.mediation {
-                    Body::Error(
-                        ProtocolFault::new(
-                            "UnsupportedCapability",
-                            "workspace mediation was not negotiated",
-                        )
-                        .into_wire(),
-                    )
-                } else if let Err(fault) =
-                    validate_optional_host_id(req.host_id.as_deref(), &self.session.host_id)
-                {
-                    Body::Error(fault.into_wire())
-                } else {
-                    let req = req.clone();
-                    let metadata = self.metadata.clone();
-                    run_blocking_mediation(move || {
-                        let root = crate::workspaces::io::resolve_workspace_root(
-                            &metadata,
-                            &req.workspace_id,
-                        )?;
-                        crate::workspaces::scm_pr::query_scm_pr(&root, &req)
-                            .map(Body::ScmPrQueryResponse)
-                    })
-                    .await
-                }
-            }
             Ok(Body::CallService(call)) => {
                 if !self.negotiated.remote_service_bus {
                     Body::Error(
