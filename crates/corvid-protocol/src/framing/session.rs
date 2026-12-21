@@ -289,7 +289,6 @@ impl Session {
                 | Body::WorkspaceReadFileRequest(_)
                 | Body::WorkspaceListDirRequest(_)
                 | Body::WorkspaceGitQueryRequest(_)
-                | Body::ScmPrQueryRequest(_)
                 | Body::SendPluginNotification(_)
                 | Body::DismissPluginNotification(_)
                 | Body::SubscribeHubEvents(_)
@@ -325,7 +324,6 @@ impl Session {
                 | Body::WorkspaceReadFileRequest(_)
                 | Body::WorkspaceListDirRequest(_)
                 | Body::WorkspaceGitQueryRequest(_)
-                | Body::ScmPrQueryRequest(_)
                 | Body::CallService(_),
             ) => Ok(body),
             (PeerRole::Tui, Body::Attach(attach)) => {

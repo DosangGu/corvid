@@ -410,19 +410,6 @@ impl ControlEndpoint {
             _ => bail!("unexpected response to WorkspaceGitQueryRequest"),
         }
     }
-
-    pub async fn scm_pr_query(
-        &self,
-        req: corvid_protocol::wire::ScmPrQueryRequest,
-    ) -> Result<corvid_protocol::wire::ScmPrQueryResponse> {
-        match self
-            .request_workspace_mediation(Body::ScmPrQueryRequest(req))
-            .await?
-        {
-            Body::ScmPrQueryResponse(resp) => Ok(resp),
-            _ => bail!("unexpected response to ScmPrQueryRequest"),
-        }
-    }
 }
 
 fn relay_failure(diagnostic: &[u8]) -> ProtocolFault {

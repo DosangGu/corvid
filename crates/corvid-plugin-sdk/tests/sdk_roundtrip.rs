@@ -739,10 +739,10 @@ fn sdk_host_targeted_calls_forward_host_and_workspace_ids() {
     };
     use corvid_protocol::ProtocolFault;
     use corvid_protocol::wire::{
-        ScmPrQueryRequest as WireScmPrQueryRequest, ScmPrQueryResponse, ServiceResponse,
-        WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
-        WorkspaceListDirRequest as WireWorkspaceListDirRequest, WorkspaceListDirResponse,
-        WorkspaceReadFileRequest as WireWorkspaceReadFileRequest, WorkspaceReadFileResponse,
+        ServiceResponse, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
+        WorkspaceGitQueryResponse, WorkspaceListDirRequest as WireWorkspaceListDirRequest,
+        WorkspaceListDirResponse, WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
+        WorkspaceReadFileResponse,
     };
 
     struct RemoteHostMediator {
@@ -814,18 +814,6 @@ fn sdk_host_targeted_calls_forward_host_and_workspace_ids() {
                 exit_code: 0,
             })
         }
-
-        fn scm_pr_query(
-            &self,
-            req: WireScmPrQueryRequest,
-        ) -> Result<ScmPrQueryResponse, ProtocolFault> {
-            Ok(ScmPrQueryResponse {
-                stdout: req.host_id.unwrap_or_default().into_bytes(),
-                stderr: Vec::new(),
-                exit_code: 0,
-                truncated: false,
-            })
-        }
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -851,8 +839,7 @@ fn sdk_host_targeted_calls_forward_host_and_workspace_ids() {
                 "action.launch_pane",
                 "action.restore_session",
                 "read.workspace_files",
-                "read.workspace_git",
-                "scm.pr.read"
+                "read.workspace_git"
             ]
         }"#,
     )
@@ -888,7 +875,6 @@ fn sdk_host_targeted_calls_forward_host_and_workspace_ids() {
             PluginPermission::ActionRestoreSession,
             PluginPermission::ReadWorkspaceFiles,
             PluginPermission::ReadWorkspaceGit,
-            PluginPermission::ScmPrRead,
         ],
     )
     .unwrap();

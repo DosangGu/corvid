@@ -11,10 +11,9 @@ use corvid_extension_host::server::{
 };
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    FocusDesktopTarget, InvokePluginAction, RegisterPlugin, ScmPrQueryRequest, ScmPrQueryResponse,
-    ServiceResponse, SessionRestoreMode, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
-    WorkspaceListDirRequest, WorkspaceListDirResponse, WorkspaceReadFileRequest,
-    WorkspaceReadFileResponse,
+    FocusDesktopTarget, InvokePluginAction, RegisterPlugin, ServiceResponse, SessionRestoreMode,
+    WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirRequest,
+    WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
 use corvid_protocol::{
     CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
@@ -1230,18 +1229,6 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
                 exit_code: 0,
             })
         }
-
-        fn scm_pr_query(
-            &self,
-            req: ScmPrQueryRequest,
-        ) -> Result<ScmPrQueryResponse, ProtocolFault> {
-            Ok(ScmPrQueryResponse {
-                stdout: req.op.into_bytes(),
-                stderr: Vec::new(),
-                exit_code: 0,
-                truncated: false,
-            })
-        }
     }
 
     let dir = tempdir().unwrap();
@@ -1264,7 +1251,7 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
             "kind": ["background-service"],
             "min_corvid_version": "0.15.0",
             "entrypoint": { "unix": "reviewer" },
-            "permissions": ["read.workspace_files", "read.workspace_git", "scm.pr.read"]
+            "permissions": ["read.workspace_files", "read.workspace_git"]
         }"#,
     )
     .unwrap();
@@ -1310,7 +1297,6 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
                 requested_permissions: vec![
                     "read.workspace_files".into(),
                     "read.workspace_git".into(),
-                    "scm.pr.read".into(),
                 ],
                 auth_token: Some(token_rev),
             }),
@@ -1372,48 +1358,6 @@ async fn workspace_and_scm_mediation_enforces_permissions_and_roundtrips() {
     assert!(matches!(
         reader.next_envelope().await.unwrap().unwrap().body,
         Some(Body::WorkspaceGitQueryResponse(r)) if r.stdout == b"status"
-    ));
-
-    // Allowed scm.pr.read round-trip.
-    writer
-        .envelope(&session.envelope(
-            Some("pr-1".into()),
-            Body::ScmPrQueryRequest(ScmPrQueryRequest {
-                workspace_id: Uuid::new_v4().to_string(),
-                op: "list".into(),
-                pr_number: None,
-                args: Vec::new(),
-                body_text: None,
-                confirmed: false,
-                host_id: None,
-            }),
-        ))
-        .await
-        .unwrap();
-    assert!(matches!(
-        reader.next_envelope().await.unwrap().unwrap().body,
-        Some(Body::ScmPrQueryResponse(r)) if r.stdout == b"list"
-    ));
-
-    // Denied scm.pr.write without permission or confirmation.
-    writer
-        .envelope(&session.envelope(
-            Some("pr-write-denied".into()),
-            Body::ScmPrQueryRequest(ScmPrQueryRequest {
-                workspace_id: Uuid::new_v4().to_string(),
-                op: "review_comment".into(),
-                pr_number: Some(12),
-                args: Vec::new(),
-                body_text: Some("hi".into()),
-                confirmed: true,
-                host_id: None,
-            }),
-        ))
-        .await
-        .unwrap();
-    assert!(matches!(
-        reader.next_envelope().await.unwrap().unwrap().body,
-        Some(Body::Error(_))
     ));
 
     drop((writer, reader));
@@ -2428,18 +2372,6 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
                 stdout: b"ok".to_vec(),
                 truncated: false,
                 exit_code: 0,
-            })
-        }
-
-        fn scm_pr_query(
-            &self,
-            _req: ScmPrQueryRequest,
-        ) -> std::result::Result<ScmPrQueryResponse, ProtocolFault> {
-            Ok(ScmPrQueryResponse {
-                stdout: b"ok".to_vec(),
-                stderr: Vec::new(),
-                exit_code: 0,
-                truncated: false,
             })
         }
     }

@@ -383,44 +383,6 @@ pub(super) async fn handle_rpc(
                 },
             )
         }
-        Body::ScmPrQueryRequest(req) => {
-            let is_write = req.op == "review_comment";
-            // `scm.pr.write` is granted at plugin install/enable time; `req.confirmed`
-            // is a plugin-side safety latch rather than an interactive host UI prompt.
-            if is_write && !req.confirmed {
-                return Some(Body::Error(
-                    ProtocolFault::new(
-                        "PermissionDenied",
-                        "scm.pr write operation requires explicit confirmation",
-                    )
-                    .into_wire(),
-                ));
-            }
-            let perm = if is_write {
-                PluginPermission::ScmPrWrite
-            } else {
-                PluginPermission::ScmPrRead
-            };
-            let mediator = match resolve_workspace_mediator(
-                handle,
-                plugin_id,
-                granted,
-                perm,
-                &req.workspace_id,
-                req.host_id.as_deref(),
-            ) {
-                Ok(mediator) => mediator,
-                Err(fault) => return Some(Body::Error(fault.into_wire())),
-            };
-            spawn_async_rpc(
-                handle,
-                plugin_id,
-                reply_tx,
-                request_id,
-                "corvid-workspace-mediator",
-                move || mediator.scm_pr_query(req).map(Body::ScmPrQueryResponse),
-            )
-        }
         Body::RegisterService(reg) => {
             if !granted.contains(&PluginPermission::ServiceProvide) {
                 return Some(Body::Error(

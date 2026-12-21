@@ -7,7 +7,6 @@ pub(crate) mod io;
 mod leases;
 mod resolver;
 mod restore;
-pub(crate) mod scm_pr;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

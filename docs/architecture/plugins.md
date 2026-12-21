@@ -35,14 +35,14 @@ Plugin capabilities are classified along two orthogonal axes: **Target Scope** (
 |---|---|---|---|
 | **Client-local** | Local process / window | Desktop UI (`ui.surface`, `ui.settings`, `ui.commands`), OS notifications (`ui.notifications`), `storage.private`, allowlisted `net.http` | Implemented |
 | **Pane / Terminal** | `(host_id, epoch, pane_id \| terminal_id)` | Focus routing, attention acknowledgment, normalized OSC/`user_vars` observation, session resume | Implemented |
-| **Workspace** | `(host_id, workspace_id)` | Workspace file read (`read.workspace_files`), directory listing, git queries (`read.workspace_git`), SCM PR queries (`scm.pr.read` / `scm.pr.write`), session restore, pane launch | Implemented |
+| **Workspace** | `(host_id, workspace_id)` | Workspace file read (`read.workspace_files`), directory listing, git queries (`read.workspace_git`), session restore, pane launch | Implemented |
 | **Host (`= Daemon`)** | `host_id` | Single-daemon status, remote plugin execution (`PluginScope::Remote`), host-scoped control actions such as reconnect | Partial (host state implemented; host-scoped control actions such as reconnect proposed) |
 | **Fleet (Multi-Host)** | `host_id = None` | Cross-host aggregation across local and all connected SSH/WSL daemons (`corvid.ai-agents`, `corvid.agent-deck`, cross-host attention) | Target architecture tracked in `#938` |
 
 ### Axis B — Capability Boundary (Resource Tier)
 
 1. **Control-plane (Daemon metadata & safe actions)** — Implemented for `PluginTrust::Bundled` and `PluginTrust::User`. Exposes host records, terminal metadata, attention records, exact focus, attention acknowledgment, pane launch, and session restore through `HubServer` and `ExtensionServer`.
-2. **Workspace-sandboxed** — Implemented for `PluginTrust::Bundled` and `PluginTrust::User` (high-trust authorization at install/enable time). Mediated by `ExtensionHostMediator` (`DesktopMediator` / `DaemonMediator`), strictly confined to the target workspace root (`workspace_read_file`, `workspace_list_dir`, `workspace_git_query`, `scm_pr_query`). Path traversal or access outside the workspace root is rejected.
+2. **Workspace-sandboxed** — Implemented for `PluginTrust::Bundled` and `PluginTrust::User` (high-trust authorization at install/enable time). Mediated by `ExtensionHostMediator` (`DesktopMediator` / `DaemonMediator`), strictly confined to the target workspace root (`workspace_read_file`, `workspace_list_dir`, `workspace_git_query`). Path traversal or access outside the workspace root is rejected.
 
 ### Absolute Forbidden / Excluded Capabilities (Locked Invariant)
 
@@ -88,7 +88,7 @@ snapshot_hub (shared Watch stream per endpoint/host)
 ### Key Properties of the Target Architecture
 
 1. **App-scoped lifecycle**: `DesktopHostRegistry` lives on `DesktopWindows`, independent of individual `WorkspaceView` lifetimes (surviving single-window host switches, multi-window closes, and 0-window states on macOS).
-2. **Unified `HostRouter`**: `DesktopHubActions` (focus/ack), `DesktopMediator` (workspace file/git/PR), `SessionRestoreRequested`, and host reconnect / future host-scoped control RPCs all resolve endpoints through one shared router (`endpoint_for_host` / `endpoint_for_workspace`) instead of maintaining separate ad-hoc maps.
+2. **Unified `HostRouter`**: `DesktopHubActions` (focus/ack), `DesktopMediator` (workspace file/git), `SessionRestoreRequested`, and host reconnect / future host-scoped control RPCs all resolve endpoints through one shared router (`endpoint_for_host` / `endpoint_for_workspace`) instead of maintaining separate ad-hoc maps.
 3. **Shared `snapshot_hub::Subscription` without teardown churn**: Active window sessions (`InventoryWatch`) and background registry watches share the underlying `SharedWatch` per `(EndpointKey, host_id)`, eliminating SSH control relay teardown and respawn when switching hosts in a window.
 4. **Explicit connection status & bounded eviction**: `SnapshotUpdate` distinguishes `WatchStatus` (`Connecting`, `Ready`, `Offline`, `Incompatible`) from `manual_reconnect_required` (SSH banner semantics). `DesktopHostRegistry` retains `Offline` hosts (and their `host_endpoints` for manual reconnect/focus) until evicted under `MAX_TRACKED_HOSTS`, protecting hosts currently open in any Desktop window and evicting offline/oldest background hosts first.
 5. **UI-thread drop safety & startup hydration**: `SharedWatch` drops (`thread.join()`) run on background tasks rather than the GPUI foreground thread, and `start_plugin_services` hydrates `HubServer` from `DesktopHostRegistry` immediately upon becoming ready.
@@ -107,7 +107,7 @@ Currently, high-trust permissions such as `read.workspace_files` or `read.worksp
 
 ### 4.3 Explicit Target Addressing on Workspace Actions
 
-`WorkspaceReadFileRequest`, `WorkspaceListDirRequest`, `WorkspaceGitQueryRequest`, and `ScmPrQueryRequest` already identify `workspace_id`, whereas `ExtensionHostEvent::PaneLaunchRequested` relies on `last_action_window` and `SessionRestoreRequested` searches open windows. Adding optional `(host_id, workspace_id)` target fields allows background or multi-host plugins to target non-focused workspaces deterministically.
+`WorkspaceReadFileRequest`, `WorkspaceListDirRequest`, and `WorkspaceGitQueryRequest` already identify `workspace_id`, whereas `ExtensionHostEvent::PaneLaunchRequested` relies on `last_action_window` and `SessionRestoreRequested` searches open windows. Adding optional `(host_id, workspace_id)` target fields allows background or multi-host plugins to target non-focused workspaces deterministically.
 
 ### 4.4 Direct Mode Boundary
 

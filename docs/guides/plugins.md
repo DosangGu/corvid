@@ -44,7 +44,7 @@ Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.j
 - `kind` supports `"background-service"` (started automatically with Desktop) and `"ui-surface"` (started lazily on settings/command activation).
 - Optional `"scope"` supports `["local"]`, `["remote"]`, or `["local", "remote"]` to indicate whether the plugin is intended for local Desktop hosts, remote SSH/WSL daemon hosts, or both.
 - Bundled plugins shipped with Corvid cannot be shadowed by user plugins with the same `id`.
-- High-trust permissions such as `read.workspace_files`, `read.workspace_git`, `scm.pr.read`, `scm.pr.write`, and `net.http` are authorized when the user installs or enables the plugin; `scm.pr.write` lets an enabled plugin execute `gh pr comment` when `ScmPrQueryRequest.confirmed` is set as a plugin-side safety latch (no per-call host confirmation popup is shown).
+- High-trust permissions such as `read.workspace_files`, `read.workspace_git`, and `net.http` are authorized when the user installs or enables the plugin.
 - **UI and notification permissions**:
   - `ui.settings`: Registers a category card under Desktop **Settings**.
   - `ui.commands`: Registers static (`contributions.commands`) or dynamic (`HostClient::register_commands` / `HostClient::register_commands_async`) Command Palette entries (`Ctrl+Shift+P` / `Cmd+Shift+P` on Desktop, `Ctrl+] ?` in TUI).
