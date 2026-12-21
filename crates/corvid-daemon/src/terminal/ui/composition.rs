@@ -249,6 +249,7 @@ impl Composition {
         &self,
         location: Location,
         selected: Option<Uuid>,
+        hide_cursor: bool,
         display: &DisplayLayout,
         header: &HeaderMotion,
         mut screen: impl FnMut(Uuid) -> Option<std::sync::Arc<ScreenSnapshot>>,
@@ -281,7 +282,11 @@ impl Composition {
                     } else {
                         '>'
                     };
-                    let show = if !screen.hide_cursor() && selected.is_none() && !self.tab_mode {
+                    let show = if !screen.hide_cursor()
+                        && !hide_cursor
+                        && selected.is_none()
+                        && !self.tab_mode
+                    {
                         'h'
                     } else {
                         'l'
@@ -923,6 +928,7 @@ impl super::super::lease::Lease {
             let mut ansi = view.paint(
                 self.location,
                 None,
+                true,
                 &display,
                 &cache.header_motion,
                 |pane| {
@@ -982,9 +988,14 @@ impl super::super::lease::Lease {
             Some(super::navigation::Overlay::Panes(id)) => Some(*id),
             _ => None,
         };
+        let hide_cursor = self.naming.is_some()
+            || self.overlay.is_some()
+            || self.leader.is_some()
+            || self.notice.is_some();
         let mut ansi = view.paint(
             self.location,
             selected,
+            hide_cursor,
             &display,
             &cache.header_motion,
             |pane| {
@@ -1136,7 +1147,7 @@ mod tests {
         let mut terminal = vt100::Parser::new(outer.rows, outer.cols, 0);
         terminal.process(b"\x1b[3;1Hstale-row-3\x1b[5;1Hstale-row-5");
 
-        let ansi = view.paint(location, None, &display, &motion, |_| None);
+        let ansi = view.paint(location, None, false, &display, &motion, |_| None);
         assert!(!ansi.contains("\x1b[2J"));
         terminal.process(ansi.as_bytes());
         assert!(!terminal.screen().contents().contains("stale"));
@@ -1248,7 +1259,7 @@ mod tests {
             None,
         ));
 
-        let ansi = view.paint(second, None, &display, &motion, |id| {
+        let ansi = view.paint(second, None, false, &display, &motion, |id| {
             if id == first.pane {
                 Some(Arc::clone(&left_screen))
             } else if id == second.pane {
@@ -1281,7 +1292,7 @@ mod tests {
         assert_eq!(rows[5].chars().nth(19), Some('│'));
 
         // Pane mode highlights adjacent dividers around the selected pane and paints its badge.
-        let pane_mode_ansi = view.paint(second, Some(third.pane), &display, &motion, |id| {
+        let pane_mode_ansi = view.paint(second, Some(third.pane), false, &display, &motion, |id| {
             if id == first.pane {
                 Some(Arc::clone(&left_screen))
             } else if id == second.pane {
@@ -1308,7 +1319,7 @@ mod tests {
             Some(other.tab),
             Some(&display),
         );
-        let preview_ansi = other_view.paint(other, None, &display, &motion, |id| {
+        let preview_ansi = other_view.paint(other, None, false, &display, &motion, |id| {
             if id == first.pane {
                 Some(Arc::clone(&left_screen))
             } else {
@@ -1344,9 +1355,14 @@ mod tests {
             pending_input_panes: Default::default(),
         };
         let view = Composition::new(outer, &layout, top_right, None, Some(&display));
-        let ansi = view.paint(top_right, None, &display, &HeaderMotion::default(), |_| {
-            None
-        });
+        let ansi = view.paint(
+            top_right,
+            None,
+            false,
+            &display,
+            &HeaderMotion::default(),
+            |_| None,
+        );
         let mut terminal = vt100::Parser::new(outer.rows, outer.cols, 0);
         terminal.process(ansi.as_bytes());
         let rows: Vec<String> = terminal
@@ -1360,5 +1376,42 @@ mod tests {
         assert_eq!(rows[4].chars().next(), Some('─'));
         assert_eq!(rows[4].chars().nth(19), Some('─'));
         assert_eq!(rows[8].chars().nth(9), Some('│'));
+    }
+
+    #[test]
+    fn composition_paint_hides_cursor_when_overlay_hides_it() {
+        let outer = Viewport::new(20, 6).unwrap();
+        let layout = Layout::empty_terminal();
+        let location = layout.primary().unwrap();
+        let view = Composition::new(outer, &layout, location, None, None);
+        let screen = Arc::new(ScreenSnapshot::from_ansi(
+            Viewport::new(20, 5).unwrap(),
+            b"prompt> ",
+            None,
+        ));
+        assert!(!screen.hide_cursor());
+        let display = DisplayLayout {
+            layout: std::sync::Arc::new(layout),
+            titles: Default::default(),
+            program_statuses: Default::default(),
+            exit_statuses: Default::default(),
+            program_resumes: Default::default(),
+            reported_directories: Default::default(),
+            execution_contexts: Default::default(),
+            user_vars: Default::default(),
+            pending_input_panes: Default::default(),
+        };
+        let motion = HeaderMotion::default();
+
+        let visible = view.paint(location, None, false, &display, &motion, |_| {
+            Some(Arc::clone(&screen))
+        });
+        assert!(visible.contains("\x1b[?25h"));
+
+        let hidden = view.paint(location, None, true, &display, &motion, |_| {
+            Some(Arc::clone(&screen))
+        });
+        assert!(!hidden.contains("\x1b[?25h"));
+        assert!(hidden.contains("\x1b[?25l"));
     }
 }

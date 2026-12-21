@@ -136,6 +136,28 @@ class OuterTerminal:
             assert len(self.output) <= 1024 * 1024, "unexpected output volume"
         return match
 
+    def expect_frame(self, pattern, *, absent=()):
+        begin = b"\x1b[?2026h"
+        end = b"\x1b[?2026l"
+        cursor = 0
+        deadline = time.monotonic() + 5
+        while True:
+            while (start := self.output.find(begin, cursor)) != -1:
+                stop = self.output.find(end, start + len(begin))
+                if stop == -1:
+                    break
+                frame_end = stop + len(end)
+                frame = bytes(self.output[start:frame_end])
+                cursor = frame_end
+                if re.search(pattern, frame) and all(item not in frame for item in absent):
+                    return frame
+            wait = max(0, deadline - time.monotonic())
+            received = self.read_output(wait)
+            assert received, (
+                f"outer TTY status: {self.process.poll()}", self.output[:700], self.output[-500:]
+            )
+            assert len(self.output) <= 1024 * 1024, "unexpected output volume"
+
     def send(self, data):
         os.write(self.master, data)
 
@@ -192,6 +214,28 @@ def verify_resize(outer, progress, cols, rows, inner_size):
     wait_for_child_size(progress, inner_size)
 
 
+def wait_for_writer_mode(command, terminal, mode):
+    deadline = time.monotonic() + 5
+    while True:
+        clients = subprocess.check_output([*command, "control", "clients"], text=True, timeout=3)
+        writers = []
+        for client in clients.splitlines():
+            identity, *fields = client.split()
+            view = dict(field.split("=", 1) for field in fields)
+            if "pane-writer" in view:
+                writers.append((identity, view))
+        if len(writers) == 1 and writers[0][1].get("mode") == mode:
+            return writers[0]
+        assert terminal.process.poll() is None, ("TUI exited", terminal.output[-500:], clients)
+        assert time.monotonic() < deadline, (mode, clients)
+        # An unread redraw can fill the outer PTY before the client reads
+        # another key. Keep the bytes for the following redraw assertion.
+        if terminal.read_output(0.02):
+            while terminal.read_output(0):
+                assert len(terminal.output) <= 1024 * 1024, "unexpected output volume"
+        assert len(terminal.output) <= 1024 * 1024, "unexpected output volume"
+
+
 def wait_for_child_size(progress, size):
     deadline = time.monotonic() + 5
     while not progress.read_text().endswith(f" {size}\n"):
@@ -212,7 +256,7 @@ def verify(command, directory):
         pid, tick = int(initial[1]), int(initial[2])
         first.send(b"a")
         first.expect("한글 e\u0301".encode())
-        verify_command_menu(first, progress, pid)
+        verify_command_menu(command, first, progress, pid)
 
         with OuterTerminal([*command, "attach", "--new"], cols=110, rows=31) as busy:
             busy.expect(b"WorkspaceBusy")
@@ -258,7 +302,7 @@ def verify(command, directory):
         second.wait(0)
 
 
-def verify_command_menu(outer, progress, pid):
+def verify_command_menu(command, outer, progress, pid):
     outer.output.clear()
     outer.send(b"\x1d?")
     outer.expect(b"Command Palette")
@@ -267,11 +311,15 @@ def verify_command_menu(outer, progress, pid):
     outer.output.clear()
     outer.send(b"?")
     outer.expect(b"Command Palette")
+    wait_for_writer_mode(command, outer, "Command")
     outer.output.clear()
     outer.send(b"\x1b")
-    restored = outer.expect(rb"PID=(\d+) TICK=\d+ SIZE=80x23")
-    assert int(restored[1]) == pid
-    outer.expect(rb"\x1b\[1;1H\x1b\[0m\x1b\[2K\x1b\[0;2m[^\x1b]*Main")
+    wait_for_writer_mode(command, outer, "Passthrough")
+    restored_frame = outer.expect_frame(
+        rb"\x1b\[1;1H\x1b\[0m\x1b\[2K\x1b\[0;2m[^\x1b]*Main[\s\S]*PID=(\d+) TICK=\d+ SIZE=80x23[\s\S]*\x1b\[\?25h",
+        absent=(b"Command Palette",),
+    )
+    assert int(re.search(rb"PID=(\d+) TICK=\d+ SIZE=80x23", restored_frame)[1]) == pid
     wait_for_child_size(progress, "80x23")
 
 
@@ -698,25 +746,6 @@ def verify_workspace_ui(command, directory):
         workspace = layout.split(" Workspace UI\n", 1)[1].split("\nworkspace ", 1)[0]
         return re.findall(r"^    pane ([\da-f-]+)$", workspace, re.M)
 
-    def wait_for_writer_mode(terminal, mode):
-        deadline = time.monotonic() + 5
-        while True:
-            clients = subprocess.check_output([*command, "control", "clients"], text=True, timeout=3)
-            writers = []
-            for client in clients.splitlines():
-                identity, *fields = client.split()
-                view = dict(field.split("=", 1) for field in fields)
-                if "pane-writer" in view:
-                    writers.append((identity, view))
-            if len(writers) == 1 and writers[0][1].get("mode") == mode:
-                return writers[0]
-            assert terminal.process.poll() is None, ("TUI exited", terminal.output[-500:], clients)
-            assert time.monotonic() < deadline, (mode, clients)
-            # An unread redraw can fill the outer PTY before the client reads
-            # another key. Keep the bytes for the following redraw assertion.
-            terminal.read_output(0.02)
-            assert len(terminal.output) <= 1024 * 1024, "unexpected output volume"
-
     pane_hint = rb"\x1b\[30;1H\x1b\[0;7m\x1b\[2KPane "
     cursor_visible = rb"\x1b\[\?25h"
     cursor_left = rb"\x1b\[(?:[2-9]|[12]\d|30);(?:[1-9]|[1-4]\d)H\x1b\[\?25h"
@@ -727,10 +756,14 @@ def verify_workspace_ui(command, directory):
         terminal.expect(rb"Ctrl\+\] commands")
         terminal.send(b"\x1d?")
         terminal.expect(b"Command Palette")
+        wait_for_writer_mode(command, terminal, "Command")
         terminal.output.clear()
         terminal.send(b"\x1b")
-        time.sleep(0.15)
-        terminal.expect(rb"Ctrl\+\] commands")
+        wait_for_writer_mode(command, terminal, "Passthrough")
+        terminal.expect_frame(
+            rb"Ctrl\+\] commands[\s\S]*" + cursor_visible,
+            absent=(b"Command Palette",),
+        )
         show_marker(terminal, "left", "PANE", setup="export CORVID_TEST_PANE=left; ")
 
         terminal.send(b"\x1dpr")
@@ -819,9 +852,12 @@ def verify_workspace_ui(command, directory):
         terminal.send(b"\x1dtl")
         terminal.expect(rb"\x1b\[1;\d+H\x1b\[0;1;7m2 hello")
         terminal.expect(b"INPUT-NEW_TAB")
-        terminal.send(b"\x1b")
         terminal.output.clear()
-        terminal.expect(rb"\x1b\[0;1;36m\[1 work\][^\r\n]*Ctrl\+\] commands")
+        terminal.send(b"\x1b")
+        wait_for_writer_mode(command, terminal, "Passthrough")
+        terminal.expect_frame(
+            rb"\x1b\[0;1;36m\[1 work\][^\r\n]*Ctrl\+\] commands[\s\S]*" + cursor_visible
+        )
         send_line(terminal, 'printf "STILL-%s\\n" "$CORVID_TEST_PANE"')
         terminal.expect(b"STILL-top")
 
@@ -834,7 +870,10 @@ def verify_workspace_ui(command, directory):
         terminal.expect(rb"\x1b\[1;\d+H\x1b\[0;1;7m2 hello")
         terminal.output.clear()
         terminal.send(b"\x1b")
-        terminal.expect(rb"\x1b\[0;1;36m\[1 work\][^\r\n]*Ctrl\+\] commands")
+        wait_for_writer_mode(command, terminal, "Passthrough")
+        terminal.expect_frame(
+            rb"\x1b\[0;1;36m\[1 work\][^\r\n]*Ctrl\+\] commands[\s\S]*" + cursor_visible
+        )
 
         terminal.output.clear()
         terminal.send(b"\x1dtlx")
@@ -846,9 +885,10 @@ def verify_workspace_ui(command, directory):
         terminal.expect(rb"\x1b\[1;\d+H\x1b\[0;1;7m\[1 work\]")
         terminal.expect(b"x Close")
         assert b"2 hello" not in terminal.output, terminal.output
-        terminal.send(b"\x1b")
         terminal.output.clear()
-        terminal.expect(rb"Ctrl\+\] commands")
+        terminal.send(b"\x1b")
+        wait_for_writer_mode(command, terminal, "Passthrough")
+        terminal.expect_frame(rb"Ctrl\+\] commands[\s\S]*" + cursor_visible)
 
         terminal.output.clear()
         terminal.send(b"\x1dp")
@@ -863,7 +903,8 @@ def verify_workspace_ui(command, directory):
             terminal.expect(pane_hint + number)
         terminal.output.clear()
         terminal.send(b"\x1b")
-        terminal.expect(cursor_visible)
+        wait_for_writer_mode(command, terminal, "Passthrough")
+        terminal.expect_frame(cursor_visible)
         send_line(terminal, 'printf "CANCELLED-%s\\n" "$CORVID_TEST_PANE"')
         terminal.expect(b"CANCELLED-top")
 
@@ -887,7 +928,7 @@ def verify_workspace_ui(command, directory):
         terminal.expect(rb"\x1b\[6;1H\x1b\[0;7m\x1b\[2KPane 3")
         terminal.output.clear()
         terminal.send(b"\x1b")
-        client, narrow_view = wait_for_writer_mode(terminal, "Passthrough")
+        client, narrow_view = wait_for_writer_mode(command, terminal, "Passthrough")
         terminal.expect(cursor_visible)
         terminal.output.clear()
         terminal.resize(100, 30)
@@ -899,7 +940,7 @@ def verify_workspace_ui(command, directory):
         # The narrow viewport cannot draw the right-hand pane at column 51.
         # A complete restored frame follows the resize's new input route.
         terminal.expect(restored_split)
-        restored_client, restored_view = wait_for_writer_mode(terminal, "Passthrough")
+        restored_client, restored_view = wait_for_writer_mode(command, terminal, "Passthrough")
         assert restored_client == client
         assert restored_view["pane-writer"] == narrow_view["pane-writer"]
         assert restored_view["terminal"] == narrow_view["terminal"]
@@ -913,8 +954,8 @@ def verify_workspace_ui(command, directory):
         terminal.expect(b"Search: d")
         terminal.output.clear()
         terminal.send(b"\x1b")
-        wait_for_writer_mode(terminal, "Passthrough")
-        terminal.expect(restored_split)
+        wait_for_writer_mode(command, terminal, "Passthrough")
+        terminal.expect_frame(restored_split, absent=(b"Workspaces",))
         send_line(terminal, 'printf "AFTER-RESIZE-%s\\n" "$CORVID_TEST_PANE"')
         terminal.expect(b"AFTER-RESIZE-top")
 
@@ -982,6 +1023,7 @@ def verify_overflowing_titles(command):
         terminal.expect(rb"\x1b\[1;\d+H\x1b\[0;1;7m1 shared-")
         terminal.output.clear()
         terminal.send(b"\x1b")
+        wait_for_writer_mode(command, terminal, "Passthrough")
         terminal.expect(shell_redraw)
         terminal.output.clear()
         terminal.resize(20, 12)
@@ -989,8 +1031,10 @@ def verify_overflowing_titles(command):
         terminal.send(b"\x1dw")
         terminal.expect(rb"Workspaces")
         terminal.expect(rb"\x1b\[\d+;1H\x1b\[0m\x1b\[2K> [^\x1b]*WEST")
+        wait_for_writer_mode(command, terminal, "Command")
+        terminal.output.clear()
         terminal.send(b"\x1b")
-        time.sleep(0.15)
+        wait_for_writer_mode(command, terminal, "Passthrough")
         terminal.send(b"\x1dd")
         terminal.wait(0)
 
