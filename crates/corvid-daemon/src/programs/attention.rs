@@ -284,6 +284,7 @@ impl TerminalAttentionTracker {
         self.states.remove(&terminal_id).is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn pending_input_panes(&self) -> BTreeSet<Uuid> {
         self.states
             .values()

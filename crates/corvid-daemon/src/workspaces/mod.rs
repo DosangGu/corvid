@@ -1420,7 +1420,6 @@ impl Registry {
             self.metadata.publish_display(&self.titles);
         }
         let dirty = self.attention.take_dirty_terminals();
-        let attention_changed = !dirty.is_empty();
         for tid in dirty {
             let already_projected = projections
                 .iter()
@@ -1431,14 +1430,6 @@ impl Registry {
             {
                 projections.push(projection);
             }
-        }
-        if attention_changed
-            || projections
-                .iter()
-                .any(|(group, _)| matches!(group, Group::Terminal(_)))
-        {
-            self.metadata
-                .publish_pending_input_panes(self.attention.pending_input_panes());
         }
         self.publication.commit(projections);
     }
@@ -1591,10 +1582,6 @@ impl Registry {
                 .publish_exit_status(location.pane, Some(exit_status));
             emit_terminal = true;
         }
-        if retired_attention {
-            self.metadata
-                .publish_pending_input_panes(self.attention.pending_input_panes());
-        }
 
         if emit_layout || emit_terminal || notif_changed || retired_attention {
             let mut projections = Vec::new();
@@ -1705,7 +1692,7 @@ impl Registry {
         clean_exit: bool,
         notified_client: Option<Uuid>,
     ) {
-        let any_retired = self.attention.retire_terminal(id);
+        self.attention.retire_terminal(id);
         let clear_resume = self.program_resumes.terminal_closed(id, clean_exit);
         self.terminal_hosts.remove(&id);
         self.terminal_exits.remove(&id);
@@ -1776,10 +1763,6 @@ impl Registry {
             }
         }
 
-        if any_retired {
-            self.metadata
-                .publish_pending_input_panes(self.attention.pending_input_panes());
-        }
         if let Some(layout) = closed_layout {
             projections.retain(|(group, _)| !matches!(group, Group::Layout));
             self.publish_layout(layout, projections);

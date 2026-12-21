@@ -498,35 +498,11 @@ impl WorkspaceView {
                 } else {
                     theme.panel
                 };
-                let attention = ui.connected
-                    && ui.inventory_ready
-                    && inventory?.terminals.iter().any(|terminal| {
-                        terminal.program_status.as_ref().is_some_and(|status| {
-                            status.phase == corvid_protocol::wire::ProgramPhase::Blocked as i32
-                        }) && terminal
-                            .location
-                            .as_ref()
-                            .is_some_and(|location| location.tab_id == tab.tab_id)
-                    });
-                let program_summary = (ui.connected && ui.inventory_ready && !attention)
+                let exit_badge = (ui.connected && ui.inventory_ready)
                     .then(|| {
                         inventory?
-                            .terminals
-                            .iter()
-                            .filter(|terminal| {
-                                terminal.location.as_ref().is_some_and(|location| {
-                                    location.workspace_id == workspace.workspace_id
-                                        && location.tab_id == tab.tab_id
-                                })
-                            })
-                            .filter_map(|terminal| terminal.program_status.as_ref())
-                            .max_by_key(|status| status.summary_priority())
-                            .map(|status| status.label().to_owned())
-                            .or_else(|| {
-                                inventory?
-                                    .tab_exit_status(&workspace.workspace_id, &tab.tab_id)
-                                    .map(corvid_protocol::format_exit_badge)
-                            })
+                            .tab_exit_status(&workspace.workspace_id, &tab.tab_id)
+                            .map(corvid_protocol::format_exit_badge)
                     })
                     .flatten();
                 let outdated_tab = ui.connected
@@ -541,14 +517,8 @@ impl WorkspaceView {
                                 })
                         })
                     });
-                let title = tab_display_title(&tab.label, program_summary.as_deref());
-                let badge = if attention {
-                    Some("!")
-                } else if outdated_tab {
-                    Some("•")
-                } else {
-                    None
-                };
+                let title = tab_display_title(&tab.label, exit_badge.as_deref());
+                let badge = outdated_tab.then_some("•");
                 let button = super::title::button(
                     button_frame("select-tab", active, theme)
                         .bg(rgb(fill))
@@ -695,9 +665,9 @@ fn hidden_tab_leading_spacer(window: &Window) -> Pixels {
     }
 }
 
-fn tab_display_title(tab_label: &str, program_summary: Option<&str>) -> String {
+fn tab_display_title(tab_label: &str, exit_badge: Option<&str>) -> String {
     let label = corvid_core::layout::clean_title(tab_label);
-    program_summary.map_or(label.clone(), |summary| format!("{label} · {summary}"))
+    exit_badge.map_or(label.clone(), |badge| format!("{label} · {badge}"))
 }
 
 #[cfg(test)]
@@ -711,8 +681,8 @@ mod tests {
             "prodbox / appname"
         );
         assert_eq!(
-            tab_display_title("tab\u{2066}one\u{0007}", Some("Working")),
-            "tabone · Working"
+            tab_display_title("tab\u{2066}one\u{0007}", Some("Exited (7)")),
+            "tabone · Exited (7)"
         );
         assert_eq!(
             workspace_header_title("Local", Some("مشروع")),

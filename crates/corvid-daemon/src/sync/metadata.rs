@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -216,7 +216,6 @@ pub(crate) struct DisplayLayout {
     pub(crate) reported_directories: Arc<HashMap<Uuid, corvid_protocol::wire::ReportedDirectory>>,
     pub(crate) execution_contexts: Arc<HashMap<Uuid, corvid_protocol::wire::ExecutionContext>>,
     pub(crate) user_vars: Arc<HashMap<Uuid, Vec<corvid_protocol::wire::UserVar>>>,
-    pub(crate) pending_input_panes: Arc<BTreeSet<Uuid>>,
 }
 
 #[derive(Clone)]
@@ -363,7 +362,6 @@ impl MetadataUpdates {
             reported_directories: Arc::default(),
             execution_contexts: Arc::default(),
             user_vars: Arc::default(),
-            pending_input_panes: Arc::default(),
         };
         Self(updates, watch::channel(display).0, flush)
     }
@@ -456,16 +454,6 @@ impl MetadataUpdates {
             } else {
                 all_vars.insert(pane, vars);
             }
-        });
-    }
-
-    pub(crate) fn publish_pending_input_panes(&self, panes: BTreeSet<Uuid>) {
-        self.1.send_if_modified(|display| {
-            if *display.pending_input_panes == panes {
-                return false;
-            }
-            display.pending_input_panes = Arc::new(panes);
-            true
         });
     }
 
