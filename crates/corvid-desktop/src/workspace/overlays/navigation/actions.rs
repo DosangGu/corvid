@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ops::Range;
 
 use super::palette::{
@@ -8,7 +9,7 @@ use crate::workspace::*;
 use corvid_core::navigation::{Direction, Rect};
 use corvid_protocol::wire::reorder_tab::Placement;
 use corvid_protocol::wire::{SplitPane, TabStep};
-use gpui::{Bounds, EntityInputHandler, Pixels, Point, UTF16Selection};
+use gpui::{Bounds, EntityInputHandler, Pixels, Point, ScrollHandle, UTF16Selection};
 
 impl WorkspaceView {
     pub(in crate::workspace) fn navigation_key(
@@ -120,7 +121,7 @@ impl WorkspaceView {
             && !matches!(
                 (&self.navigation, name),
                 (Some(Overlay::Tabs { .. }), "h" | "l" | "[" | "]")
-                    | (Some(Overlay::Panes(_)), "h" | "j" | "k" | "l")
+                    | (Some(Overlay::Panes { .. }), "h" | "j" | "k" | "l")
             )
         {
             return;
@@ -157,7 +158,9 @@ impl WorkspaceView {
         let Some(overlay) = self.navigation.take() else {
             return;
         };
-        if key.modifiers.modified() && matches!(overlay, Overlay::Tabs { .. } | Overlay::Panes(_)) {
+        if key.modifiers.modified()
+            && matches!(overlay, Overlay::Tabs { .. } | Overlay::Panes { .. })
+        {
             self.navigation = Some(overlay);
             return;
         }
@@ -169,11 +172,25 @@ impl WorkspaceView {
             Overlay::Tabs {
                 workspace_id,
                 tab_id,
+                scroll,
+                revealed_index,
             } => {
-                self.tab_mode_key(name, workspace_id, tab_id, window, cx);
+                self.tab_mode_key(
+                    name,
+                    workspace_id,
+                    tab_id,
+                    scroll,
+                    revealed_index,
+                    window,
+                    cx,
+                );
             }
-            Overlay::Panes(target) => {
-                self.pane_mode_key(name, target, window, cx);
+            Overlay::Panes {
+                target,
+                scroll,
+                revealed_index,
+            } => {
+                self.pane_mode_key(name, target, scroll, revealed_index, window, cx);
                 return;
             }
         }
@@ -222,14 +239,35 @@ impl WorkspaceView {
             Overlay::Tabs {
                 workspace_id,
                 tab_id,
+                scroll,
+                revealed_index,
             } => {
                 shortcuts::cancel_ime_composition(window, cx);
-                self.tab_mode_key(shortcuts::ime_key(text), workspace_id, tab_id, window, cx);
+                self.tab_mode_key(
+                    shortcuts::ime_key(text),
+                    workspace_id,
+                    tab_id,
+                    scroll,
+                    revealed_index,
+                    window,
+                    cx,
+                );
                 cx.notify();
             }
-            Overlay::Panes(target) => {
+            Overlay::Panes {
+                target,
+                scroll,
+                revealed_index,
+            } => {
                 shortcuts::cancel_ime_composition(window, cx);
-                self.pane_mode_key(shortcuts::ime_key(text), target, window, cx);
+                self.pane_mode_key(
+                    shortcuts::ime_key(text),
+                    target,
+                    scroll,
+                    revealed_index,
+                    window,
+                    cx,
+                );
             }
             Overlay::Commands { .. } => {
                 self.navigation = Some(overlay);
@@ -316,6 +354,24 @@ impl WorkspaceView {
         step: TabStep,
         cx: &mut Context<Self>,
     ) {
+        let scroll = match self.navigation.take() {
+            Some(Overlay::Tabs { scroll, .. }) => scroll,
+            other => {
+                self.navigation = other;
+                ScrollHandle::new()
+            }
+        };
+        self.reorder_tab_step_with_scroll(workspace_id, tab_id, step, scroll, cx);
+    }
+
+    fn reorder_tab_step_with_scroll(
+        &mut self,
+        workspace_id: String,
+        tab_id: String,
+        step: TabStep,
+        scroll: ScrollHandle,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(session) = &self.session
             && let Some(view) = session.tab_reorder_view()
         {
@@ -329,6 +385,8 @@ impl WorkspaceView {
         self.navigation = Some(Overlay::Tabs {
             workspace_id,
             tab_id,
+            scroll,
+            revealed_index: Cell::new(None),
         });
         cx.notify();
     }
@@ -337,6 +395,8 @@ impl WorkspaceView {
         &mut self,
         name: &str,
         mut target: ViewSelection,
+        scroll: ScrollHandle,
+        revealed_index: Cell<Option<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -376,15 +436,22 @@ impl WorkspaceView {
                 }
             }
         }
-        self.navigation = Some(Overlay::Panes(target));
+        self.navigation = Some(Overlay::Panes {
+            target,
+            scroll,
+            revealed_index,
+        });
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tab_mode_key(
         &mut self,
         key: &str,
         workspace_id: String,
         mut tab_id: String,
+        scroll: ScrollHandle,
+        revealed_index: Cell<Option<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -435,7 +502,7 @@ impl WorkspaceView {
                 } else {
                     TabStep::Right
                 };
-                self.reorder_tab_step(workspace_id, tab_id, step, cx);
+                self.reorder_tab_step_with_scroll(workspace_id, tab_id, step, scroll, cx);
                 return;
             }
             "h" | "left" | "up" | "l" | "right" | "down" => {
@@ -458,6 +525,8 @@ impl WorkspaceView {
         self.navigation = Some(Overlay::Tabs {
             workspace_id,
             tab_id,
+            scroll,
+            revealed_index,
         });
     }
 
@@ -580,7 +649,7 @@ impl EntityInputHandler for WorkspaceView {
         self.leader
             || matches!(
                 self.navigation,
-                Some(Overlay::Tabs { .. } | Overlay::Panes(_))
+                Some(Overlay::Tabs { .. } | Overlay::Panes { .. })
             )
     }
 }

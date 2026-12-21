@@ -2,6 +2,8 @@ mod actions;
 mod palette;
 mod popover;
 
+use std::cell::Cell;
+
 use super::super::*;
 use crate::ui::text_input::{InputFilter, TextInput, TextInputEvent, TextInputOptions};
 use corvid_core::navigation::WorkspaceCommand;
@@ -19,8 +21,14 @@ pub(in crate::workspace) enum Overlay {
     Tabs {
         workspace_id: String,
         tab_id: String,
+        scroll: ScrollHandle,
+        revealed_index: Cell<Option<usize>>,
     },
-    Panes(ViewSelection),
+    Panes {
+        target: ViewSelection,
+        scroll: ScrollHandle,
+        revealed_index: Cell<Option<usize>>,
+    },
 }
 
 impl Overlay {
@@ -29,6 +37,7 @@ impl Overlay {
             Self::Tabs {
                 workspace_id,
                 tab_id,
+                ..
             } if workspace_id == workspace => Some(tab_id),
             _ => None,
         }
@@ -169,7 +178,7 @@ impl WorkspaceView {
     }
 
     pub(in crate::workspace) fn pane_highlight(&self, id: &str) -> bool {
-        matches!(&self.navigation, Some(Overlay::Panes(target)) if target.pane_id == id)
+        matches!(&self.navigation, Some(Overlay::Panes { target, .. }) if target.pane_id == id)
     }
 
     pub(in crate::workspace) fn show_commands(

@@ -1,9 +1,12 @@
+use std::cell::Cell;
+
 use super::{Command, CommandSource, Overlay, collect_panes};
 use crate::workspace::*;
 use corvid_core::navigation::{KeyHint, pane_mode_hints, tab_mode_hints};
 use corvid_protocol::wire::TabStep;
 use gpui::{
-    AnyElement, ElementId, FontWeight, HighlightStyle, MouseButton, ScrollHandle, StyledText,
+    AnyElement, Bounds, ElementId, FontWeight, HighlightStyle, MouseButton, ScrollHandle,
+    StyledText, canvas, fill, point, px, size,
 };
 
 const LEADER_FOOTER_HINTS: &[KeyHint] = &[
@@ -31,8 +34,14 @@ impl WorkspaceView {
             Some(Overlay::Tabs {
                 workspace_id,
                 tab_id,
-            }) => self.tabs_popover(workspace_id, tab_id, window, cx),
-            Some(Overlay::Panes(target)) => self.panes_popover(target, window, cx),
+                scroll,
+                revealed_index,
+            }) => self.tabs_popover(workspace_id, tab_id, scroll, revealed_index, window, cx),
+            Some(Overlay::Panes {
+                target,
+                scroll,
+                revealed_index,
+            }) => self.panes_popover(target, scroll, revealed_index, window, cx),
             Some(Overlay::Commands { .. }) | None => None,
         }
     }
@@ -97,7 +106,9 @@ impl WorkspaceView {
             "command-popover-leader",
             window,
             "Commands",
+            None,
             "Ctrl+]",
+            None,
             None,
             None,
             rows,
@@ -106,10 +117,13 @@ impl WorkspaceView {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tabs_popover(
         &self,
         workspace_id: &str,
         tab_id: &str,
+        scroll: &ScrollHandle,
+        revealed_index: &Cell<Option<usize>>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
@@ -123,6 +137,19 @@ impl WorkspaceView {
         let can_reorder = ui.as_ref().is_some_and(Ui::can_reorder_tabs);
         let can_rename = ui.as_ref().is_some_and(|ui| ui.inventory_ready);
         let tab_count = workspace.tabs.len();
+        let highlighted_index = workspace
+            .tabs
+            .iter()
+            .position(|tab| tab.tab_id == tab_id)
+            .or_else(|| {
+                workspace
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.tab_id == selected.tab_id)
+            });
+        if let Some(index) = should_reveal_index(revealed_index, highlighted_index) {
+            scroll.scroll_to_item(index);
+        }
 
         let new_button = action_chip("tabs-new", "+ New (n)", true, theme)
             .on_click(cx.listener(|view, _, window, cx| view.new_tab_from_overlay(window, cx)));
@@ -235,9 +262,11 @@ impl WorkspaceView {
             "command-popover-tabs",
             window,
             "Tabs",
+            popover_counter_label(highlighted_index, tab_count),
             "Ctrl+] t",
             Some(new_button.into_any_element()),
             None,
+            Some(scroll),
             rows,
             tab_mode_hints(can_close, can_reorder, can_rename),
             theme,
@@ -247,6 +276,8 @@ impl WorkspaceView {
     fn panes_popover(
         &self,
         target: &ViewSelection,
+        scroll: &ScrollHandle,
+        revealed_index: &Cell<Option<usize>>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
@@ -265,6 +296,13 @@ impl WorkspaceView {
             .map(Session::ui)
             .is_some_and(|ui| ui.can_close());
         let panes = collect_panes(tab);
+        let pane_count = panes.len();
+        let highlighted_index = panes
+            .iter()
+            .position(|entry| entry.pane_id == target.pane_id);
+        if let Some(index) = should_reveal_index(revealed_index, highlighted_index) {
+            scroll.scroll_to_item(index);
+        }
 
         let rows = panes
             .into_iter()
@@ -364,9 +402,11 @@ impl WorkspaceView {
             "command-popover-panes",
             window,
             "Panes",
+            popover_counter_label(highlighted_index, pane_count),
             "Ctrl+] p",
             None,
             None,
+            Some(scroll),
             rows,
             pane_mode_hints(can_close),
             theme,
@@ -511,15 +551,38 @@ fn popover_shell(
     id: impl Into<SharedString>,
     window: &Window,
     title: impl Into<SharedString>,
+    counter: Option<String>,
     badge: impl Into<SharedString>,
     header_action: Option<AnyElement>,
     top_accessory: Option<AnyElement>,
+    scroll: Option<&ScrollHandle>,
     rows: Vec<AnyElement>,
     footer_hints: &[KeyHint],
     theme: ThemePalette,
 ) -> Stateful<Div> {
     let id = id.into();
     let body_id = SharedString::from(format!("{id}-rows"));
+    let scroll_list = div()
+        .id(body_id)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .max_h(ui_px(300.))
+        .gap(ui_px(2.))
+        .overflow_y_scroll()
+        .when_some(scroll, |list, handle| list.track_scroll(handle))
+        .children(rows);
+    let body = div()
+        .relative()
+        .flex()
+        .flex_shrink(1.)
+        .min_h_0()
+        .child(scroll_list)
+        .when_some(scroll, |container, handle| {
+            container.child(vertical_scrollbar(handle.clone(), theme))
+        });
     div()
         .id(id)
         .occlude()
@@ -546,9 +609,23 @@ fn popover_shell(
                 .px(ui_px(4.))
                 .child(
                     div()
-                        .text_size(ui_px(13.))
-                        .text_color(rgb(theme.text))
-                        .child(title.into()),
+                        .flex()
+                        .items_center()
+                        .gap(ui_px(6.))
+                        .child(
+                            div()
+                                .text_size(ui_px(13.))
+                                .text_color(rgb(theme.text))
+                                .child(title.into()),
+                        )
+                        .when_some(counter, |header, text| {
+                            header.child(
+                                div()
+                                    .text_size(ui_px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(text),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -561,19 +638,68 @@ fn popover_shell(
                 ),
         )
         .children(top_accessory)
-        .child(
-            div()
-                .id(body_id)
-                .flex()
-                .flex_col()
-                .flex_shrink(1.)
-                .min_h_0()
-                .max_h(ui_px(300.))
-                .gap(ui_px(2.))
-                .overflow_y_scroll()
-                .children(rows),
-        )
+        .child(body)
         .child(popover_footer(footer_hints, theme))
+}
+
+fn should_reveal_index(revealed: &Cell<Option<usize>>, target: Option<usize>) -> Option<usize> {
+    let target = target?;
+    if revealed.get() == Some(target) {
+        return None;
+    }
+    revealed.set(Some(target));
+    Some(target)
+}
+
+fn popover_counter_label(highlighted: Option<usize>, total: usize) -> Option<String> {
+    if total <= 1 {
+        return None;
+    }
+    let current = highlighted.map_or(1, |index| (index + 1).min(total));
+    Some(format!("{current}/{total}"))
+}
+
+fn scrollbar_thumb_metrics(
+    viewport_height: f32,
+    max_offset_y: f32,
+    offset_y: f32,
+) -> Option<(f32, f32)> {
+    if viewport_height <= 0. || max_offset_y <= 0.5 {
+        return None;
+    }
+    let content_height = viewport_height + max_offset_y;
+    let thumb_height =
+        (viewport_height * (viewport_height / content_height)).clamp(20., viewport_height);
+    let progress = (-offset_y / max_offset_y).clamp(0., 1.);
+    let thumb_y = (viewport_height - thumb_height) * progress;
+    Some((thumb_y, thumb_height))
+}
+
+fn vertical_scrollbar(scroll: ScrollHandle, theme: ThemePalette) -> AnyElement {
+    let color = gpui::rgba((theme.muted << 8) | 0x73);
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let viewport_h = f32::from(bounds.size.height);
+            let max_y = f32::from(scroll.max_offset().y);
+            let offset_y = f32::from(scroll.offset().y);
+            let Some((thumb_y, thumb_h)) = scrollbar_thumb_metrics(viewport_h, max_y, offset_y)
+            else {
+                return;
+            };
+            let thumb_bounds = Bounds::new(
+                point(bounds.origin.x, bounds.origin.y + px(thumb_y)),
+                size(bounds.size.width, px(thumb_h)),
+            );
+            window.paint_quad(fill(thumb_bounds, color).corner_radii(px(2.)));
+        },
+    )
+    .absolute()
+    .top_0()
+    .bottom_0()
+    .right(px(1.))
+    .w(px(3.))
+    .into_any_element()
 }
 
 fn command_section_header(
@@ -704,4 +830,47 @@ fn popover_footer(hints: &[KeyHint], theme: ThemePalette) -> Div {
                         .child(hint.label),
                 )
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reveal_index_fires_on_open_and_selection_change_without_repeating_same_row() {
+        let revealed = Cell::new(None);
+        assert_eq!(should_reveal_index(&revealed, None), None);
+        assert_eq!(should_reveal_index(&revealed, Some(9)), Some(9));
+        assert_eq!(should_reveal_index(&revealed, Some(9)), None);
+        assert_eq!(should_reveal_index(&revealed, Some(8)), Some(8));
+        assert_eq!(should_reveal_index(&revealed, Some(8)), None);
+    }
+
+    #[test]
+    fn popover_counter_label_omits_single_item_and_clamps_index() {
+        assert_eq!(popover_counter_label(Some(0), 0), None);
+        assert_eq!(popover_counter_label(Some(0), 1), None);
+        assert_eq!(popover_counter_label(Some(9), 10), Some("10/10".to_owned()));
+        assert_eq!(popover_counter_label(None, 4), Some("1/4".to_owned()));
+        assert_eq!(popover_counter_label(Some(12), 4), Some("4/4".to_owned()));
+    }
+
+    #[test]
+    fn scrollbar_thumb_metrics_tracks_overflow_bounds_and_scroll_progress() {
+        assert_eq!(scrollbar_thumb_metrics(300., 0., 0.), None);
+        assert_eq!(scrollbar_thumb_metrics(300., 0.5, 0.), None);
+        assert_eq!(scrollbar_thumb_metrics(0., 120., 0.), None);
+
+        let (top_y, top_h) = scrollbar_thumb_metrics(300., 300., 0.).unwrap();
+        assert!((top_y - 0.).abs() < 0.01);
+        assert!((top_h - 150.).abs() < 0.01);
+
+        let (bottom_y, bottom_h) = scrollbar_thumb_metrics(300., 300., -300.).unwrap();
+        assert!((bottom_h - 150.).abs() < 0.01);
+        assert!((bottom_y - 150.).abs() < 0.01);
+
+        let (min_y, min_h) = scrollbar_thumb_metrics(300., 10_000., -5_000.).unwrap();
+        assert!((min_h - 20.).abs() < 0.01);
+        assert!((min_y - 140.).abs() < 0.01);
+    }
 }
