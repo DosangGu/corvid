@@ -697,7 +697,7 @@ def verify_osc_agent_notifications(binary, directory, ssh=None):
         with OuterTerminal(attach, env=client_env) as terminal:
             terminal.expect(b"NOTIFY-SHELL>")
             terminals = subprocess.check_output([*command, "control", "terminals"], timeout=3)
-            assert b"phase=None " in terminals, terminals
+            assert b"app=- phase=None" in terminals, terminals
             terminal.send(b"printf '\\033]7501;state=working:app=claude\\007WORKING-osc\\n'\n")
             terminal.expect(b"WORKING-osc")
             terminals = subprocess.check_output([*command, "control", "terminals"], timeout=3)
