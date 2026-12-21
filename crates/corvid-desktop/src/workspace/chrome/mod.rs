@@ -165,7 +165,7 @@ impl Render for WorkspaceView {
                     || self.leader
                     || matches!(
                         self.navigation,
-                        Some(navigation::Overlay::Tabs { .. } | navigation::Overlay::Panes(_))
+                        Some(navigation::Overlay::Tabs { .. } | navigation::Overlay::Panes { .. })
                     ),
                 |root| root.child(self.overlay_backdrop(cx)),
             )
@@ -185,7 +185,10 @@ impl Render for WorkspaceView {
                     && (self.leader
                         || matches!(
                             self.navigation,
-                            Some(navigation::Overlay::Tabs { .. } | navigation::Overlay::Panes(_))
+                            Some(
+                                navigation::Overlay::Tabs { .. }
+                                    | navigation::Overlay::Panes { .. }
+                            )
                         )),
                 |root| {
                     let entity = cx.entity();

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use super::{Command, CommandSource, Overlay};
 use crate::workspace::*;
@@ -6,6 +7,7 @@ use corvid_core::layout::Axis;
 use corvid_core::navigation::{Direction, RankedCommand, Rect, WorkspaceCommand, rank_commands};
 use corvid_core::shortcuts::dubeolsik_key;
 use corvid_extension_host::{ActionOrigin, PluginPermission, PluginScope};
+use gpui::ScrollHandle;
 
 impl WorkspaceView {
     pub(in crate::workspace) fn leader_entries(&self) -> Vec<WorkspaceCommand> {
@@ -161,6 +163,8 @@ impl WorkspaceView {
                         Overlay::Tabs {
                             workspace_id: selected.workspace_id,
                             tab_id: selected.tab_id,
+                            scroll: ScrollHandle::new(),
+                            revealed_index: Cell::new(None),
                         },
                         window,
                         cx,
@@ -170,7 +174,15 @@ impl WorkspaceView {
             Workspace(WorkspaceCommand::Panes) => {
                 if let Some((selected, _)) = self.navigation_target() {
                     self.zoom_pane = false;
-                    self.show_navigation(Overlay::Panes(selected), window, cx);
+                    self.show_navigation(
+                        Overlay::Panes {
+                            target: selected,
+                            scroll: ScrollHandle::new(),
+                            revealed_index: Cell::new(None),
+                        },
+                        window,
+                        cx,
+                    );
                 }
             }
             PreviousTab => self.cycle_tab(true, window, cx),
