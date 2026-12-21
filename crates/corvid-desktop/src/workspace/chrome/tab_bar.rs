@@ -17,7 +17,7 @@ use crate::terminal::session::TabReorderView;
 const SCROLL_EPSILON: Pixels = px(0.01);
 const TABS_IN_TITLEBAR: bool = cfg!(any(windows, target_os = "macos"));
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Arrows {
     #[default]
     Hidden,
@@ -158,8 +158,10 @@ impl TabBar {
     pub(in crate::workspace) fn render<'a>(
         &self,
         tabs: impl Iterator<Item = (&'a str, Stateful<Div>)>,
+        hidden_leading_spacer: Pixels,
         theme: ThemePalette,
     ) -> Div {
+        let hidden_leading_spacer = hidden_leading_spacer.max(px(0.));
         let mut reveal_index = None;
         let selected = self
             .selection
@@ -207,6 +209,13 @@ impl TabBar {
         let arrows = self.arrows.clone();
         let shown = arrows.get();
         let scroll = self.scroll.clone();
+        let leading_spacer =
+            (shown == Arrows::Hidden && hidden_leading_spacer > px(0.)).then(|| {
+                let spacer = div().w(hidden_leading_spacer).flex_none().h_full();
+                #[cfg(any(windows, target_os = "macos"))]
+                let spacer = window_drag_region(spacer);
+                spacer
+            });
         div()
             .flex()
             .flex_1()
@@ -214,10 +223,7 @@ impl TabBar {
             .items_center()
             .when(TABS_IN_TITLEBAR, |row| row.h_full())
             .on_children_prepainted(move |children, window, _| {
-                let reserved_width = match children.as_slice() {
-                    [left, _, right] => left.size.width + right.size.width,
-                    _ => px(0.),
-                };
+                let reserved_width = reserved_scroll_width(&children, hidden_leading_spacer);
                 let max = scroll.max_offset().x;
                 let offset = scroll.offset().x;
                 let next = Arrows::for_scroll(max, offset, reserved_width);
@@ -238,6 +244,7 @@ impl TabBar {
                     window.on_next_frame(|window, _| window.refresh());
                 }
             })
+            .children(leading_spacer)
             .when_some(shown.buttons(), |row, (left, _)| {
                 row.child(self.arrow(Direction::Left, left, theme))
             })
@@ -288,6 +295,15 @@ impl TabBar {
                         }
                     })
             })
+    }
+}
+
+fn reserved_scroll_width(children: &[Bounds<Pixels>], hidden_leading_spacer: Pixels) -> Pixels {
+    match children {
+        [left, _, right] => {
+            (left.size.width + right.size.width - hidden_leading_spacer.max(px(0.))).max(px(0.))
+        }
+        _ => px(0.),
     }
 }
 
@@ -428,5 +444,88 @@ mod tests {
         bar.follow_selection.set(false);
         bar.select(Some("tab-b"), false);
         assert!(bar.follow_selection.get());
+    }
+
+    #[test]
+    fn reserved_scroll_width_subtracts_hidden_leading_spacer_and_clamps() {
+        let strip = bounds(0., 400.);
+        let spacer = bounds(0., 10.);
+        let arrow = bounds(0., 26.);
+        let scaled_arrow = bounds(0., 20.8);
+
+        assert_eq!(reserved_scroll_width(&[strip], px(10.)), px(0.));
+        assert_eq!(reserved_scroll_width(&[spacer, strip], px(10.)), px(0.));
+        assert_eq!(
+            reserved_scroll_width(&[arrow, strip, arrow], px(0.)),
+            px(52.)
+        );
+        assert_eq!(
+            reserved_scroll_width(&[arrow, strip, arrow], px(10.)),
+            px(42.)
+        );
+        assert!(
+            (reserved_scroll_width(&[scaled_arrow, strip, scaled_arrow], px(10.)) - px(31.6)).abs()
+                <= px(0.001)
+        );
+        assert_eq!(
+            reserved_scroll_width(&[arrow, strip, arrow], px(60.)),
+            px(0.)
+        );
+    }
+
+    #[test]
+    fn hidden_leading_spacer_prevents_arrow_toggle_oscillation() {
+        let total_width = px(500.);
+        let spacer = px(10.);
+        let step = |state: Arrows, content_width: Pixels, arrow_width: Pixels| {
+            let children = match state {
+                Arrows::Hidden => vec![bounds(0., 10.), bounds(10., 490.)],
+                Arrows::Visible { .. } => {
+                    vec![
+                        bounds(0., arrow_width.into()),
+                        bounds(0., 400.),
+                        bounds(0., arrow_width.into()),
+                    ]
+                }
+            };
+            let viewport_width = match state {
+                Arrows::Hidden => total_width - spacer,
+                Arrows::Visible { .. } => total_width - arrow_width - arrow_width,
+            };
+            let max = (content_width - viewport_width).max(px(0.));
+            let reserved = reserved_scroll_width(&children, spacer);
+            Arrows::for_scroll(max, px(0.), reserved)
+        };
+
+        for arrow_width in [px(26.), px(20.8)] {
+            for (content_width, expects_hidden) in [
+                (px(489.), true),
+                (px(490.), true),
+                (px(490.5), false),
+                (px(495.), false),
+                (px(500.), false),
+                (px(505.), false),
+            ] {
+                for initial in [
+                    Arrows::Hidden,
+                    Arrows::Visible {
+                        left: false,
+                        right: true,
+                    },
+                ] {
+                    let first = step(initial, content_width, arrow_width);
+                    let second = step(first, content_width, arrow_width);
+                    assert_eq!(
+                        first, second,
+                        "arrow_width={arrow_width:?} content_width={content_width:?} initial={initial:?}"
+                    );
+                    assert_eq!(
+                        second == Arrows::Hidden,
+                        expects_hidden,
+                        "arrow_width={arrow_width:?} content_width={content_width:?} initial={initial:?}"
+                    );
+                }
+            }
+        }
     }
 }
