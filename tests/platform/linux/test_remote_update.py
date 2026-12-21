@@ -160,11 +160,15 @@ def verify(args, root, test_binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, required=True)
-    parser.add_argument("--target", required=True)
+    parser.add_argument("--target", help="Cargo target used to build the executable")
+    parser.add_argument("--release", action="store_true", help="Use release test binaries")
     parser.add_argument("--screenshot", type=Path)
     args = parser.parse_args()
+    cargo_options = ["--target", args.target] if args.target else []
+    if args.release:
+        cargo_options.append("--release")
     result = subprocess.run(
-        ["cargo", "test", "--locked", "--offline", "--release", "--target", args.target,
+        ["cargo", "test", "--locked", "--offline", *cargo_options,
          "-p", "corvid-desktop", "--bin", "corvid-desktop", "--no-run", "--message-format=json"],
         capture_output=True, text=True, check=True,
     )
