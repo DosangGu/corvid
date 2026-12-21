@@ -198,7 +198,12 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn run_menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn run_menu_action(
+        &mut self,
+        action: MenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dismiss_overlay(window, cx);
         let ui = self.session.as_ref().map(Session::ui);
         let inventory = ui.as_ref().and_then(|ui| ui.inventory.as_ref());
@@ -669,7 +674,10 @@ fn workspace_header_title(location: &str, workspace_label: Option<&str>) -> Stri
     })
 }
 
-fn toolbar_title(destination: Option<&Destination>, workspace_label: Option<&str>) -> String {
+pub(super) fn toolbar_title(
+    destination: Option<&Destination>,
+    workspace_label: Option<&str>,
+) -> String {
     let location = destination.map_or("Local", Destination::label);
     if destination.is_some_and(Destination::is_direct) {
         format!("{} · Direct", corvid_core::layout::clean_title(location))

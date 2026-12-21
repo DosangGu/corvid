@@ -347,7 +347,7 @@ impl PluginsView {
         }
         let key = &event.keystroke;
         if key.key == "escape" {
-            window.remove_window();
+            self.windows.close_window(window, cx);
             if let Some(origin) = self.live_origin() {
                 let terminal = origin.window;
                 cx.defer(move |cx| {

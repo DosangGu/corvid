@@ -117,6 +117,8 @@ pub struct WorkspaceView {
     pending_rename_tab: Option<(String, String)>,
     pending_preview_tab: Option<(String, String)>,
     pending_select: Option<(ViewSelection, bool)>,
+    #[cfg(target_os = "macos")]
+    last_window_title: Option<String>,
     _setup_focus_subscription: gpui::Subscription,
 }
 
@@ -205,6 +207,8 @@ impl WorkspaceView {
             pending_rename_tab: None,
             pending_preview_tab: None,
             pending_select: None,
+            #[cfg(target_os = "macos")]
+            last_window_title: None,
             _setup_focus_subscription: setup_focus_subscription,
         };
         cx.on_release(|view, cx| {

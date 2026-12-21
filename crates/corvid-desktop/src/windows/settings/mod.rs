@@ -181,7 +181,7 @@ impl SettingsView {
         }
         let key = &event.keystroke;
         if key.key == "escape" {
-            window.remove_window();
+            self.windows.close_window(window, cx);
             if let Some(origin) = self.live_origin() {
                 let terminal = origin.window;
                 cx.defer(move |cx| {
@@ -217,13 +217,15 @@ impl Render for SettingsView {
             (SettingsPage::Shortcuts, "Shortcuts"),
             (SettingsPage::About, "About"),
         ];
-        div()
+        let root = div()
             .id("management-window")
             .font(crate::config::desktop_font::with_symbols(".SystemUIFont"))
             .track_focus(&self.focus)
             .tab_group()
-            .capture_key_down(cx.listener(Self::key_down))
-            .flex()
+            .capture_key_down(cx.listener(Self::key_down));
+        #[cfg(target_os = "macos")]
+        let root = crate::platform::macos::attach_window_actions(root, self.windows.clone());
+        root.flex()
             .flex_row()
             .size_full()
             .bg(rgb(theme.background))
