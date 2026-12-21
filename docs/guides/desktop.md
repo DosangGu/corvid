@@ -239,6 +239,8 @@ closing the last window on macOS). Before applying saved placement, Desktop vali
 the bounds against the current monitor layout—clamping into the matched display's visible
 work area, translating relative offsets if a monitor moved, and falling back to centered
 placement on the primary display when a previously used monitor is disconnected.
+On Linux, Wayland compositors and some X11 window managers (such as Openbox) still control
+initial `(x, y)` coordinates while honoring restored size and maximized/fullscreen state.
 Auxiliary Settings and Plugins windows remain centered.
 
 ![Desktop's New window and Quit menu](../images/desktop-window-menu.png)
