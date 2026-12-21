@@ -33,16 +33,32 @@ async fn wait_for(session: &Session, ready: impl Fn(&Ui) -> bool) -> Result<Ui> 
 
 async fn wait_screen(session: &Session, pane: &str, marker: &str) -> Result<()> {
     let mut changes = session.screen_changes();
-    timeout(Duration::from_secs(15), async {
+    match timeout(Duration::from_secs(15), async {
         loop {
-            if session.screen(pane, |screen| screen.contents().contains(marker)) == Some(true) {
+            if session.active_screen_ready(pane)
+                && session.screen(pane, |screen| screen.contents().contains(marker)) == Some(true)
+            {
                 return Ok(());
             }
             changes.changed().await?;
         }
     })
     .await
-    .context("waiting for WSL terminal output")?
+    {
+        Ok(result) => result,
+        Err(elapsed) => {
+            let ui = session.ui();
+            Err(anyhow::anyhow!(
+                "waiting for WSL terminal output ({elapsed}): pane={pane}, marker={marker:?}, active_screen_ready={}, screen_present={}, connected={}, changing={}, selected={:?}, message={:?}",
+                session.active_screen_ready(pane),
+                session.screen_snapshot(pane).is_some(),
+                ui.connected,
+                ui.changing,
+                ui.selected,
+                ui.message,
+            ))
+        }
+    }
 }
 
 async fn install_prompt(
@@ -125,14 +141,7 @@ async fn verify_live_session(
     let selected = initial.selected.clone().context("missing selected pane")?;
     let pane = &selected.pane_id;
 
-    let mut frames = session.screen_changes();
-    timeout(Duration::from_secs(10), async {
-        while session.screen(pane, |_| ()).is_none() {
-            frames.changed().await?;
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+    wait_screen(session, pane, "").await?;
     let input = b"CORVID_WSL_PID=$$; CORVID_WSL_VALUE=retained; printf 'WSL_%s\\n' READY\n";
     ensure!(
         session.send(pane, input.to_vec(), false),

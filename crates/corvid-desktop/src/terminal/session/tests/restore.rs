@@ -218,16 +218,32 @@ async fn wait_view(session: &Session, ready: impl Fn(&Ui) -> bool) -> Result<Ui>
 
 async fn wait_screen(session: &Session, pane: &str, marker: &str) -> Result<()> {
     let mut changes = session.screen_changes();
-    timeout(Duration::from_secs(20), async {
+    match timeout(Duration::from_secs(20), async {
         loop {
-            if session.screen(pane, |screen| screen.contents().contains(marker)) == Some(true) {
+            if session.active_screen_ready(pane)
+                && session.screen(pane, |screen| screen.contents().contains(marker)) == Some(true)
+            {
                 return Ok(());
             }
             changes.changed().await?;
         }
     })
     .await
-    .context("waiting for Desktop terminal output")?
+    {
+        Ok(result) => result,
+        Err(elapsed) => {
+            let ui = session.ui();
+            Err(anyhow::anyhow!(
+                "waiting for Desktop terminal output ({elapsed}): pane={pane}, marker={marker:?}, active_screen_ready={}, screen_present={}, connected={}, changing={}, selected={:?}, message={:?}",
+                session.active_screen_ready(pane),
+                session.screen_snapshot(pane).is_some(),
+                ui.connected,
+                ui.changing,
+                ui.selected,
+                ui.message,
+            ))
+        }
+    }
 }
 
 async fn wait_disconnected(session: &Session) -> Result<Ui> {
@@ -748,6 +764,7 @@ async fn run_sole_pane_clean_exit_fixture(root: &Path) -> Result<()> {
             .await?
             .selected
             .unwrap();
+        wait_screen(&attached.session, &initial.pane_id, "").await?;
 
         ensure!(
             attached
@@ -820,4 +837,68 @@ async fn run_fresh_default_fixture(root: &Path) -> Result<()> {
         Ok(())
     })
     .await
+}
+
+#[test]
+fn wait_screen_requires_active_screen_ready_beyond_cached_screen() -> Result<()> {
+    use corvid_protocol::ansi_screen::Decoder;
+
+    use super::super::state::{Changed, cache_pane_screen};
+
+    let shared = Arc::new(Shared::new(&Destination::Local, session_runtime()?));
+    let (actions, _) = mpsc::channel(1);
+    let grid = Grid::new(2, 24);
+    let (size, _) = watch::channel((0, 0, grid));
+    let session = Session {
+        shared: Arc::clone(&shared),
+        actions,
+        size,
+    };
+
+    let mut parser = Decoder::new(grid.rows, grid.cols);
+    parser.process(b"CACHED_MARKER");
+    let screen = Arc::new(parser.screen().clone());
+    let cached_screen = Arc::clone(&screen);
+    shared.edit(move |state| {
+        let ui = Arc::make_mut(&mut state.ui);
+        ui.connected = true;
+        ui.changing = false;
+        ui.selected = Some(ViewSelection {
+            pane_id: "pane-a".into(),
+            ..Default::default()
+        });
+        state.active_screen_ready = false;
+        cache_pane_screen(state, "pane-a".into(), cached_screen);
+        Changed::View
+    });
+
+    ensure!(
+        session.screen("pane-a", |s| s.contents().contains("CACHED_MARKER")) == Some(true),
+        "cached screen should be readable before active_screen_ready"
+    );
+    ensure!(!session.active_screen_ready("pane-a"));
+
+    compio::runtime::Runtime::new()?.block_on(async {
+        ensure!(
+            timeout(
+                Duration::from_millis(150),
+                wait_screen(&session, "pane-a", "CACHED_MARKER"),
+            )
+            .await
+            .is_err(),
+            "wait_screen returned early while active_screen_ready was false"
+        );
+
+        let publisher = Arc::clone(&shared);
+        let live_screen = Arc::clone(&screen);
+        let task = compio::runtime::spawn(async move {
+            corvid_async::time::sleep(Duration::from_millis(20)).await;
+            publisher.publish_active_screen("pane-a".into(), live_screen, Default::default());
+        });
+
+        wait_screen(&session, "pane-a", "CACHED_MARKER").await?;
+        task.await.unwrap();
+        ensure!(session.active_screen_ready("pane-a"));
+        Ok(())
+    })
 }
