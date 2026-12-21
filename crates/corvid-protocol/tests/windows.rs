@@ -376,3 +376,61 @@ async fn futures_util_or_join<A: 'static, B>(
     let out_a = ta.await.expect("join task a");
     (out_a, out_b)
 }
+
+#[test]
+fn rebinds_daemon_pipe_while_stale_client_handle_remains_open() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir_path = dir.path().join("runtime");
+    let state = StateDirectory::create_all(&dir_path).expect("create_all");
+
+    let runtime = compio::runtime::Runtime::new().expect("compio runtime");
+    runtime.block_on(async move {
+        let mut first_listener = DaemonPipe::Control.bind_compio(&state).expect("first bind");
+        let (server_res, client_res) = futures_util_or_join(
+            async move {
+                let conn = first_listener.accept().await;
+                (conn, first_listener)
+            },
+            DaemonPipe::Control.connect_compio(&dir_path),
+        )
+        .await;
+        let (first_server, first_listener) = server_res;
+        let first_server = first_server.expect("first accept");
+        let _stale_client = client_res.expect("first connect");
+
+        // Drop the server side while keeping the stale client handle open;
+        // rebinding must succeed with a fresh pipe generation.
+        drop(first_server);
+        drop(first_listener);
+
+        let mut second_listener = DaemonPipe::Control
+            .bind_compio(&state)
+            .expect("second bind");
+        let (server_res, client_res) = futures_util_or_join(
+            async move {
+                let mut conn = second_listener.accept().await.expect("second accept");
+                let compio::BufResult(res, msg) = conn.read_exact(vec![0u8; 4]).await;
+                res.expect("second server read");
+                assert_eq!(&msg, b"ping");
+                let compio::BufResult(wres, _) = conn.write_all(b"pong").await;
+                wres.expect("second server write");
+                (conn, second_listener)
+            },
+            async move {
+                let mut client = DaemonPipe::Control
+                    .connect_compio(&dir_path)
+                    .await
+                    .expect("second connect");
+                let compio::BufResult(wres, _) = client.write_all(b"ping").await;
+                wres.expect("second client write");
+                let compio::BufResult(res, reply) = client.read_exact(vec![0u8; 4]).await;
+                res.expect("second client read");
+                assert_eq!(&reply, b"pong");
+                client
+            },
+        )
+        .await;
+        drop(server_res);
+        drop(client_res);
+    });
+}

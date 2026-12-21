@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::Path;
 use std::time::Duration;
 
@@ -60,12 +62,10 @@ async fn daemon_restarts_using_existing_default_locations() -> Result<()> {
 
     let (mut daemon, first) = start_daemon(home, &runtime).await?;
     let host = first;
-    daemon.kill()?;
-    daemon.status().await?;
+    common::stop_daemon(&mut daemon, &runtime).await;
     let (mut second, next) = start_daemon(home, &runtime).await?;
     assert_eq!(host.host_id, next.host_id);
     assert_ne!(host.server_epoch, next.server_epoch);
-    second.kill()?;
-    second.status().await?;
+    common::stop_daemon(&mut second, &runtime).await;
     Ok(())
 }

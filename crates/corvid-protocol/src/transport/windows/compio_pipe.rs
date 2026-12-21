@@ -27,6 +27,7 @@ pub struct CompioPipeListener {
     name: String,
     user: String,
     waiting: AsyncFd<OwnedHandle>,
+    _role_lock: Option<std::fs::File>,
 }
 
 impl CompioPipeListener {
@@ -43,6 +44,23 @@ impl CompioPipeListener {
             name,
             user,
             waiting,
+            _role_lock: None,
+        })
+    }
+
+    pub(in crate::transport::windows) fn bind_scoped_with_lock(
+        prefix: &str,
+        instance: &str,
+        role_lock: std::fs::File,
+    ) -> Result<Self> {
+        let user = current_user()?;
+        let name = pipe_name(prefix, &user, instance)?;
+        let waiting = listen(&name, &user, true)?;
+        Ok(Self {
+            name,
+            user,
+            waiting,
+            _role_lock: Some(role_lock),
         })
     }
 
