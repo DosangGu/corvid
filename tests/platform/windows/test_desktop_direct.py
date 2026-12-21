@@ -78,9 +78,8 @@ def verify_direct(ui, desktop, window, root, *, desktop_bin, env, state, log, pr
     else:
         raise AssertionError("Direct first tab did not retain $val")
 
-    print("CHECK Direct SC_CLOSE exits cleanly and terminates child shells", flush=True)
-    # TODO: allow Alt+F4 to close Corvid Desktop windows on Windows
-    ui.syscommand(window, 0xF060)  # SC_CLOSE
-    assert desktop.wait(timeout=15) == 0, "Windows Direct Desktop failed on SC_CLOSE"
+    print("CHECK Direct Alt+F4 exits cleanly and terminates child shells", flush=True)
+    ui.keys(window, "alt-f4")
+    assert desktop.wait(timeout=15) == 0, "Windows Direct Desktop failed on Alt+F4"
     for child_pid in (pid1, pid2, pid3):
         wait_pid_dead(child_pid)
