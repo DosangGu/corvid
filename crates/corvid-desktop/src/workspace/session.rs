@@ -153,7 +153,7 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn restore_agents_by_id(
+    pub(crate) fn restore_sessions_by_id(
         &mut self,
         workspace_id: &str,
         pane_id: Option<&str>,
@@ -212,11 +212,11 @@ impl WorkspaceView {
         let Some(view) = view else {
             return false;
         };
-        self.restore_agents(view, pane_id.is_some(), mode, window, cx);
+        self.restore_sessions(view, pane_id.is_some(), mode, window, cx);
         true
     }
 
-    pub(crate) fn restore_background_agents(
+    pub(crate) fn restore_background_sessions(
         &mut self,
         destination: Destination,
         target: AttachTarget,
@@ -227,7 +227,7 @@ impl WorkspaceView {
         self.switch_to(destination, target, window, cx);
     }
 
-    pub(super) fn restore_agents(
+    pub(super) fn restore_sessions(
         &mut self,
         view: ViewSelection,
         pane_only: bool,
@@ -250,7 +250,7 @@ impl WorkspaceView {
         self.dismissed_restore_errors.clear();
         self.switch_to(
             destination,
-            AttachTarget::ResumeAgents {
+            AttachTarget::RestoreSessions {
                 view,
                 host_id,
                 pane_only,
@@ -586,7 +586,7 @@ impl WorkspaceView {
                                 if view.session.as_ref().and_then(|session| session.ui().selected) != view.selected {
                                     view.sync(window, cx);
                                 }
-                                view.focus_from_deck(window, cx, activation.reply);
+                                view.focus_from_plugin(window, cx, activation.reply);
                             } else {
                                 activation.reply.finish();
                             }

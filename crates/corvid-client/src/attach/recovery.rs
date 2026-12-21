@@ -28,7 +28,7 @@ pub(super) fn can_use_saved_focus(options: &AttachOptions) -> bool {
 pub(super) async fn confirm_recovery_shell(offer: &AttachRecovery) -> Result<bool> {
     let tty = Tty::enter(false)?;
     let reason = offer.pane.error.as_ref().map_or_else(
-        || "Could not restore the saved agent conversation.".to_owned(),
+        || "Could not restore the saved session.".to_owned(),
         |error| corvid_protocol::sanitize_fault_message(&error.message),
     );
     tty.write_all(format!("{reason}\r\n[S] Open shell  [Esc] Cancel\r\n").as_bytes())

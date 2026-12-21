@@ -33,11 +33,11 @@ pub enum Destination {
 
 #[derive(Clone)]
 pub enum AttachTarget {
-    Agent {
+    Terminal {
         endpoint: ControlEndpoint,
         run: super::focus::FocusRunKey,
     },
-    ResumeAgents {
+    RestoreSessions {
         view: ViewSelection,
         host_id: String,
         pane_only: bool,
@@ -422,7 +422,7 @@ pub enum WheelTarget {
     Cursor { application: bool },
 }
 
-pub struct DeckActivation {
+pub struct PluginFocusActivation {
     pub view_epoch: u64,
     pub revision: u64,
     pub reply: FocusReply,

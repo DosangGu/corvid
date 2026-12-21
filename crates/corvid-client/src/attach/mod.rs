@@ -305,7 +305,7 @@ async fn attach_terminal(runtime: &Path, mut options: AttachOptions) -> Result<u
             let mut offer = error.downcast::<AttachRecovery>()?;
             let mut expected_terminal = None;
             if offer.should_resume() {
-                eprintln!("Restoring saved agent conversation…");
+                eprintln!("Restoring saved session…");
                 offer.pane = restore_pane(runtime, &scope, &offer.view).await?;
                 if matches!(
                     offer.pane.status(),

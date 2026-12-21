@@ -1113,7 +1113,7 @@ impl DesktopWindows {
             .or_else(|| handles.into_iter().next());
         if let Some(handle) = target {
             let pane_only = pane_id.is_some();
-            let target = crate::terminal::session::AttachTarget::ResumeAgents {
+            let target = crate::terminal::session::AttachTarget::RestoreSessions {
                 view,
                 host_id,
                 pane_only,
@@ -1121,7 +1121,7 @@ impl DesktopWindows {
                 mode: Some(mode),
             };
             let _ = handle.update(cx, |ws, window, cx| {
-                ws.restore_background_agents(destination, target, window, cx);
+                ws.restore_background_sessions(destination, target, window, cx);
             });
         }
     }

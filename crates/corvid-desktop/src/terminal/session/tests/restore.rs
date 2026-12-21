@@ -473,7 +473,7 @@ async fn verify_post_restart_empty_restore(runtime: &Path, state: &Path) -> Resu
     let empty = AttachedSession::with_target(
         state,
         store,
-        AttachTarget::ResumeAgents {
+        AttachTarget::RestoreSessions {
             view: view.clone(),
             host_id,
             pane_only: true,
@@ -556,7 +556,7 @@ async fn verify_window_restore(runtime: &Path, state: &Path) -> Result<()> {
     let duplicate = AttachedSession::with_target(
         state,
         windows[0].store.clone(),
-        AttachTarget::ResumeAgents {
+        AttachTarget::RestoreSessions {
             view: occupied.selected.clone().unwrap(),
             host_id: occupied.host_id.clone().unwrap(),
             pane_only: false,
@@ -570,7 +570,7 @@ async fn verify_window_restore(runtime: &Path, state: &Path) -> Result<()> {
             result.terminal_id == occupied.terminal_id
                 && result.status() == corvid_protocol::wire::PaneRestoreStatus::Existing
         }) && sessions[0].session.ui().connected,
-        "agent restore displaced an existing writer"
+        "session restore displaced an existing writer"
     );
     duplicate.detach().await?;
     corvid_async::task::spawn_blocking(move || drop(sessions)).await?;

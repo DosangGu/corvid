@@ -9,7 +9,7 @@ documentation.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Terminal multiplexer for coding agents"
+description = "Terminal multiplexer with extensible workspaces"
 publish = ["crates-io"]
 
 [[bin]]

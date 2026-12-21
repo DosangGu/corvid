@@ -27,7 +27,7 @@ mod inventory_watch;
 
 use super::driver::{DriverCapabilities, DriverExit, DriverSink, SessionDriver};
 use super::model::{
-    AttachTarget, DeckActivation, Destination, Grid, HistoryReply, validate_history,
+    AttachTarget, Destination, Grid, HistoryReply, PluginFocusActivation, validate_history,
 };
 use super::parked::ParkedConnections;
 use super::state::{
@@ -157,7 +157,7 @@ pub(super) struct Requests {
     pub(super) view_store: ViewStore,
     pub(super) actions: mpsc::Receiver<Action>,
     pub(super) sizes: watch::Receiver<(u64, u64, Grid)>,
-    pub(super) activation: mpsc::Sender<DeckActivation>,
+    pub(super) activation: mpsc::Sender<PluginFocusActivation>,
     pub(super) prompts: Prompts,
     pub(super) host: Option<String>,
     pub(super) terminal: Option<String>,
@@ -173,7 +173,7 @@ struct Client<'a> {
     saved_target: SavedTarget,
     link: InteractiveConnection,
     endpoint: ControlEndpoint,
-    deck_result: Option<FocusReply>,
+    plugin_focus_result: Option<FocusReply>,
     shared: &'a Shared,
     selected: ViewSelection,
     route: RouteToken,
@@ -190,7 +190,7 @@ struct Client<'a> {
     pending_tab_reorders: VecDeque<(String, Instant)>,
     view_change: Option<ViewChange>,
     deferred_view_publish: Option<DeferredViewPublish>,
-    activation: mpsc::Sender<DeckActivation>,
+    activation: mpsc::Sender<PluginFocusActivation>,
     history: Option<HistoryRequest>,
     queued_history: Option<HistoryRead>,
     next_history: Instant,
@@ -217,7 +217,7 @@ struct QueuedChange {
 
 struct DeferredViewPublish {
     deadline: Instant,
-    finish_deck_focus: bool,
+    finish_plugin_focus: bool,
 }
 
 enum Operation {
@@ -283,7 +283,7 @@ pub(super) async fn run(
         saved_target: destination.saved_target(),
         link,
         endpoint: endpoint.clone(),
-        deck_result: None,
+        plugin_focus_result: None,
         shared,
         selected,
         route,
@@ -569,8 +569,8 @@ impl Client<'_> {
             self.shared.clear_pending_select_input();
         }
         self.publish_view();
-        if deferred.finish_deck_focus {
-            self.finish_deck_focus(true);
+        if deferred.finish_plugin_focus {
+            self.finish_plugin_focus(true);
         }
     }
 
@@ -753,7 +753,7 @@ impl Client<'_> {
     async fn dispatch_action(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Change { .. } => unreachable!("view change already unwrapped"),
-            Action::FocusAgent(request) => self.focus_from_deck(request).await?,
+            Action::FocusTerminal(request) => self.focus_from_plugin(request).await?,
             Action::CommitNavigation => {
                 self.record_navigation = true;
                 self.record_view();
@@ -911,7 +911,7 @@ impl Client<'_> {
         Ok(())
     }
 
-    async fn focus_from_deck(&mut self, request: FocusRequest) -> Result<()> {
+    async fn focus_from_plugin(&mut self, request: FocusRequest) -> Result<()> {
         if request.result.is_closed() {
             return Ok(());
         }
@@ -949,19 +949,19 @@ impl Client<'_> {
         };
         self.view_change = Some(reservation);
         self.shared.ui_changed.send_replace(());
-        self.deck_result = Some(request.result);
+        self.plugin_focus_result = Some(request.result);
         self.select(selection, false, Some(run.terminal_id)).await
     }
 
-    fn finish_deck_focus(&mut self, ok: bool) {
-        let Some(reply) = self.deck_result.take() else {
+    fn finish_plugin_focus(&mut self, ok: bool) {
+        let Some(reply) = self.plugin_focus_result.take() else {
             return;
         };
         if !ok {
             reply.finish();
             return;
         }
-        let activation = DeckActivation {
+        let activation = PluginFocusActivation {
             view_epoch: self.shared.snapshot().view_epoch,
             revision: self.route.view_revision,
             reply,
@@ -1231,11 +1231,11 @@ impl Client<'_> {
                     self.route = route;
                     self.selected = selection;
                     self.applied = None;
-                    let finish_deck_focus = pending
+                    let finish_plugin_focus = pending
                         || self
                             .deferred_view_publish
                             .take()
-                            .is_some_and(|deferred| deferred.finish_deck_focus);
+                            .is_some_and(|deferred| deferred.finish_plugin_focus);
                     if switched_pane {
                         self.resize_base_revision = self.route.view_revision;
                         self.clear_pending_resize_input();
@@ -1244,19 +1244,19 @@ impl Client<'_> {
                         }
                         self.deferred_view_publish = Some(DeferredViewPublish {
                             deadline: Instant::now() + VIEW_CHANGE_RENDER_WAIT,
-                            finish_deck_focus,
+                            finish_plugin_focus,
                         });
                     } else if was_resize {
                         self.publish_resize_revision();
-                        if finish_deck_focus && !self.has_user_view_change() {
-                            self.finish_deck_focus(true);
+                        if finish_plugin_focus && !self.has_user_view_change() {
+                            self.finish_plugin_focus(true);
                         }
                         self.drain_queued_change().await?;
                     } else {
                         self.resize_base_revision = self.route.view_revision;
                         self.publish_view();
-                        if finish_deck_focus && !self.has_user_view_change() {
-                            self.finish_deck_focus(true);
+                        if finish_plugin_focus && !self.has_user_view_change() {
+                            self.finish_plugin_focus(true);
                         }
                     }
                 } else if pending {
@@ -1267,15 +1267,15 @@ impl Client<'_> {
                                 .update_ui_releasing(self.view_change.take(), |ui| {
                                     ui.changing = false;
                                 });
-                            self.finish_deck_focus(true);
+                            self.finish_plugin_focus(true);
                             self.flush_pending_resize_input().await?;
                         }
                     } else if let Some(deferred) = &mut self.deferred_view_publish {
-                        deferred.finish_deck_focus = true;
+                        deferred.finish_plugin_focus = true;
                     } else {
                         self.shared
                             .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
-                        self.finish_deck_focus(true);
+                        self.finish_plugin_focus(true);
                         self.flush_pending_select_input().await?;
                     }
                 }
@@ -1300,7 +1300,7 @@ impl Client<'_> {
                 let fault = ProtocolFault::from_wire(&error);
                 let message = crate::error_format::format_protocol_fault(&fault);
                 if matched {
-                    self.finish_deck_focus(false);
+                    self.finish_plugin_focus(false);
                 }
                 if self.deferred_view_publish.is_some() {
                     self.flush_deferred_view_publish();
@@ -1365,9 +1365,9 @@ impl Client<'_> {
                 if self
                     .deferred_view_publish
                     .take()
-                    .is_some_and(|deferred| deferred.finish_deck_focus)
+                    .is_some_and(|deferred| deferred.finish_plugin_focus)
                 {
-                    self.finish_deck_focus(false);
+                    self.finish_plugin_focus(false);
                 }
                 self.shared.evict_panes(std::slice::from_ref(&pane_id));
                 let terminal_id = reply.terminal_id;
@@ -1489,8 +1489,8 @@ impl Client<'_> {
             self.parser.set_wrapped_rows(&header.wrapped_rows);
             let screen = Arc::new(self.parser.screen().clone());
             self.publish_view_with_screen(screen, meta);
-            if deferred.finish_deck_focus {
-                self.finish_deck_focus(true);
+            if deferred.finish_plugin_focus {
+                self.finish_plugin_focus(true);
             }
         } else {
             self.shared.apply_ansi_with_wrapped_rows(

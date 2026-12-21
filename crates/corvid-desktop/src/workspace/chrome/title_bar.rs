@@ -10,7 +10,7 @@ use crate::platform::macos::window_drag_region;
 #[derive(Clone)]
 pub(in crate::workspace) enum MenuAction {
     Commands,
-    RestoreAgents,
+    RestoreSessions,
     NewWindow,
     Quit,
     Rename,
@@ -99,7 +99,7 @@ impl WorkspaceView {
             !ui.direct_mode && ui.restore_supported && !ui.changing && ui.selected.is_some()
         }) {
             items.push((
-                MenuAction::RestoreAgents,
+                MenuAction::RestoreSessions,
                 "Restore workspace sessions".into(),
                 "".into(),
             ));
@@ -216,9 +216,9 @@ impl WorkspaceView {
         });
         match action {
             MenuAction::Commands => self.show_commands(window, cx),
-            MenuAction::RestoreAgents => {
+            MenuAction::RestoreSessions => {
                 if let Some(selected) = ui.as_ref().and_then(|ui| ui.selected.clone()) {
-                    self.restore_agents(selected, false, None, window, cx);
+                    self.restore_sessions(selected, false, None, window, cx);
                 }
             }
             MenuAction::NewWindow => self.new_window(cx),

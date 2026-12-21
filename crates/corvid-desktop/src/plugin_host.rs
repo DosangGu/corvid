@@ -587,7 +587,7 @@ impl DesktopWindows {
                             {
                                 return false;
                             }
-                            view.restore_agents_by_id(
+                            view.restore_sessions_by_id(
                                 &workspace_id,
                                 pane_id.as_deref(),
                                 Some(mode),

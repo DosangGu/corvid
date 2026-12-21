@@ -93,9 +93,9 @@ struct ShellEnvironment {
     vars: Vec<(OsString, OsString)>,
 }
 
-pub(crate) fn agent_environment() -> Vec<(OsString, OsString)> {
+pub(crate) fn launch_environment() -> Vec<(OsString, OsString)> {
     let daemon_env: Vec<(OsString, OsString)> = env::vars_os().collect();
-    merge_agent_environment(
+    merge_launch_environment(
         &daemon_env,
         user_shell_env(),
         &fallback_user_and_system_dirs(),
@@ -117,7 +117,7 @@ fn fallback_user_and_system_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn merge_agent_environment(
+fn merge_launch_environment(
     daemon_env: &[(OsString, OsString)],
     shell_env: Option<&ShellEnvironment>,
     fallback_dirs: &[PathBuf],
@@ -126,7 +126,7 @@ fn merge_agent_environment(
         .iter()
         .find(|(key, _)| key == "PATH")
         .map(|(_, value)| value.as_os_str());
-    let Some(merged_path) = merge_agent_path(
+    let Some(merged_path) = merge_launch_path(
         daemon_path,
         shell_env.and_then(|env| env.path.as_deref()),
         fallback_dirs,
@@ -153,7 +153,7 @@ fn merge_agent_environment(
     result
 }
 
-fn merge_agent_path(
+fn merge_launch_path(
     env_path: Option<&OsStr>,
     shell_path: Option<&OsStr>,
     fallback_dirs: &[PathBuf],
@@ -541,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn merges_agent_environment_preserving_daemon_overrides_and_filling_missing_vars()
+    fn merges_launch_environment_preserving_daemon_overrides_and_filling_missing_vars()
     -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let existing_fallback = temp.path().join("existing-bin");
@@ -563,9 +563,9 @@ mod tests {
             ],
         };
 
-        assert!(merge_agent_environment(&[], Some(&shell_env), &[]).is_empty());
+        assert!(merge_launch_environment(&[], Some(&shell_env), &[]).is_empty());
         assert!(
-            merge_agent_environment(
+            merge_launch_environment(
                 &[(OsString::from("PATH"), OsString::from(""))],
                 Some(&shell_env),
                 &[],
@@ -581,7 +581,7 @@ mod tests {
             (OsString::from("EDITOR"), OsString::from("hx")),
             (OsString::from("EMPTY_IN_DAEMON"), OsString::from("")),
         ];
-        let merged = merge_agent_environment(
+        let merged = merge_launch_environment(
             &daemon_env,
             Some(&shell_env),
             &[existing_fallback.clone(), missing_fallback],

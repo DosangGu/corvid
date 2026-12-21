@@ -223,7 +223,7 @@ impl WorkspaceView {
         let reply = window.prompt(
             PromptLevel::Warning,
             "Disconnect other clients?",
-            Some("Applies to the current workspace.\nShells and agents keep running."),
+            Some("Applies to the current workspace.\nTerminals keep running."),
             &["Cancel", "Disconnect"],
             cx,
         );

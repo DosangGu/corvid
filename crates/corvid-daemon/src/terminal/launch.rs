@@ -187,7 +187,7 @@ impl Launch {
         let mut command = if let Some(program) = program {
             let mut command = CommandBuilder::new(program);
             if use_shell_env {
-                for (key, value) in shell_env::agent_environment() {
+                for (key, value) in shell_env::launch_environment() {
                     command.env(key, value);
                 }
                 corvid_vt::shell::configure_shell(&mut command);

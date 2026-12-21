@@ -18,7 +18,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-env-changed={REFERENCE_PROTOC}");
 
     let mut config = prost_build::Config::new();
-    config.boxed(format!(".{PACKAGE}.SnapshotEntity.body.agent"));
     let descriptors = match env::var_os(REFERENCE_PROTOC) {
         Some(protoc) => reference_descriptors(&mut config, protoc.into())?,
         None => protox::compile([PROTO], ["proto"])?,

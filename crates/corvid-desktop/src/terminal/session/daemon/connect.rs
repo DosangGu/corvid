@@ -94,7 +94,7 @@ pub(super) async fn run_reconnecting(
             let host = ui.host_id.as_deref().context("missing recovery host")?;
             let epoch = ui.epoch.as_deref().context("missing recovery epoch")?;
             if offer.should_resume() {
-                target = AttachTarget::ResumeAgents {
+                target = AttachTarget::RestoreSessions {
                     view: offer.view.clone(),
                     host_id: host.to_owned(),
                     pane_only: true,
@@ -107,9 +107,9 @@ pub(super) async fn run_reconnecting(
                     ui.connected = false;
                     ui.reconnecting = false;
                     ui.changing = true;
-                    ui.message = "Restoring saved agent conversation…".into();
+                    ui.message = "Restoring saved session…".into();
                 });
-                // A restored agent starts on a new route. Discard requests for the retired writer.
+                // A restored terminal starts on a new route. Discard requests for the retired writer.
                 while requests.actions.try_recv().is_ok() {}
                 continue;
             }
@@ -269,9 +269,9 @@ pub(super) async fn attach_session(
         | AttachTarget::Takeover { host_id, .. }
         | AttachTarget::OpenPane { host_id, .. }
         | AttachTarget::Reconnect { host_id, .. }
-        | AttachTarget::ResumeAgents { host_id, .. } => Some(host_id.clone()),
+        | AttachTarget::RestoreSessions { host_id, .. } => Some(host_id.clone()),
         AttachTarget::Restore(saved) => Some(saved.host_id.to_string()),
-        AttachTarget::Agent { run, .. } => Some(run.host_id.clone()),
+        AttachTarget::Terminal { run, .. } => Some(run.host_id.clone()),
         _ => None,
     };
     let progress = |message: &str| {
@@ -279,8 +279,8 @@ pub(super) async fn attach_session(
         shared.update_ui(move |ui| ui.message = message);
     };
     let expected_epoch = match &target {
-        AttachTarget::Agent { run, .. } => Some(run.remote_epoch.as_str()),
-        AttachTarget::ResumeAgents {
+        AttachTarget::Terminal { run, .. } => Some(run.remote_epoch.as_str()),
+        AttachTarget::RestoreSessions {
             automatic_epoch, ..
         } => automatic_epoch.as_deref(),
         _ => None,
@@ -300,7 +300,7 @@ pub(super) async fn attach_session(
     let (endpoint, mut link) = if let Some(connection) = warmed {
         connection
     } else if let AttachTarget::NewWorkspace { endpoint, .. }
-    | AttachTarget::Agent { endpoint, .. } = &target
+    | AttachTarget::Terminal { endpoint, .. } = &target
     {
         (
             endpoint.clone(),
@@ -330,7 +330,7 @@ pub(super) async fn attach_session(
         expected_epoch.is_none_or(|epoch| epoch == link.session().server_epoch),
         ProtocolFault::new(
             "EpochMismatch",
-            "The agent belongs to a previous daemon session."
+            "The terminal belongs to a previous daemon session."
         )
     );
     *host = Some(link.session().host_id.clone());
@@ -387,7 +387,7 @@ pub(super) async fn attach_session(
     });
     let restoring = matches!(target, AttachTarget::Restore(_));
     let offer_recovery =
-        !reconnecting_terminal && !matches!(target, AttachTarget::ResumeAgents { .. });
+        !reconnecting_terminal && !matches!(target, AttachTarget::RestoreSessions { .. });
     let opening_pane = matches!(target, AttachTarget::OpenPane { .. });
     if let AttachTarget::OpenPane { view, .. } = target {
         target = AttachTarget::Pane(view, true);
@@ -406,7 +406,7 @@ pub(super) async fn attach_session(
         shared.update_ui(move |ui| ui.selected = Some(selected));
         target = AttachTarget::Pane(view, false);
     }
-    if let AttachTarget::ResumeAgents {
+    if let AttachTarget::RestoreSessions {
         view,
         pane_only,
         automatic_epoch,
@@ -424,7 +424,7 @@ pub(super) async fn attach_session(
             ui.inventory = Some(inventory);
             ui.inventory_ready = true;
             ui.selected = Some(selected);
-            ui.message = "Restoring saved agent sessions…".into();
+            ui.message = "Restoring saved sessions…".into();
         });
         let automatic = automatic_epoch.is_some();
         let mode = explicit_mode.unwrap_or(if automatic {
@@ -449,7 +449,7 @@ pub(super) async fn attach_session(
                 let message = pane
                     .error
                     .as_ref()
-                    .map_or("Could not restore the saved agent conversation.", |error| {
+                    .map_or("Could not restore the saved session.", |error| {
                         error.message.as_str()
                     })
                     .to_owned();
@@ -493,15 +493,17 @@ pub(super) async fn attach_session(
         && !restoring
         && !reconnect_attempt
         && shared.snapshot().ui.restore_results.is_empty();
-    let record_navigation = !matches!(target, AttachTarget::Agent { .. });
+    let record_navigation = !matches!(target, AttachTarget::Terminal { .. });
     let attached = match &target {
-        AttachTarget::Agent { run, .. } => attach_agent(&mut link, grid, run).await?,
+        AttachTarget::Terminal { run, .. } => attach_terminal(&mut link, grid, run).await?,
         AttachTarget::Restore(_)
         | AttachTarget::OpenPane { .. }
         | AttachTarget::Reconnect { .. } => {
             unreachable!("pane resolved before attach")
         }
-        AttachTarget::ResumeAgents { .. } => unreachable!("agent restore resolved before attach"),
+        AttachTarget::RestoreSessions { .. } => {
+            unreachable!("session restore resolved before attach")
+        }
         AttachTarget::Direct { .. } => unreachable!("direct sessions bypass daemon attach"),
         AttachTarget::NewWorkspace {
             label, directory, ..
@@ -654,11 +656,11 @@ pub(super) async fn attach_session(
                 AttachTarget::Restore(_)
                 | AttachTarget::OpenPane { .. }
                 | AttachTarget::Direct { .. } => false,
-                AttachTarget::ResumeAgents { .. } | AttachTarget::Reconnect { .. } => false,
+                AttachTarget::RestoreSessions { .. } | AttachTarget::Reconnect { .. } => false,
                 AttachTarget::Default
                 | AttachTarget::FreshDefault
                 | AttachTarget::NewWorkspace { .. }
-                | AttachTarget::Agent { .. } => true,
+                | AttachTarget::Terminal { .. } => true,
                 AttachTarget::Pane(view, _) | AttachTarget::Takeover { view, .. } =>
                     *view == selected,
                 AttachTarget::Workspace { id, .. } => *id == selected.workspace_id,
@@ -693,7 +695,7 @@ pub(super) async fn attach_session(
     })))
 }
 
-async fn attach_agent(
+async fn attach_terminal(
     link: &mut InteractiveConnection,
     grid: Grid,
     run: &super::super::focus::FocusRunKey,

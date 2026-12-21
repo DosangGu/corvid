@@ -4,11 +4,11 @@ fn main() {
     if os == "macos" {
         println!("cargo:rerun-if-changed=src/platform/macos/window.m");
         println!("cargo:rerun-if-changed=src/platform/notifications/macos.m");
-        println!("cargo:rerun-if-changed=src/workspace/deck_focus.m");
+        println!("cargo:rerun-if-changed=src/workspace/plugin_focus.m");
         cc::Build::new()
             .file("src/platform/macos/window.m")
             .file("src/platform/notifications/macos.m")
-            .file("src/workspace/deck_focus.m")
+            .file("src/workspace/plugin_focus.m")
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("corvid_desktop_macos");

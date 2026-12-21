@@ -324,7 +324,7 @@ impl WorkspaceView {
                                         )
                                         .on_click(
                                             cx.listener(move |view, _, window, cx| {
-                                                view.restore_agents(
+                                                view.restore_sessions(
                                                     restore_target.clone(),
                                                     true,
                                                     None,
