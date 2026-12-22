@@ -29,6 +29,7 @@ SPECS = (
     CaseSpec("deck-ui", "agent-deck"),
     CaseSpec("tui-pty-tty", "runtime", needs_build=True),
     CaseSpec("tui-pty-full", "runtime", needs_build=True),
+    CaseSpec("tui-cross-version-compat", "runtime", needs_build=True),
     CaseSpec("tui-ssh-lifecycle", "runtime", needs_build=True),
 )
 
@@ -70,6 +71,10 @@ def run_case(case, *, build, assets, artifacts, target, release):
         return
     if case == "tui-pty-full":
         subprocess.run([sys.executable, COMMON / "pty_interactive.py", build / "corvid"],
+                       cwd=ROOT, env=env, check=True)
+        return
+    if case == "tui-cross-version-compat":
+        subprocess.run([sys.executable, HERE / "test_cross_version_compat.py", "--build", build],
                        cwd=ROOT, env=env, check=True)
         return
     if case == "tui-ssh-lifecycle":
