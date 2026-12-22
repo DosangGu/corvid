@@ -283,7 +283,7 @@ async fn execute(command: PlatformCommand, runtime_dir: Option<PathBuf>) -> Resu
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         PlatformCommand::Upgrade { .. } => {
-            crate::daemon::bootstrap::require_cli_daemon().await?;
+            crate::daemon::bootstrap::require_cli_daemon_for_upgrade().await?;
             crate::platform::unix::upgrade(&runtime).await.map(|()| 0)
         }
         #[cfg(windows)]
@@ -303,7 +303,7 @@ async fn execute(command: PlatformCommand, runtime_dir: Option<PathBuf>) -> Resu
         }
         #[cfg(windows)]
         PlatformCommand::Upgrade { .. } => {
-            crate::daemon::bootstrap::require_cli_daemon().await?;
+            crate::daemon::bootstrap::require_cli_daemon_for_upgrade().await?;
             crate::platform::windows::upgrade_local_daemon(&runtime, false).await?;
             Ok(0)
         }

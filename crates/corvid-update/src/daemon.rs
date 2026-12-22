@@ -226,6 +226,8 @@ mod tests {
             find_compatible(&client, &state, "0.1.4", "0.11.0")?,
             Some(install_directory(&state, "0.10.1")?.join(EXECUTABLE))
         );
+        // Upgrade lookup passes target_version as the floor, skipping older compatible daemons.
+        assert_eq!(find_compatible(&client, &state, "0.11.0", "0.11.0")?, None);
         assert!(v015.exists());
         Ok(())
     }

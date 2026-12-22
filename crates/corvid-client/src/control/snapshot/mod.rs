@@ -11,7 +11,10 @@ use corvid_protocol::snapshot::{
 };
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{Envelope, GetSnapshot, Ping, SnapshotWatch as WatchRequest};
-use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
+use corvid_protocol::{
+    COMMAND_TIMEOUT, CompatibilityStatus, MIN_COMPATIBLE_DAEMON_VERSION, ProtocolFault,
+    evaluate_compatibility,
+};
 use uuid::Uuid;
 
 use crate::transport::endpoint::wire::Wire;
@@ -192,11 +195,48 @@ async fn connect(
     if expected_host.is_some_and(|expected| expected != connection.wire.session.host_id) {
         return Err(ProtocolFault::new("HostMismatch", "daemon host has changed").into());
     }
+    check_daemon_compatibility(&connection.wire.session)?;
     syncing();
     let cache = timeout(SETUP_TIMEOUT, receive_initial(&mut connection, watch))
         .await
         .context("snapshot setup timed out")??;
     Ok((connection, cache))
+}
+
+fn check_daemon_compatibility(session: &corvid_protocol::Session) -> Result<()> {
+    if session.daemon_version.is_none() {
+        return Ok(());
+    }
+    match evaluate_compatibility(
+        env!("CARGO_PKG_VERSION"),
+        MIN_COMPATIBLE_DAEMON_VERSION,
+        session,
+    ) {
+        CompatibilityStatus::CompatibleCurrent
+        | CompatibilityStatus::CompatibleUpgradeAvailable { .. } => Ok(()),
+        CompatibilityStatus::IncompatibleDaemonTooOld {
+            running_version,
+            min_compatible_version,
+        } => {
+            let running = running_version.as_deref().unwrap_or("unknown");
+            Err(ProtocolFault::new(
+                "IncompatibleVersion",
+                &format!(
+                    "remote Corvid daemon ({running}) is below the minimum compatible version ({min_compatible_version})"
+                ),
+            )
+            .into())
+        }
+        CompatibilityStatus::IncompatibleClientTooOld {
+            daemon_version,
+            min_compatible_version,
+            ..
+        } => Err(ProtocolFault::client_upgrade_required(
+            daemon_version.as_deref(),
+            &min_compatible_version,
+        )
+        .into()),
+    }
 }
 
 async fn receive_initial(

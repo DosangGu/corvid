@@ -42,9 +42,12 @@ pub(crate) async fn ensure(path: &Path) -> Result<()> {
 }
 
 pub(crate) async fn upgrade(path: &Path) -> Result<()> {
-    unix::upgrade(path, |_| crate::local_daemon_executable()).await
+    unix::upgrade(path, |_| crate::local_daemon_executable_for_upgrade()).await
 }
 
 pub(crate) async fn desktop_handoff(path: &Path, host: Uuid, epoch: Uuid) -> Result<()> {
-    unix::desktop_handoff(path, host, epoch, |_| crate::local_daemon_executable()).await
+    unix::desktop_handoff(path, host, epoch, |_| {
+        crate::local_daemon_executable_for_upgrade()
+    })
+    .await
 }

@@ -38,7 +38,7 @@ pub(crate) async fn ensure_local_daemon(runtime: &Path) -> Result<()> {
 }
 
 pub(crate) async fn upgrade_local_daemon(runtime: &Path, desktop: bool) -> Result<()> {
-    daemon::upgrade(runtime, desktop, crate::local_daemon_executable).await
+    daemon::upgrade(runtime, desktop, crate::local_daemon_executable_for_upgrade).await
 }
 
 pub(crate) async fn upgrade_managed(
@@ -51,7 +51,13 @@ pub(crate) async fn upgrade_managed(
 }
 
 pub(crate) async fn desktop_handoff(runtime: &Path, host_id: Uuid, epoch: Uuid) -> Result<()> {
-    daemon::desktop_handoff(runtime, host_id, epoch, crate::local_daemon_executable).await
+    daemon::desktop_handoff(
+        runtime,
+        host_id,
+        epoch,
+        crate::local_daemon_executable_for_upgrade,
+    )
+    .await
 }
 
 pub(crate) async fn ensure_daemon(
