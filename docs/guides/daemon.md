@@ -284,7 +284,9 @@ ServerEpoch. Run `corvid control workspaces` for workspace, tab, and pane IDs an
 `corvid control status` for live terminal and save status. The binary stdio relay
 runs as `corvid control --stdio` over a
 non-PTY connection. Give the runtime directory a trusted absolute path through
-`XDG_RUNTIME_DIR`, `CORVID_RUNTIME_DIR`, or `--runtime-dir`.
+`XDG_RUNTIME_DIR`, `CORVID_RUNTIME_DIR`, or `--runtime-dir`. On WSL, when
+`XDG_RUNTIME_DIR` is missing or fails safety checks, Corvid automatically falls
+back to `~/.corvid/r-<boot_id[:23]>`.
 
 Desktop uses `corvid terminal-relay` over non-PTY SSH for the interactive
 protocol. That relay reaches `client.sock` and forwards bounded structured

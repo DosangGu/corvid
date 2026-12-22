@@ -1,6 +1,6 @@
 //! State and local endpoint locations shared by Corvid entry points.
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use std::io;
 use std::{
     ffi::{OsStr, OsString},
@@ -18,6 +18,8 @@ pub(crate) const RUNTIME_DIR: &str = "CORVID_RUNTIME_DIR";
 pub const HUB_RUNTIME_DIR: &str = "CORVID_HUB_RUNTIME_DIR";
 pub const EXTENSION_RUNTIME_DIR: &str = "CORVID_EXTENSION_RUNTIME_DIR";
 const VIEW_STATE_DIR: &str = "CORVID_VIEW_STATE_DIR";
+#[cfg(any(test, target_os = "linux"))]
+const LINUX_BOOT_RUNTIME_PREFIX_LEN: usize = 23;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateRole {
@@ -26,11 +28,11 @@ pub enum StateRole {
     TuiViews,
 }
 
-/// A resolved location. Preparing it may create the private macOS boot parent.
+/// A resolved location. Preparing it may create a private boot-scoped parent.
 #[derive(Debug)]
 pub struct RuntimePath {
     path: PathBuf,
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     boot_parent: Option<PathBuf>,
 }
 
@@ -38,7 +40,7 @@ impl RuntimePath {
     pub fn direct(path: PathBuf) -> Self {
         Self {
             path,
-            #[cfg(any(test, target_os = "macos"))]
+            #[cfg(any(test, target_os = "linux", target_os = "macos"))]
             boot_parent: None,
         }
     }
@@ -46,7 +48,7 @@ impl RuntimePath {
     /// Prepare the private boot parent, when applicable. The endpoint directory
     /// itself is opened or created separately by the caller's transport.
     pub fn prepare(self) -> Result<PathBuf> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(parent) = self.boot_parent {
             crate::unix::RuntimeDir::create_all(&parent)?;
         }
@@ -98,8 +100,14 @@ trait PathInputs {
             .map(PathBuf::from)
     }
 
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     fn boot_session(&self) -> io::Result<String>;
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn is_wsl_kernel(&self) -> bool;
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn is_safe_runtime_candidate(&self, path: &Path) -> bool;
 }
 
 struct System;
@@ -109,14 +117,39 @@ impl PathInputs for System {
         std::env::var_os(name)
     }
 
+    #[cfg(target_os = "linux")]
+    fn boot_session(&self) -> io::Result<String> {
+        crate::linux::boot_session()
+    }
+
     #[cfg(target_os = "macos")]
     fn boot_session(&self) -> io::Result<String> {
         crate::macos::boot_session()
     }
 
-    #[cfg(all(test, not(target_os = "macos")))]
+    #[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
     fn boot_session(&self) -> io::Result<String> {
-        unreachable!("only macOS queries the boot session")
+        unreachable!("only Linux and macOS query the boot session")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_wsl_kernel(&self) -> bool {
+        crate::linux::is_wsl_kernel()
+    }
+
+    #[cfg(all(test, not(target_os = "linux")))]
+    fn is_wsl_kernel(&self) -> bool {
+        unreachable!("only Linux queries WSL kernel identity")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_safe_runtime_candidate(&self, path: &Path) -> bool {
+        crate::unix::is_safe_runtime_candidate(path)
+    }
+
+    #[cfg(all(test, not(target_os = "linux")))]
+    fn is_safe_runtime_candidate(&self, _path: &Path) -> bool {
+        unreachable!("only Linux validates runtime candidates")
     }
 }
 
@@ -203,21 +236,48 @@ impl PlatformPaths for Linux {
     }
 
     fn default_runtime(inputs: &impl PathInputs) -> Result<RuntimePath> {
-        let base = inputs
-            .nonempty("XDG_RUNTIME_DIR")
-            .ok_or(RuntimeDirectoryUnavailable)?;
-        Ok(RuntimePath::direct(base.join("corvid")))
+        let is_wsl = inputs.is_wsl_kernel()
+            || inputs.nonempty("WSL_DISTRO_NAME").is_some()
+            || inputs.nonempty("WSL_INTEROP").is_some();
+
+        if let Some(base) = inputs.nonempty("XDG_RUNTIME_DIR") {
+            let candidate = base.join("corvid");
+            if !is_wsl || inputs.is_safe_runtime_candidate(&candidate) {
+                return Ok(RuntimePath::direct(candidate));
+            }
+            return linux_boot_runtime(inputs);
+        }
+
+        if is_wsl && inputs.nonempty("HOME").is_some() {
+            return linux_boot_runtime(inputs);
+        }
+
+        Err(RuntimeDirectoryUnavailable.into())
     }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn linux_boot_runtime(inputs: &impl PathInputs) -> Result<RuntimePath> {
+    let parent = home_dir(inputs)?.join(".corvid");
+    let boot = inputs.boot_session()?;
+    anyhow::ensure!(
+        boot.len() == 36 && is_boot_id(&boot),
+        "invalid boot session"
+    );
+    Ok(RuntimePath {
+        path: parent.join(format!("r-{}", &boot[..LINUX_BOOT_RUNTIME_PREFIX_LEN])),
+        boot_parent: Some(parent),
+    })
 }
 
 #[cfg(any(test, target_os = "macos"))]
 impl PlatformPaths for MacOs {
     fn state_root(inputs: &impl PathInputs, _: StateRole) -> Result<PathBuf> {
-        Ok(macos_home(inputs)?.join("Library/Application Support/Corvid"))
+        Ok(home_dir(inputs)?.join("Library/Application Support/Corvid"))
     }
 
     fn default_runtime(inputs: &impl PathInputs) -> Result<RuntimePath> {
-        let parent = macos_home(inputs)?.join(".corvid");
+        let parent = home_dir(inputs)?.join(".corvid");
         let boot = inputs.boot_session()?;
         anyhow::ensure!(
             boot.len() == 36 && is_boot_id(&boot),
@@ -230,14 +290,14 @@ impl PlatformPaths for MacOs {
     }
 }
 
-#[cfg(any(test, target_os = "macos"))]
-fn macos_home(inputs: &impl PathInputs) -> io::Result<PathBuf> {
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn home_dir(inputs: &impl PathInputs) -> io::Result<PathBuf> {
     inputs
         .nonempty("HOME")
         .ok_or_else(|| io::Error::other("HOME is unavailable"))
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn is_boot_id(id: &str) -> bool {
     id.bytes()
         .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')

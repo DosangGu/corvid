@@ -403,11 +403,13 @@ fn open_runtime_path(path: &Path, uid: u32, create: Create) -> Result<File> {
     let root_fd = nix::fcntl::open("/", TRAVERSE_DIRECTORY_FLAGS, Mode::empty())
         .context("opening root directory")?;
     let mut parent = File::from(root_fd);
-    check_parent(&parent.metadata()?, uid)?;
+    let mut current = PathBuf::from("/");
+    check_parent(&current, &parent.metadata()?, uid)?;
     while let Some(component) = components.next() {
         let Component::Normal(name) = component else {
             bail!("runtime directory cannot contain parent traversal");
         };
+        current.push(name);
         let is_final = components.peek().is_none();
         let may_create =
             matches!(create, Create::Parents) || (is_final && matches!(create, Create::Final));
@@ -421,17 +423,75 @@ fn open_runtime_path(path: &Path, uid: u32, create: Create) -> Result<File> {
         if is_final {
             ensure!(
                 metadata.uid() == uid && metadata.mode() & 0o777 == 0o700,
-                "runtime directory must belong to this UID and have mode 0700"
+                "runtime directory '{}' must belong to this UID and have mode 0700 (uid {}, mode {:04o})",
+                current.display(),
+                metadata.uid(),
+                metadata.mode() & 0o7777
             );
             #[cfg(target_os = "macos")]
             macos_acl::check_private(parent.as_fd(), "runtime directory")?;
         } else {
-            check_parent(&metadata, uid)?;
+            check_parent(&current, &metadata, uid)?;
             #[cfg(target_os = "macos")]
             macos_acl::check_parent(parent.as_fd())?;
         }
     }
     Ok(parent)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_safe_runtime_candidate(path: &Path) -> bool {
+    let mut components = path.components().peekable();
+    if !matches!(components.next(), Some(Component::RootDir)) || components.peek().is_none() {
+        return false;
+    }
+
+    let uid = geteuid().as_raw();
+    let Ok(root_fd) = nix::fcntl::open("/", TRAVERSE_DIRECTORY_FLAGS, Mode::empty()) else {
+        return false;
+    };
+    let mut parent = File::from(root_fd);
+    let mut current = PathBuf::from("/");
+    let Ok(mut parent_meta) = parent.metadata() else {
+        return false;
+    };
+    if check_parent(&current, &parent_meta, uid).is_err() {
+        return false;
+    }
+
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        current.push(name);
+        let is_final = components.peek().is_none();
+        if is_final {
+            return match openat(&parent, name, DIRECTORY_FLAGS, Mode::empty()) {
+                Ok(fd) => File::from(fd)
+                    .metadata()
+                    .is_ok_and(|meta| meta.uid() == uid && meta.mode() & 0o777 == 0o700),
+                Err(Errno::ENOENT) => {
+                    uid == 0 || (parent_meta.uid() == uid && parent_meta.mode() & 0o300 == 0o300)
+                }
+                Err(_) => false,
+            };
+        }
+
+        let Ok(next_fd) = openat(&parent, name, TRAVERSE_DIRECTORY_FLAGS, Mode::empty()) else {
+            return false;
+        };
+        let next = File::from(next_fd);
+        let Ok(next_meta) = next.metadata() else {
+            return false;
+        };
+        if check_parent(&current, &next_meta, uid).is_err() {
+            return false;
+        }
+        parent = next;
+        parent_meta = next_meta;
+    }
+
+    false
 }
 
 fn open_component(
@@ -454,10 +514,13 @@ fn open_component(
     Ok(File::from(fd))
 }
 
-fn check_parent(metadata: &Metadata, uid: u32) -> Result<()> {
+fn check_parent(path: &Path, metadata: &Metadata, uid: u32) -> Result<()> {
     ensure!(
         (metadata.uid() == 0 || metadata.uid() == uid) && metadata.mode() & 0o022 == 0,
-        "runtime parent has an unsafe owner or writable permissions"
+        "runtime parent '{}' has an unsafe owner or writable permissions (uid {}, mode {:04o})",
+        path.display(),
+        metadata.uid(),
+        metadata.mode() & 0o7777
     );
     Ok(())
 }

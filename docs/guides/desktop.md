@@ -98,8 +98,10 @@ Installation requires the Linux x86_64 bundle described above. `--wsl-distributi
 `--ssh-alias` select mutually exclusive destinations.
 WSL connections honor an explicit `CORVID_RUNTIME_DIR` and otherwise use
 `$XDG_RUNTIME_DIR/corvid` when its directory and parents pass Corvid's checks.
-If WSLg supplies an unsafe runtime path, Corvid uses its private boot-scoped
-directory under `~/.corvid` for connections, startup, and upgrades.
+If WSLg supplies an unsafe or missing runtime path, Corvid uses its private boot-scoped
+directory (`~/.corvid/r-<boot_id[:23]>`) for connections, startup, and upgrades.
+Local `corvid` and `corvidd` commands run inside WSL apply the same fallback rule so
+Desktop WSL connections and local WSL TUI sessions share the same daemon.
 
 An explicit Desktop connection detects the host OS and starts an installed
 Corvid daemon if needed. When Desktop finds a fresh Linux x86_64 or Windows x64
