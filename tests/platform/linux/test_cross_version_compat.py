@@ -94,9 +94,9 @@ def download_verified_daemon(version, target, dest_path):
 
 def parse_kv(output):
     values = {}
-    for line in output.splitlines():
-        if "=" in line:
-            key, value = line.split("=", 1)
+    for token in output.split():
+        if "=" in token:
+            key, value = token.split("=", 1)
             values[key.strip()] = value.strip()
     return values
 
