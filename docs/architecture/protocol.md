@@ -16,8 +16,10 @@ $XDG_STATE_HOME/corvid/state.json
 ```
 
 Use a validated private runtime directory, rejecting unexpected owners, writable parent
-components, and symlinks. If XDG_RUNTIME_DIR is unavailable, require an explicitly
-configured secure directory; do not silently use a predictable world-writable `/tmp`
+components, and symlinks. If `XDG_RUNTIME_DIR` is unavailable on Linux, require an explicitly
+configured secure directory; on WSL, when `XDG_RUNTIME_DIR` is unavailable or fails safety checks
+(such as WSLg's writable mount), Corvid falls back to a private boot-scoped
+`$HOME/.corvid/r-<boot_id[:23]>` directory. Do not silently use a predictable world-writable `/tmp`
 path. A per-user instance lock prevents concurrent daemon creation. A stale socket is
 removed only after ownership/type/lock checks and a failed liveness handshake; never
 unlink a live incompatible daemon's socket.

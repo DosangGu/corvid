@@ -48,10 +48,14 @@ fn rejects_symlink_and_writable_runtime_ancestors() {
     assert!(RuntimeDir::open(&link).is_err());
     assert!(RuntimeDir::open(&actual.join("../runtime")).is_err());
     set_mode(parent.path(), 0o770);
-    assert!(RuntimeDir::open(&actual).is_err());
+    let parent_err = RuntimeDir::open(&actual).err().unwrap().to_string();
+    assert!(parent_err.contains(&parent.path().display().to_string()));
+    assert!(parent_err.contains("0770"));
     set_mode(parent.path(), 0o700);
     set_mode(&actual, 0o755);
-    assert!(RuntimeDir::open(&actual).is_err());
+    let dir_err = RuntimeDir::open(&actual).err().unwrap().to_string();
+    assert!(dir_err.contains(&actual.display().to_string()));
+    assert!(dir_err.contains("0755"));
 }
 
 #[compio::test]
