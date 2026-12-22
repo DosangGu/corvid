@@ -439,7 +439,7 @@ fn open_runtime_path(path: &Path, uid: u32, create: Create) -> Result<File> {
     Ok(parent)
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn is_safe_runtime_candidate(path: &Path) -> bool {
     let mut components = path.components().peekable();
     if !matches!(components.next(), Some(Component::RootDir)) || components.peek().is_none() {
