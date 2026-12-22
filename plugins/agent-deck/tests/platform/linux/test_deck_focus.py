@@ -17,7 +17,7 @@ sys.path.insert(0, str(REPOSITORY / "tests/platform/common"))
 sys.path.insert(0, str(REPOSITORY / "tests/platform/linux"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
 from deck_focus_fixture import agent_environment, launch_agent
-from x11_harness import managed_process, openbox_session
+from x11_harness import activate_window, managed_process, openbox_session
 
 WAIT = 15
 
@@ -98,7 +98,7 @@ def geometry(handle):
 
 
 def open_deck(desktop):
-    run("xdotool", "windowactivate", "--sync", desktop)
+    activate_window(desktop)
     # Give the overlay time to process the shortcut and filter before submitting.
     run("xdotool", "key", "--clearmodifiers", "--delay", "150", "ctrl+bracketright", "question")
     run("xdotool", "type", "--clearmodifiers", "--delay", "100", "Agents")
@@ -240,7 +240,7 @@ def main(build, screenshot, tooltip_screenshot, failure_screenshot):
                     raise AssertionError(f"{error}\n{control('terminals')}") from error
                 until("Desktop pane writer", lambda: "pane-writer=" in control("clients"))
                 deck = open_deck(desktop)
-                run("xdotool", "windowactivate", "--sync", deck)
+                activate_window(deck)
                 scale = int(geometry(deck)["WIDTH"]) / 392
                 frame = root / "deck.ppm"
                 blue, gray, mint = "8bb8e8", "8b8b95", "6bc48d"
@@ -253,7 +253,7 @@ def main(build, screenshot, tooltip_screenshot, failure_screenshot):
                             "xprop", "-id", desktop, "WM_STATE", capture_output=True, text=True
                         ).stdout)
                     def focus_card():
-                        run("xdotool", "windowactivate", "--sync", deck)
+                        activate_window(deck, timeout=5.0)
                         click(deck, round((55 + (1 - index) * 94) * scale), round(84 * scale))
                         time.sleep(0.3)
                         return has_keyboard_focus(desktop)
@@ -275,7 +275,7 @@ def main(build, screenshot, tooltip_screenshot, failure_screenshot):
                         run("xdotool", "key", "Return")
                         marker = root / f"input-{name}"
                         until(f"input in {name}'s pane", lambda: marker.exists() and marker.read_text() == token)
-                        run("xdotool", "windowactivate", "--sync", deck)
+                        activate_window(deck)
                         if name == "first":
                             until("open working tooltip", lambda: tooltip_color(frame, blue))
                             (root / "finish-turn").touch()
@@ -298,7 +298,7 @@ def main(build, screenshot, tooltip_screenshot, failure_screenshot):
                 expected_terminals = set(terminals.values())
                 for slot_index in (0, 1):
                     def focus_recovered():
-                        run("xdotool", "windowactivate", "--sync", deck)
+                        activate_window(deck, timeout=5.0)
                         click(deck, round((55 + slot_index * 94) * scale), round(84 * scale))
                         time.sleep(0.3)
                         if not has_keyboard_focus(desktop):

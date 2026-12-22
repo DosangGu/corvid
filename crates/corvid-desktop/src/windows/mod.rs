@@ -58,6 +58,33 @@ pub(crate) struct WorkspaceOrigin {
     pub(crate) window: WindowHandle<WorkspaceView>,
 }
 
+enum PendingWindowOpen<T> {
+    InFlight,
+    Updated(T),
+}
+
+type SettingsOpenTarget = (
+    crate::windows::settings::SettingsPage,
+    Option<WorkspaceOrigin>,
+);
+
+fn begin_or_update_open<T>(slot: &RefCell<Option<PendingWindowOpen<T>>>, value: T) -> bool {
+    let mut state = slot.borrow_mut();
+    if state.is_some() {
+        *state = Some(PendingWindowOpen::Updated(value));
+        return false;
+    }
+    *state = Some(PendingWindowOpen::InFlight);
+    true
+}
+
+fn finish_open<T>(slot: &RefCell<Option<PendingWindowOpen<T>>>) -> Option<T> {
+    match slot.borrow_mut().take() {
+        Some(PendingWindowOpen::Updated(value)) => Some(value),
+        Some(PendingWindowOpen::InFlight) | None => None,
+    }
+}
+
 pub(crate) type PluginShutdownSlot = std::sync::Arc<
     std::sync::Mutex<
         Option<(
@@ -107,14 +134,9 @@ pub(crate) struct Inner {
     last_placement_window: Cell<Option<Uuid>>,
     update: RefCell<Option<Entity<crate::windows::update::DesktopUpdate>>>,
     plugins_window: RefCell<Option<WindowHandle<crate::windows::plugins::PluginsView>>>,
-    plugins_opening: RefCell<Option<Option<WorkspaceOrigin>>>,
+    plugins_opening: RefCell<Option<PendingWindowOpen<Option<WorkspaceOrigin>>>>,
     settings_window: RefCell<Option<WindowHandle<crate::windows::settings::SettingsView>>>,
-    settings_opening: RefCell<
-        Option<(
-            crate::windows::settings::SettingsPage,
-            Option<WorkspaceOrigin>,
-        )>,
-    >,
+    settings_opening: RefCell<Option<PendingWindowOpen<SettingsOpenTarget>>>,
 }
 
 struct OpeningGuard(DesktopWindows);
@@ -171,11 +193,9 @@ impl DesktopWindows {
         if self.0.quitting.get() {
             return Ok(());
         }
-        if self.0.plugins_opening.borrow().is_some() {
-            *self.0.plugins_opening.borrow_mut() = Some(origin);
+        if !begin_or_update_open(&self.0.plugins_opening, origin.clone()) {
             return Ok(());
         }
-        *self.0.plugins_opening.borrow_mut() = Some(origin.clone());
         let options = WindowOptions {
             app_id: Some(crate::platform::app_icon::APP_ID.into()),
             titlebar: Some(TitlebarOptions {
@@ -207,7 +227,7 @@ impl DesktopWindows {
         cx.spawn(async move |cx| {
             let opened = open_task.await;
             cx.update(|cx| {
-                let pending = windows.0.plugins_opening.borrow_mut().take();
+                let pending = finish_open(&windows.0.plugins_opening);
                 match opened {
                     Ok(handle) => {
                         if windows.0.quitting.get() {
@@ -251,11 +271,9 @@ impl DesktopWindows {
         if self.0.quitting.get() {
             return Ok(());
         }
-        if self.0.settings_opening.borrow().is_some() {
-            *self.0.settings_opening.borrow_mut() = Some((page, origin));
+        if !begin_or_update_open(&self.0.settings_opening, (page, origin.clone())) {
             return Ok(());
         }
-        *self.0.settings_opening.borrow_mut() = Some((page, origin.clone()));
         let options = WindowOptions {
             app_id: Some(crate::platform::app_icon::APP_ID.into()),
             titlebar: Some(TitlebarOptions {
@@ -292,7 +310,7 @@ impl DesktopWindows {
         cx.spawn(async move |cx| {
             let opened = open_task.await;
             cx.update(|cx| {
-                let pending = windows.0.settings_opening.borrow_mut().take();
+                let pending = finish_open(&windows.0.settings_opening);
                 match opened {
                     Ok(handle) => {
                         if windows.0.quitting.get() {
@@ -1585,6 +1603,20 @@ pub async fn wait_for_shutdown_or_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_window_open_only_emits_followup_updates_when_retriggered() {
+        let slot: RefCell<Option<PendingWindowOpen<&'static str>>> = RefCell::new(None);
+        assert!(begin_or_update_open(&slot, "first"));
+        assert_eq!(finish_open(&slot), None);
+
+        assert!(begin_or_update_open(&slot, "first"));
+        assert!(!begin_or_update_open(&slot, "second"));
+        assert_eq!(finish_open(&slot), Some("second"));
+
+        assert!(begin_or_update_open(&slot, "third"));
+        assert_eq!(finish_open(&slot), None);
+    }
 
     #[test]
     fn wait_for_shutdown_or_timeout_reports_completion_and_timeout() {

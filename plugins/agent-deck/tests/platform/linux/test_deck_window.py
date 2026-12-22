@@ -16,7 +16,7 @@ import time
 ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(ROOT / "tests/platform/common"))
 sys.path.insert(0, str(ROOT / "tests/platform/linux"))
-from x11_harness import managed_process, openbox_session
+from x11_harness import activate_window, managed_process, openbox_session
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("assets", type=Path, nargs="?", help="directory containing the Desktop archive")
@@ -95,7 +95,7 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-deck-window-", dir=Path.home()
             else:
                 raise AssertionError(f"Corvid Desktop did not open with its app identity and icon:\n{windows}")
 
-            subprocess.run(["xdotool", "windowactivate", "--sync", window], check=True, timeout=10)
+            activate_window(window)
             for _ in range(40):
                 subprocess.run(["xdotool", "key", "--clearmodifiers", "--delay", "150",
                                 "ctrl+bracketright", "question"], check=True, timeout=10)
@@ -118,7 +118,7 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-deck-window-", dir=Path.home()
                 raise AssertionError("Agent Deck did not open")
 
             if screenshot := os.environ.get("CORVID_AGENT_DECK_SCREENSHOT"):
-                subprocess.run(["xdotool", "windowactivate", "--sync", deck_window], check=True, timeout=10)
+                activate_window(deck_window)
                 time.sleep(1)
                 subprocess.run(["scrot", "--overwrite", "--focused", screenshot], check=True, timeout=10)
 
@@ -127,8 +127,8 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-deck-window-", dir=Path.home()
                     ["xdotool", "getwindowgeometry", "--shell", deck_window], text=True
                 )
                 width = int(re.search(r"^WIDTH=(\d+)$", geometry, re.M)[1])
-                subprocess.run(["xdotool", "windowactivate", "--sync", deck_window,
-                                "mousemove", "--window", deck_window, str(width - 53), "18", "click", "1"],
+                activate_window(deck_window)
+                subprocess.run(["xdotool", "mousemove", "--window", deck_window, str(width - 53), "18", "click", "1"],
                                check=True, timeout=10)
                 time.sleep(0.5)
                 subprocess.run(["xdotool", "mousemove", "--window", deck_window, "95", "60", "click", "1",
