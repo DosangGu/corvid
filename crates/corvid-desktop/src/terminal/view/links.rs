@@ -314,6 +314,9 @@ impl<'a> LinkCells<'a> {
             if cell.is_wide_continuation() {
                 continue;
             }
+            if cell.hyperlink().is_some() {
+                return Some(pieces);
+            }
             let contents = cell.contents();
             if is_boundary(contents) {
                 return Some(pieces);
@@ -973,5 +976,88 @@ mod tests {
             Some("https://example/")
         );
         assert_eq!(url_at(parser.screen(), grid, false, (1, 8)), None);
+    }
+
+    #[test]
+    fn stops_plain_text_url_scan_at_osc8_hyperlink_boundaries() {
+        let grid = Grid::new(3, 80);
+
+        let after_osc8 = screen(
+            grid,
+            "\x1b]8;;https://example.test/pull/1887\x1b\\https://example.test/pull/1887\x1b]8;;\x1b\\에서",
+        );
+        let explicit = at(&after_osc8, grid, false, None, (0, 4)).unwrap();
+        assert!(explicit.explicit);
+        assert_eq!(
+            explicit.target,
+            LinkTarget::External("https://example.test/pull/1887".into())
+        );
+        assert_eq!(explicit.spans, vec![(0, 0)..(0, 30)]);
+        for col in [30, 31, 32, 33] {
+            assert_eq!(at(&after_osc8, grid, false, None, (0, col)), None);
+        }
+
+        let before_osc8 = screen(
+            grid,
+            "https://example.test/a\x1b]8;;https://other.test\x1b\\suffix\x1b]8;;\x1b\\",
+        );
+        let plain = at(&before_osc8, grid, false, None, (0, 4)).unwrap();
+        assert!(!plain.explicit);
+        assert_eq!(
+            plain.target,
+            LinkTarget::External("https://example.test/a".into())
+        );
+        assert_eq!(plain.spans, vec![(0, 0)..(0, 22)]);
+        let suffix = at(&before_osc8, grid, false, None, (0, 22)).unwrap();
+        assert!(suffix.explicit);
+        assert_eq!(
+            suffix.target,
+            LinkTarget::External("https://other.test/".into())
+        );
+        assert_eq!(suffix.spans, vec![(0, 22)..(0, 28)]);
+
+        let blocked = screen(
+            grid,
+            "\x1b]8;;javascript:alert(1)\x1b\\https://safe.test\x1b]8;;\x1b\\tail",
+        );
+        for col in [4, 17, 20] {
+            assert_eq!(at(&blocked, grid, false, None, (0, col)), None);
+        }
+
+        let wrap_grid = Grid::new(4, 16);
+        let wrapped = screen(
+            wrap_grid,
+            "\x1b]8;;https://example.test/ab\x1b\\https://example.test/ab\x1b]8;;\x1b\\에서",
+        );
+        assert!(wrapped.row_wrapped(0));
+        for click in [(0, 4), (1, 3)] {
+            let link = at(&wrapped, wrap_grid, false, None, click).unwrap();
+            assert!(link.explicit);
+            assert_eq!(
+                link.target,
+                LinkTarget::External("https://example.test/ab".into())
+            );
+            assert_eq!(link.spans, vec![(0, 0)..(0, 16), (1, 0)..(1, 7)]);
+        }
+        for click in [(1, 7), (1, 8), (1, 9), (1, 10)] {
+            assert_eq!(at(&wrapped, wrap_grid, false, None, click), None);
+        }
+
+        let wide_end = screen(
+            grid,
+            "\x1b]8;;https://example.test/한글\x1b\\https://example.test/한글\x1b]8;;\x1b\\에서",
+        );
+        for col in [4, 23] {
+            let link = at(&wide_end, grid, false, None, (0, col)).unwrap();
+            assert!(link.explicit);
+            assert_eq!(
+                link.target,
+                LinkTarget::External("https://example.test/%ED%95%9C%EA%B8%80".into())
+            );
+            assert_eq!(link.spans, vec![(0, 0)..(0, 25)]);
+        }
+        for col in [25, 26, 27, 28] {
+            assert_eq!(at(&wide_end, grid, false, None, (0, col)), None);
+        }
     }
 }
