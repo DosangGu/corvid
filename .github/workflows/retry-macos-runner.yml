@@ -80,8 +80,8 @@ jobs:
             fi
           fi
 
-          state=$(gh api "$run_path" --jq '[.status, .run_attempt] | @tsv')
-          if [[ "$state" != $"completed\t$run_attempt" ]]; then
+          state=$(gh api "$run_path" --jq '"\(.status):\(.run_attempt)"')
+          if [[ "$state" != "completed:$run_attempt" ]]; then
             echo "This attempt has already been retried or is no longer completed."
             exit 0
           fi
