@@ -21,7 +21,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from x11_harness import openbox_session, stop_process
+from x11_harness import activate_window, openbox_session, stop_process
 
 
 def verify_default_and_capture(root, environment, output):
@@ -43,7 +43,7 @@ def verify_default_and_capture(root, environment, output):
                     assert desktop.poll() is None, "Desktop exited unexpectedly after connecting"
                     assert not (root / "upgraded.json").exists(), "Compatible daemon triggered an unsolicited upgrade"
                     assert not (root / "version-queried").exists(), "Compatible daemon triggered an unsolicited version probe"
-                    subprocess.run(["xdotool", "windowactivate", "--sync", match[1]], check=True)
+                    activate_window(match[1])
                     subprocess.run(["scrot", "--overwrite", "--focused", str(output)], check=True)
                     return
                 time.sleep(0.1)

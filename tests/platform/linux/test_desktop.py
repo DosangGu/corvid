@@ -20,7 +20,7 @@ import time
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tests/platform/common"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from x11_harness import openbox_session, stop_process
+from x11_harness import activate_window, openbox_session, stop_process
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("assets", type=Path, nargs="?", help="directory containing the Desktop archive")
@@ -169,7 +169,7 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
             )
 
         def wait_for_keyboard(window, expected_writer):
-            subprocess.run(["xdotool", "windowactivate", "--sync", window], check=True, timeout=10)
+            activate_window(window)
             # Each transition must acknowledge its own readiness command.
             readiness_token = str(time.monotonic_ns())
             deadline = time.monotonic() + 15
@@ -198,7 +198,7 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
             wait_for_marker(marker, "preserved")
 
         def key(window, *chords):
-            subprocess.run(["xdotool", "windowactivate", "--sync", window], check=True, timeout=10)
+            activate_window(window)
             subprocess.run(["xdotool", "key", "--clearmodifiers", *chords], check=True, timeout=10)
 
         def command(window, query):

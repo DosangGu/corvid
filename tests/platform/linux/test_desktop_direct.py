@@ -14,7 +14,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from x11_harness import openbox_session, stop_process
+from x11_harness import activate_window, openbox_session, stop_process
 
 
 def wait_pid_dead(pid, timeout=8):
@@ -51,7 +51,7 @@ def window_size(window):
 
 
 def key(window, *chords):
-    subprocess.run(["xdotool", "windowactivate", "--sync", window], check=True, timeout=10)
+    activate_window(window)
     subprocess.run(["xdotool", "key", "--clearmodifiers", *chords], check=True, timeout=10)
 
 

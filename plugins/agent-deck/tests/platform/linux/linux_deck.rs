@@ -590,12 +590,26 @@ async fn window_id(deck: &mut Child) -> Result<String> {
             if shown.status.success()
                 && let Some(id) = String::from_utf8(shown.stdout)?.lines().next()
             {
-                let status = Command::new("xdotool")
-                    .args(["windowactivate", "--sync", id])
+                let activate = Command::new("xdotool")
+                    .args(["windowactivate", id])
                     .status()
                     .await?;
-                if status.success() {
-                    return Ok(id.to_owned());
+                if activate.success() {
+                    let active = Command::new("xdotool")
+                        .arg("getactivewindow")
+                        .output()
+                        .await?;
+                    let focused = Command::new("xdotool")
+                        .arg("getwindowfocus")
+                        .output()
+                        .await?;
+                    if active.status.success()
+                        && focused.status.success()
+                        && String::from_utf8_lossy(&active.stdout).trim() == id
+                        && String::from_utf8_lossy(&focused.stdout).trim() == id
+                    {
+                        return Ok(id.to_owned());
+                    }
                 }
             }
             sleep(Duration::from_millis(50)).await;

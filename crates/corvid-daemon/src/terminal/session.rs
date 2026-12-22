@@ -239,33 +239,65 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    const INITIAL_POWERSHELL_TIMEOUT: Duration = Duration::from_secs(45);
+    const STEP_TIMEOUT: Duration = Duration::from_secs(15);
+
     fn wait_for(
         session: &mut TerminalSession,
         phase: &str,
         ready: impl Fn(&mut TerminalSession) -> bool,
     ) {
-        let until = Instant::now() + Duration::from_secs(15);
+        wait_for_within(session, phase, STEP_TIMEOUT, ready);
+    }
+
+    fn wait_for_within(
+        session: &mut TerminalSession,
+        phase: &str,
+        timeout: Duration,
+        ready: impl Fn(&mut TerminalSession) -> bool,
+    ) {
+        let started = Instant::now();
+        let until = started + timeout;
+        let mut output_reads = 0usize;
+        let mut budget_hits = 0usize;
         loop {
-            session.read_output().unwrap_or_else(|error| {
+            let (read_state, output) = session.read_output().unwrap_or_else(|error| {
                 panic!("reading ConPTY while waiting for {phase}: {error:#}")
             });
+            if output {
+                output_reads += 1;
+            }
+            if matches!(read_state, ReadState::BudgetUsed) {
+                budget_hits += 1;
+            }
             assert!(
                 session.flush_input().is_ok(),
                 "writing to ConPTY while waiting for {phase}"
             );
+            if !session.input.is_idle() {
+                let _ = session.complete_input_write();
+                assert!(
+                    session.flush_input().is_ok(),
+                    "flushing ConPTY replies while waiting for {phase}"
+                );
+            }
             if ready(session) {
                 return;
             }
             let exited = session.try_wait().unwrap();
             assert!(
                 exited.is_none() && Instant::now() < until,
-                "waiting for {phase}: exit={exited:?}, process={:?}, shell marker={:?}, shell foreground={}, screen={:?}",
+                "waiting for {phase} (elapsed={:?}, output_reads={output_reads}, budget_hits={budget_hits}, input_idle={}): exit={exited:?}, process={:?}, shell marker={:?}, shell foreground={}, screen={:?}",
+                started.elapsed(),
+                session.input.is_idle(),
                 session.pty.process_key(),
                 session.screen.shell_prompt(),
                 session.history(true).unwrap().shell_foreground,
                 session.screen.snapshot().unwrap().contents()
             );
-            std::thread::sleep(Duration::from_millis(20));
+            if !output && !matches!(read_state, ReadState::BudgetUsed) && session.input.is_idle() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 
@@ -292,15 +324,22 @@ mod tests {
             None,
         )
         .unwrap();
-        wait_for(&mut session, "the initial PowerShell prompt", |session| {
-            session
-                .screen
-                .snapshot()
-                .unwrap()
-                .contents()
-                .lines()
-                .any(|line| line.trim_start().starts_with("PS ") && line.trim_end().ends_with('>'))
-        });
+        wait_for_within(
+            &mut session,
+            "the initial PowerShell prompt",
+            INITIAL_POWERSHELL_TIMEOUT,
+            |session| {
+                session
+                    .screen
+                    .snapshot()
+                    .unwrap()
+                    .contents()
+                    .lines()
+                    .any(|line| {
+                        line.trim_start().starts_with("PS ") && line.trim_end().ends_with('>')
+                    })
+            },
+        );
         assert!(
             session.input.user(
                 concat!(
