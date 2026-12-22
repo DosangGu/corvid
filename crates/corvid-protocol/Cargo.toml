@@ -54,6 +54,8 @@ windows-sys = { workspace = true, features = [
 anyhow.workspace = true
 compio = { workspace = true, features = ["net"] }
 corvid-async.workspace = true
+prost-types.workspace = true
+protox.workspace = true
 tempfile.workspace = true
 
 [lints]

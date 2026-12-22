@@ -88,6 +88,12 @@ jobs:
         if: inputs.qualify
         timeout-minutes: 10
         run: python3 tests/platform/linux/run.py --build target/${{ matrix.runtime }}/release --case tui-pty-full
+      - name: Linux cross-version daemon compatibility and handoff
+        if: inputs.qualify
+        timeout-minutes: 5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tests/platform/linux/run.py --build target/${{ matrix.runtime }}/release --case tui-cross-version-compat
       - name: Prepare isolated Linux SSH lifecycle fixture
         if: inputs.qualify
         run: |

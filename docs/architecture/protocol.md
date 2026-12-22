@@ -331,6 +331,15 @@ capability checks, state validation, and explicit errors even when decoding succ
 - Assign stable field/enum numbers. Reserve removed numbers and names; never reuse them,
   change an existing field's meaning/type, or move fields between existing oneofs as an
   assumed safe minor update. Prefer additive optional fields with defined absent behavior.
+  When retiring a field, enum value, or `oneof` variant that older/newer peers still emit
+  or require, either deprecate in two stages (`[deprecated = true]` while ignoring on read
+  and stopping emission, then remove and `reserved` once `MIN_COMPATIBLE_*` advances) or
+  bump `MIN_COMPATIBLE_DAEMON_VERSION` / `MIN_COMPATIBLE_CLIENT_VERSION` in the same change.
+- Bootstrap/upgrade framing (`Envelope` routing headers, `Hello`, `HelloResult`, `Limits`,
+  `RpcError`, `UpgradeDaemon`, `DaemonUpgradeReady`) is permanently immutable and guarded
+  by `crates/corvid-protocol/tests/bootstrap_compat.rs`. Cross-version runtime and handoff
+  compatibility against the published `MIN_COMPATIBLE_DAEMON_VERSION` daemon binary is
+  verified in CI via `tui-cross-version-compat` (`tests/platform/linux/test_cross_version_compat.py`).
 - Unknown optional fields may be skipped at an endpoint. A request with no recognized
   body returns UnsupportedCapability; it never becomes a default command. An unrecognized
   result or state-changing event invalidates that consumer's pending result/cache and
