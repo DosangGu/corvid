@@ -109,6 +109,36 @@ impl Subscription {
 
 /// Subscribe to a shared snapshot watch stream for `(endpoint, host)`.
 pub(crate) fn subscribe(endpoint: ControlEndpoint, host: String) -> Result<Subscription> {
+    subscribe_with(
+        endpoint,
+        host,
+        |endpoint, host, publish, receive_reconnect| {
+            let (stop, stopped) = oneshot::channel();
+            let thread =
+                inventory_runtime::start("corvid-desktop-snapshot-hub", move || async move {
+                    corvid_async::select! {
+                        _ = stopped => {}
+                        _ = monitor(endpoint, host, publish, receive_reconnect) => {}
+                    }
+                })?;
+            Ok((Some(stop), Some(thread)))
+        },
+    )
+}
+
+fn subscribe_with<F>(
+    endpoint: ControlEndpoint,
+    host: String,
+    spawn_worker: F,
+) -> Result<Subscription>
+where
+    F: FnOnce(
+        ControlEndpoint,
+        String,
+        watch::Sender<SnapshotUpdate>,
+        watch::Receiver<()>,
+    ) -> Result<(Option<oneshot::Sender<()>>, Option<thread::JoinHandle<()>>)>,
+{
     let key = (EndpointKey::from(&endpoint), host.clone());
     let mut guard = registry()
         .lock()
@@ -126,20 +156,13 @@ pub(crate) fn subscribe(endpoint: ControlEndpoint, host: String) -> Result<Subsc
 
     let (updates, receive_updates) = watch::channel(SnapshotUpdate::default());
     let (reconnect, receive_reconnect) = watch::channel(());
-    let (stop, stopped) = oneshot::channel();
-    let publish = updates.clone();
-    let thread = inventory_runtime::start("corvid-desktop-snapshot-hub", move || async move {
-        corvid_async::select! {
-            _ = stopped => {}
-            _ = monitor(endpoint, host, publish, receive_reconnect) => {}
-        }
-    })?;
+    let (stop, thread) = spawn_worker(endpoint, host, updates.clone(), receive_reconnect)?;
     let shared = Arc::new(SharedWatch {
         key: key.clone(),
         updates,
         reconnect,
-        stop: Some(stop),
-        thread: Some(thread),
+        stop,
+        thread,
     });
     guard.insert(key, Arc::downgrade(&shared));
     Ok(Subscription {
@@ -365,23 +388,29 @@ mod tests {
     use corvid_async::{oneshot, watch};
     use corvid_client::ControlEndpoint;
 
-    use super::{SnapshotUpdate, WatchStatus, monitor_with_grace, subscribe};
+    use super::{SnapshotUpdate, WatchStatus, monitor_with_grace, subscribe, subscribe_with};
 
     #[test]
     fn shares_one_watch_per_endpoint_and_host_until_dropped() {
         let endpoint = ControlEndpoint::Local(PathBuf::from("/tmp/corvid-hub-test-missing"));
         let host = "hub-test-host".to_owned();
-        let first = subscribe(endpoint.clone(), host.clone()).unwrap();
+        let first = subscribe_with(endpoint.clone(), host.clone(), |_, _, _, _| {
+            Ok((None, None))
+        })
+        .unwrap();
         let second = subscribe(endpoint.clone(), host.clone()).unwrap();
         assert!(first.same_stream(&second));
 
-        let other = subscribe(endpoint.clone(), "other-host".to_owned()).unwrap();
+        let other = subscribe_with(endpoint.clone(), "other-host".to_owned(), |_, _, _, _| {
+            Ok((None, None))
+        })
+        .unwrap();
         assert!(!first.same_stream(&other));
 
         drop(first);
         drop(second);
 
-        let third = subscribe(endpoint, host).unwrap();
+        let third = subscribe_with(endpoint, host, |_, _, _, _| Ok((None, None))).unwrap();
         assert!(!other.same_stream(&third));
     }
 
@@ -452,9 +481,16 @@ mod tests {
     async fn subscribe_wakes_existing_stream_parked_for_manual_reconnect() {
         let endpoint = ControlEndpoint::Local(PathBuf::from("/tmp/corvid-hub-test-parked"));
         let host = "parked-host".to_owned();
-        let first = subscribe(endpoint.clone(), host.clone()).unwrap();
+        let first = subscribe_with(endpoint.clone(), host.clone(), |_, _, _, _| {
+            Ok((None, None))
+        })
+        .unwrap();
         let mut reconnect_rx = first.shared.reconnect.subscribe();
         reconnect_rx.borrow_and_update();
+
+        let idle_reuse = subscribe(endpoint.clone(), host.clone()).unwrap();
+        assert!(first.same_stream(&idle_reuse));
+        assert!(!reconnect_rx.has_changed().unwrap());
 
         first.shared.updates.send_replace(SnapshotUpdate {
             epoch: None,
