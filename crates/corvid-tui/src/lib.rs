@@ -138,6 +138,12 @@ fn local_daemon_executable() -> Result<PathBuf> {
     daemon_bootstrap::find()?.ok_or_else(|| DaemonExecutableMissing.into())
 }
 
+/// Resolve the local daemon for an upgrade, requiring at least this client's version.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn local_daemon_executable_for_upgrade() -> Result<PathBuf> {
+    daemon_bootstrap::find_for_upgrade()?.ok_or_else(|| DaemonExecutableMissing.into())
+}
+
 /// Replace an automatically started daemon while preserving its hosted terminals.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub async fn upgrade_local_daemon(runtime: &Path) -> Result<()> {

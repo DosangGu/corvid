@@ -187,3 +187,27 @@ async fn a_closed_change_queue_marks_the_watch_offline_before_the_pump_exits() {
     );
     drop(failed);
 }
+
+#[test]
+fn check_daemon_compatibility_rejects_incompatible_daemon_and_client_versions() {
+    let mut mock_session = session();
+    assert!(check_daemon_compatibility(&mock_session).is_ok());
+
+    mock_session.daemon_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    assert!(check_daemon_compatibility(&mock_session).is_ok());
+
+    mock_session.daemon_version = Some("0.22.0".to_owned());
+    let fault = check_daemon_compatibility(&mock_session)
+        .unwrap_err()
+        .downcast::<ProtocolFault>()
+        .unwrap();
+    assert_eq!(fault.code, "IncompatibleVersion");
+
+    mock_session.daemon_version = Some("99.0.0".to_owned());
+    mock_session.min_compatible_client_version = Some("99.0.0".to_owned());
+    let fault = check_daemon_compatibility(&mock_session)
+        .unwrap_err()
+        .downcast::<ProtocolFault>()
+        .unwrap();
+    assert_eq!(fault.code, corvid_protocol::CLIENT_UPGRADE_REQUIRED_CODE);
+}

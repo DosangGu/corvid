@@ -11,6 +11,14 @@ use corvid_update::daemon;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) fn find() -> Result<Option<PathBuf>> {
+    find_with_min_version(corvid_protocol::MIN_COMPATIBLE_DAEMON_VERSION)
+}
+
+pub(crate) fn find_for_upgrade() -> Result<Option<PathBuf>> {
+    find_with_min_version(VERSION)
+}
+
+fn find_with_min_version(min_compatible_version: &str) -> Result<Option<PathBuf>> {
     if let Some(executable) = std::env::var_os("CORVID_DAEMON") {
         let executable = PathBuf::from(executable);
         ensure!(
@@ -23,7 +31,7 @@ pub(crate) fn find() -> Result<Option<PathBuf>> {
     daemon::find_compatible(
         &std::env::current_exe()?,
         &state,
-        corvid_protocol::MIN_COMPATIBLE_DAEMON_VERSION,
+        min_compatible_version,
         VERSION,
     )
 }
@@ -69,6 +77,14 @@ impl std::error::Error for DaemonExecutableMissing {}
 
 pub(crate) async fn require_cli_daemon() -> Result<()> {
     if find()?.is_none() {
+        confirm_install()?;
+        install_local_daemon().await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn require_cli_daemon_for_upgrade() -> Result<()> {
+    if find_for_upgrade()?.is_none() {
         confirm_install()?;
         install_local_daemon().await?;
     }
