@@ -11,7 +11,7 @@ jobs:
   retry:
     if: >-
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.run_attempt <= 4 &&
       (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -30,25 +30,41 @@ jobs:
         shell: bash
         run: |
           run_id=$(jq -er '.workflow_run.id' "$GITHUB_EVENT_PATH")
+          run_attempt=$(jq -er '.workflow_run.run_attempt' "$GITHUB_EVENT_PATH")
           run_path="repos/$GH_REPO/actions/runs/$run_id"
-          candidates=$(gh api --paginate "$run_path/attempts/1/jobs?per_page=100" --jq '
+          failed_jobs=$(gh api --paginate "$run_path/attempts/$run_attempt/jobs?per_page=100" --jq '
             .jobs[]
-            | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)
-            | select(.labels | index("macos-latest"))
-            | .id')
+            | select(.conclusion == "failure" or .conclusion == "cancelled")')
 
-          matches=()
+          if [[ -z "$failed_jobs" ]]; then
+            echo "No failed or cancelled jobs found in attempt $run_attempt."
+            exit 0
+          fi
+
+          unmatched=$(jq -r '
+            select((.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0 and (.labels | index("macos-latest") != null)) | not)
+            | "\(.id) (\(.name): conclusion=\(.conclusion), runner_id=\(.runner_id), steps=\(.steps | length))"' <<< "$failed_jobs")
+          if [[ -n "$unmatched" ]]; then
+            echo "Non-pre-assignment or non-macOS failure detected; skipping automatic retry:"
+            echo "$unmatched"
+            exit 0
+          fi
+
+          job_ids=$(jq -r '.id' <<< "$failed_jobs")
+          count=0
           while IFS= read -r job_id; do
             [[ -n "$job_id" ]] || continue
             messages=$(gh api --paginate "repos/$GH_REPO/check-runs/$job_id/annotations?per_page=100" --jq '
               .[] | select(.annotation_level == "failure") | .message')
-            if grep -Fxq 'The job was not acquired by Runner of type hosted even after multiple attempts' <<< "$messages"; then
-              matches+=("$job_id")
+            if ! grep -Fxq 'The job was not acquired by Runner of type hosted even after multiple attempts' <<< "$messages"; then
+              echo "Job $job_id lacks the expected pre-assignment annotation; skipping automatic retry."
+              exit 0
             fi
-          done <<< "$candidates"
+            ((count += 1))
+          done <<< "$job_ids"
 
-          if (( ${#matches[@]} != 1 )); then
-            echo "Found ${#matches[@]} macOS runner assignment failures. A single confirmed job is required for automatic retry."
+          if (( count == 0 )); then
+            echo "No confirmed macOS runner assignment failures found."
             exit 0
           fi
 
@@ -65,9 +81,9 @@ jobs:
           fi
 
           state=$(gh api "$run_path" --jq '[.status, .run_attempt] | @tsv')
-          if [[ "$state" != $'completed\t1' ]]; then
-            echo "This run has already been retried."
+          if [[ "$state" != $"completed\t$run_attempt" ]]; then
+            echo "This attempt has already been retried or is no longer completed."
             exit 0
           fi
-          gh api --method POST "repos/$GH_REPO/actions/jobs/${matches[0]}/rerun"
-          echo "Requested one retry for job ${matches[0]}."
+          gh api --method POST "$run_path/rerun-failed-jobs"
+          echo "Requested retry for $count macOS pre-assignment failure(s) in attempt $run_attempt."
