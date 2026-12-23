@@ -6,7 +6,9 @@ use corvid_protocol::TERMINAL_IMAGE_MAX_BYTES;
 use corvid_protocol::wire::{TerminalImage, TerminalImagePlacement};
 
 const MAX_IMAGES: usize = 64;
+const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PENDING: usize = 16;
+const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 const BASE64_CHUNK_BYTES: usize = 4096;
 
 struct PendingImageChunks {
@@ -55,7 +57,7 @@ struct DisplayedPlacement {
 /// escape sequence emission for `corvid-client`.
 pub(crate) struct TuiKittyGraphics {
     entries: VecDeque<CachedImage>,
-    pending: HashMap<(String, u32, u64), PendingImageChunks>,
+    pending: VecDeque<((String, u32, u64), PendingImageChunks)>,
     pending_deletes: Vec<u32>,
     next_outer_id: u32,
     current_pane: String,
@@ -68,7 +70,7 @@ impl Default for TuiKittyGraphics {
     fn default() -> Self {
         Self {
             entries: VecDeque::new(),
-            pending: HashMap::new(),
+            pending: VecDeque::new(),
             pending_deletes: Vec::new(),
             next_outer_id: 1,
             current_pane: String::new(),
@@ -266,16 +268,30 @@ impl TuiKittyGraphics {
         entry.uploaded = true;
     }
 
+    fn total_cached_bytes(&self) -> usize {
+        self.entries.iter().fold(0usize, |acc, entry| {
+            acc.saturating_add(entry.png_bytes.len())
+        })
+    }
+
+    fn pending_bytes(&self) -> usize {
+        self.pending.iter().fold(0usize, |acc, (_, entry)| {
+            acc.saturating_add(entry.data.len())
+        })
+    }
+
     fn ingest_chunk(&mut self, chunk: TerminalImage) -> bool {
         let total = chunk.total_bytes as usize;
         let offset = chunk.offset as usize;
+        let chunk_len = chunk.png_chunk.len();
         if total == 0
+            || chunk_len == 0
             || total > TERMINAL_IMAGE_MAX_BYTES
-            || offset.saturating_add(chunk.png_chunk.len()) > total
+            || offset.saturating_add(chunk_len) > total
         {
             return false;
         }
-        if offset == 0 && chunk.png_chunk.len() == total {
+        if offset == 0 && chunk_len == total {
             return self.insert_png(
                 &chunk.pane_id,
                 chunk.image_id,
@@ -284,34 +300,50 @@ impl TuiKittyGraphics {
             );
         }
         let key = (chunk.pane_id, chunk.image_id, chunk.image_generation);
-        if offset == 0 {
-            self.pending.remove(&key);
-        }
-        if !self.pending.contains_key(&key)
-            && self.pending.len() >= MAX_PENDING
-            && let Some(oldest) = self.pending.keys().next().cloned()
-        {
-            self.pending.remove(&oldest);
-        }
-        let entry = self
-            .pending
-            .entry(key.clone())
-            .or_insert_with(|| PendingImageChunks {
+        let mut entry = if offset == 0 {
+            self.pending.retain(|(existing, _)| existing != &key);
+            PendingImageChunks {
                 total_bytes: total,
                 received: Vec::new(),
-                data: vec![0; total],
-            });
-        if entry.total_bytes != total {
-            self.pending.remove(&key);
+                data: Vec::new(),
+            }
+        } else if let Some(pos) = self
+            .pending
+            .iter()
+            .position(|(existing, _)| existing == &key)
+        {
+            let (_, existing) = self.pending.remove(pos).unwrap();
+            if existing.total_bytes != total {
+                return false;
+            }
+            existing
+        } else {
+            PendingImageChunks {
+                total_bytes: total,
+                received: Vec::new(),
+                data: Vec::new(),
+            }
+        };
+        let end = offset + chunk_len;
+        let new_len = entry.data.len().max(end);
+        if new_len > MAX_PENDING_BYTES {
             return false;
         }
-        let end = offset + chunk.png_chunk.len();
+        while !self.pending.is_empty()
+            && (self.pending.len() >= MAX_PENDING
+                || self.pending_bytes().saturating_add(new_len) > MAX_PENDING_BYTES)
+        {
+            self.pending.pop_front();
+        }
+        if new_len > entry.data.len() {
+            entry.data.resize(new_len, 0);
+        }
         entry.data[offset..end].copy_from_slice(&chunk.png_chunk);
         entry.record_range(offset, end);
         if entry.is_complete() {
-            let finished = self.pending.remove(&key).unwrap();
-            return self.insert_png(&key.0, key.1, key.2, finished.data);
+            return self.insert_png(&key.0, key.1, key.2, entry.data);
         }
+        self.pending.push_back((key, entry));
         false
     }
 
@@ -322,6 +354,9 @@ impl TuiKittyGraphics {
         generation: u64,
         png_bytes: Vec<u8>,
     ) -> bool {
+        if png_bytes.is_empty() || png_bytes.len() > TERMINAL_IMAGE_MAX_BYTES {
+            return false;
+        }
         if self.touch_image(pane_id, image_id, generation).is_some() {
             return false;
         }
@@ -335,7 +370,9 @@ impl TuiKittyGraphics {
             png_bytes,
             uploaded: false,
         });
-        while self.entries.len() > MAX_IMAGES {
+        while self.entries.len() > MAX_IMAGES
+            || (self.entries.len() > 1 && self.total_cached_bytes() > MAX_CACHED_BYTES)
+        {
             if let Some(evicted) = self.entries.pop_front()
                 && evicted.uploaded
             {
@@ -943,5 +980,51 @@ mod tests {
             ..placement
         };
         assert!(clip_and_normalize_placement(&extreme, 8, 16).is_none());
+    }
+
+    #[test]
+    fn bounds_cached_bytes_and_lazy_pending_chunks() {
+        let mut kg = TuiKittyGraphics::default();
+        kg.set_cell_size(8, 16);
+        let declared = TERMINAL_IMAGE_MAX_BYTES;
+        assert!(!kg.ingest_chunk(TerminalImage {
+            pane_id: "p1".into(),
+            image_id: 1,
+            image_generation: 1,
+            width: 1,
+            height: 1,
+            total_bytes: declared as u32,
+            offset: 0,
+            png_chunk: vec![1],
+        }));
+        assert_eq!(kg.pending_bytes(), 1);
+
+        let tail_offset = (declared - 1) as u32;
+        for id in 2..=7u32 {
+            assert!(!kg.ingest_chunk(TerminalImage {
+                pane_id: "p1".into(),
+                image_id: id,
+                image_generation: 1,
+                width: 1,
+                height: 1,
+                total_bytes: declared as u32,
+                offset: tail_offset,
+                png_chunk: vec![id as u8],
+            }));
+            assert!(kg.pending_bytes() <= MAX_PENDING_BYTES);
+        }
+
+        // Fill cache beyond MAX_CACHED_BYTES (18 * 3.9 MiB > 64 MiB) and confirm uploaded
+        // evicted entries emit delete commands.
+        let payload = vec![0u8; TERMINAL_IMAGE_MAX_BYTES];
+        for id in 1..=18u32 {
+            assert!(kg.insert_png("p1", id, 1, payload.clone()));
+            if let Some(entry) = kg.entries.back_mut() {
+                entry.uploaded = true;
+            }
+        }
+        assert!(kg.total_cached_bytes() <= MAX_CACHED_BYTES);
+        assert!(!kg.pending_deletes.is_empty());
+        assert_eq!(kg.pending_deletes[0], 1);
     }
 }

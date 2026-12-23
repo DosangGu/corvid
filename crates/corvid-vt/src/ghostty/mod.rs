@@ -25,8 +25,8 @@ use corvid_protocol::wire::{
 };
 use corvid_protocol::{
     CLIPBOARD_WRITE_MAX_BYTES, DEFAULT_TERMINAL_BACKGROUND_RGB, DEFAULT_TERMINAL_FOREGROUND_RGB,
-    TERMINAL_HISTORY_MAX_ROWS, TERMINAL_IMAGE_MAX_BYTES, TERMINAL_IMAGE_MAX_DIMENSION,
-    valid_clipboard_text,
+    TERMINAL_HISTORY_MAX_ROWS, TERMINAL_IMAGE_MAX_BYTES, TERMINAL_IMAGE_MAX_DECODED_BYTES,
+    TERMINAL_IMAGE_MAX_DIMENSION, valid_clipboard_text,
 };
 
 pub use self::cold_snapshot::ColdSnapshotExport;
@@ -46,7 +46,6 @@ use history::{HistoryBuilder, HistoryLine};
 use reply_filter::profile_reply;
 
 const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
-const KITTY_IMAGE_STORAGE_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const CONTINUATION_MAX_BYTES: usize = 64 * 1024;
 const UNKNOWN_MAX_BYTES: usize = 4096;
 const MAX_CELL_CODEPOINTS: usize = 24;
@@ -820,12 +819,58 @@ impl Ghostty {
                 }
                 data.to_vec()
             }
-            ImageFormat::Rgba => encode_png_buffer(width, height, image::ColorType::Rgba8, data)?,
-            ImageFormat::Rgb => encode_png_buffer(width, height, image::ColorType::Rgb8, data)?,
-            ImageFormat::GrayAlpha => {
-                encode_png_buffer(width, height, image::ColorType::La8, data)?
+            ImageFormat::Rgba => {
+                let Some(encoded) = encode_png_buffer(
+                    width,
+                    height,
+                    image::ColorType::Rgba8,
+                    data,
+                    TERMINAL_IMAGE_MAX_BYTES,
+                )?
+                else {
+                    return Ok(None);
+                };
+                encoded
             }
-            ImageFormat::Gray => encode_png_buffer(width, height, image::ColorType::L8, data)?,
+            ImageFormat::Rgb => {
+                let Some(encoded) = encode_png_buffer(
+                    width,
+                    height,
+                    image::ColorType::Rgb8,
+                    data,
+                    TERMINAL_IMAGE_MAX_BYTES,
+                )?
+                else {
+                    return Ok(None);
+                };
+                encoded
+            }
+            ImageFormat::GrayAlpha => {
+                let Some(encoded) = encode_png_buffer(
+                    width,
+                    height,
+                    image::ColorType::La8,
+                    data,
+                    TERMINAL_IMAGE_MAX_BYTES,
+                )?
+                else {
+                    return Ok(None);
+                };
+                encoded
+            }
+            ImageFormat::Gray => {
+                let Some(encoded) = encode_png_buffer(
+                    width,
+                    height,
+                    image::ColorType::L8,
+                    data,
+                    TERMINAL_IMAGE_MAX_BYTES,
+                )?
+                else {
+                    return Ok(None);
+                };
+                encoded
+            }
             _ => return Ok(None),
         };
         if png_bytes.len() > TERMINAL_IMAGE_MAX_BYTES {
@@ -1079,17 +1124,61 @@ fn default_palette(ansi_16: Option<&[u32]>) -> Palette {
     Palette(colors)
 }
 
+struct LimitWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for LimitWriter {
+    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(input.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("encoded PNG exceeds limit"));
+        }
+        self.buf.extend_from_slice(input);
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn encode_png_buffer(
     width: u32,
     height: u32,
     color: image::ColorType,
     data: &[u8],
-) -> Result<Vec<u8>> {
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
     use image::ImageEncoder;
-    let mut out = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new(&mut out);
-    encoder.write_image(data, width, height, color.into())?;
-    Ok(out)
+    let mut writer = LimitWriter {
+        buf: Vec::new(),
+        limit,
+        exceeded: false,
+    };
+    let encoder = image::codecs::png::PngEncoder::new(&mut writer);
+    match encoder.write_image(data, width, height, color.into()) {
+        Ok(()) => Ok(Some(writer.buf)),
+        Err(_) if writer.exceeded => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[test]
+fn encode_png_buffer_stops_immediately_at_limit() {
+    let data = [0x5au8; 64 * 64 * 4];
+    assert!(
+        encode_png_buffer(64, 64, image::ColorType::Rgba8, &data, 32)
+            .unwrap()
+            .is_none()
+    );
+    let encoded = encode_png_buffer(64, 64, image::ColorType::Rgba8, &data, 16 * 1024)
+        .unwrap()
+        .expect("solid image fits comfortably within 16 KiB");
+    assert!(!encoded.is_empty());
+    assert!(encoded.len() <= 16 * 1024);
 }
 
 fn apply_default_colors(terminal: &mut Terminal) -> Result<()> {
@@ -1290,7 +1379,7 @@ fn configure_terminal_runtime(
     PNG_DECODER_INIT.call_once(|| {
         let _ = set_png_decoder(Some(Box::new(RustPngDecoder::with_limits(
             TERMINAL_IMAGE_MAX_DIMENSION,
-            KITTY_IMAGE_STORAGE_LIMIT_BYTES,
+            TERMINAL_IMAGE_MAX_DECODED_BYTES,
         ))));
     });
     // Ghostty prunes whole pages. Keep enough rows to report when the
@@ -1321,7 +1410,7 @@ fn apply_kitty_graphics_policy(
     policy: crate::KittyGraphicsPolicy,
 ) -> Result<()> {
     if policy.enabled {
-        terminal.set_kitty_image_storage_limit(KITTY_IMAGE_STORAGE_LIMIT_BYTES as u64)?;
+        terminal.set_kitty_image_storage_limit(TERMINAL_IMAGE_MAX_DECODED_BYTES as u64)?;
         terminal.set_apc_max_bytes_kitty(Some(1024 * 1024))?;
         terminal.set_kitty_image_from_file_allowed(policy.allow_file_transfer)?;
         terminal.set_kitty_image_from_shared_mem_allowed(policy.allow_file_transfer)?;
