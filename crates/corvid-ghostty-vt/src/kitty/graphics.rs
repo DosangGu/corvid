@@ -42,8 +42,9 @@
 //! Adapted from libghostty-vt 0.2.2 (MIT OR Apache-2.0).
 
 use std::{
-    cell::RefCell,
-    mem::{ManuallyDrop, MaybeUninit},
+    mem::MaybeUninit,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use crate::{
@@ -676,20 +677,26 @@ pub enum Compression {
     ZlibDeflate = ffi::KittyImageCompression::ZLIB_DEFLATE,
 }
 
-thread_local! {
-    static DECODE_PNG: RefCell<Option<Box<dyn DecodePng>>> = const { RefCell::new(None) };
-}
+/// Default maximum width or height (in pixels) accepted by [`RustPngDecoder`].
+pub const DEFAULT_PNG_MAX_DIMENSION: u32 = 4096;
 
-/// Set the PNG decoder.
+/// Default maximum decoded buffer size (in bytes) accepted by [`RustPngDecoder`].
+pub const DEFAULT_PNG_MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
+
+static DECODE_PNG: RwLock<Option<Arc<dyn DecodePng>>> = RwLock::new(None);
+static DECODE_PNG_HOOK_REGISTERED: Mutex<bool> = Mutex::new(false);
+
+/// Set the process-global PNG decoder.
 ///
-/// When set, the terminal can accept PNG images via the Kitty Graphics Protocol.
-/// When cleared (`None` value), PNG decoding is unsupported and PNG image data
-/// will be rejected.
+/// When set, terminals on any thread can accept PNG images via the Kitty
+/// Graphics Protocol. When cleared (`None` value), PNG decoding is unsupported
+/// and PNG image data will be rejected.
 ///
 /// # Thread safety
 ///
-/// The decoder is stored per thread, and libghostty calls it on the thread
-/// that writes to the terminal. Call this on the terminal's thread.
+/// Registration is process-global and synchronized safely across threads. The
+/// underlying C callback is installed at most once via `ghostty_sys_set`, and
+/// later updates swap or clear the Rust decoder behind a lock.
 pub fn set_png_decoder(f: Option<Box<dyn DecodePng>>) -> Result<()> {
     unsafe extern "C" fn callback(
         _userdata: *mut std::ffi::c_void,
@@ -698,101 +705,201 @@ pub fn set_png_decoder(f: Option<Box<dyn DecodePng>>) -> Result<()> {
         data_len: usize,
         out: *mut ffi::SysImage,
     ) -> bool {
-        DECODE_PNG.with_borrow_mut(|decoder| {
-            let Some(decoder) = decoder else {
-                return false;
-            };
-            // SAFETY: We trust libghostty to return valid values.
+        if data.is_null() || data_len == 0 || out.is_null() {
+            return false;
+        }
+        let Some(decoder) = DECODE_PNG
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: We trust libghostty to pass a valid allocator and byte slice
+            // for the duration of the callback.
             let alloc = unsafe { Allocator::from_raw(allocator) };
             let data = unsafe { std::slice::from_raw_parts(data, data_len) };
-
-            match decoder.decode_png(&alloc, data) {
-                Some(result) => {
-                    // IMPORTANT: Do NOT run the Rust destructor here
-                    // to avoid double-freeing the byte buffer.
-                    let mut result = ManuallyDrop::new(result);
-                    unsafe {
-                        *out = ffi::SysImage {
-                            width: result.width,
-                            height: result.height,
-                            data: result.data.as_mut_ptr(),
-                            data_len: result.data.len(),
-                        }
-                    };
-                    true
-                }
-                None => false,
-            }
-        })
+            decoder.decode_png(&alloc, data)
+        }));
+        let Ok(Some(result)) = result else {
+            return false;
+        };
+        let expected_len = usize::try_from(result.width)
+            .ok()
+            .and_then(|w| usize::try_from(result.height).ok()?.checked_mul(w))
+            .and_then(|pixels| pixels.checked_mul(4));
+        if result.width == 0
+            || result.height == 0
+            || result.data.alloc_raw() != allocator
+            || expected_len != Some(result.data.len())
+        {
+            return false;
+        }
+        let width = result.width;
+        let height = result.height;
+        let (ptr, len) = result.data.into_raw_parts();
+        unsafe {
+            *out = ffi::SysImage {
+                width,
+                height,
+                data: ptr,
+                data_len: len,
+            };
+        }
+        true
     }
 
-    // Write out the matches here to coerce function items into function
-    // pointers, and trait impls into boxed trait objects.
-    let ptr: ffi::SysDecodePngFn = match f {
-        None => None,
-        Some(_) => Some(callback),
-    };
-    DECODE_PNG.replace(f);
+    let next = f.map(Arc::<dyn DecodePng>::from);
+    if next.is_some() {
+        let mut registered = DECODE_PNG_HOOK_REGISTERED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *DECODE_PNG
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        if !*registered {
+            let ptr: ffi::SysDecodePngFn = Some(callback);
+            if let Err(err) = crate::sys_set(
+                ffi::SysOption::DECODE_PNG,
+                ptr.map_or(std::ptr::null(), |p| p as *const std::ffi::c_void),
+            ) {
+                *DECODE_PNG
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                return Err(err);
+            }
+            *registered = true;
+        }
+        return Ok(());
+    }
 
-    crate::sys_set(
-        ffi::SysOption::DECODE_PNG,
-        ptr.map_or(std::ptr::null(), |p| p as *const std::ffi::c_void),
-    )
+    *DECODE_PNG
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    Ok(())
 }
 
 /// A PNG decoder that can be used by the Kitty graphics protocol
 /// to decode PNG images into 8-bit RGBA pixels.
 ///
 /// See [`set_png_decoder`] for more details.
-pub trait DecodePng: 'static {
+pub trait DecodePng: Send + Sync + 'static {
     /// Decode a PNG into 8-bit RGBA pixels.
     ///
     /// The returned image's byte buffer *must* be allocated by
     /// the provided allocator.
-    fn decode_png(&mut self, alloc: &Allocator, data: &[u8]) -> Option<DecodedImage>;
+    fn decode_png<'a>(&self, alloc: &Allocator<'a>, data: &[u8]) -> Option<DecodedImage<'a>>;
 }
 
-/// A PNG decoder for [`set_png_decoder`] using the [`png`] crate.
-#[derive(Clone, Debug, Default)]
+/// A stateless, bounded PNG decoder for [`set_png_decoder`] using the [`png`] crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RustPngDecoder {
-    buf: Vec<u8>,
+    max_dimension: u32,
+    max_decoded_bytes: usize,
+}
+
+impl Default for RustPngDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RustPngDecoder {
-    /// Create a decoder with an empty scratch buffer.
+    /// Create a decoder using [`DEFAULT_PNG_MAX_DIMENSION`] and
+    /// [`DEFAULT_PNG_MAX_DECODED_BYTES`].
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(DEFAULT_PNG_MAX_DIMENSION, DEFAULT_PNG_MAX_DECODED_BYTES)
+    }
+
+    /// Create a decoder enforcing `max_dimension` per axis and
+    /// `max_decoded_bytes` for parser allocations and output RGBA pixels.
+    #[must_use]
+    pub fn with_limits(max_dimension: u32, max_decoded_bytes: usize) -> Self {
+        Self {
+            max_dimension,
+            max_decoded_bytes,
+        }
     }
 }
 
 impl DecodePng for RustPngDecoder {
-    fn decode_png(&mut self, alloc: &Allocator, data: &[u8]) -> Option<DecodedImage> {
-        use png::{Decoder, Transformations};
+    fn decode_png<'a>(&self, alloc: &Allocator<'a>, data: &[u8]) -> Option<DecodedImage<'a>> {
+        use png::{BitDepth, ColorType, Decoder, Limits, Transformations};
         use std::io::Cursor;
 
-        let mut decoder = Decoder::new(Cursor::new(data));
+        let mut decoder = Decoder::new_with_limits(
+            Cursor::new(data),
+            Limits {
+                bytes: self.max_decoded_bytes,
+            },
+        );
 
-        // libghostty only accepts RGBA8 data, so we have to apply some
-        // transformations to accept images in other formats, namely
-        // expanding palette and grayscale colors to RGBA8 and stripping
-        // 16-bit color depth information back down into 8-bit.
+        // libghostty only accepts RGBA8 data, so expand palette/grayscale colors
+        // with an alpha channel and strip 16-bit depth down to 8-bit.
         decoder.set_transformations(Transformations::ALPHA | Transformations::STRIP_16);
 
         let mut frame = decoder.read_info().ok()?;
-        let buf_size = frame.output_buffer_size()?;
-        self.buf.clear();
-        self.buf.resize(buf_size, 0);
+        let (width, height) = frame.info().size();
+        if width == 0 || height == 0 || width > self.max_dimension || height > self.max_dimension {
+            return None;
+        }
+        let pixel_count = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?;
+        let rgba_len = pixel_count.checked_mul(4)?;
+        if rgba_len > self.max_decoded_bytes || frame.output_buffer_size()? > self.max_decoded_bytes
+        {
+            return None;
+        }
 
-        let info = frame.next_frame(&mut self.buf).ok()?;
+        let (color_type, bit_depth) = frame.output_color_type();
+        if bit_depth != BitDepth::Eight {
+            return None;
+        }
 
-        let mut bytes = Bytes::new_with_alloc(alloc, info.buffer_size()).ok()?;
-        bytes.copy_from_slice(&self.buf[..info.buffer_size()]);
+        let mut bytes = Bytes::new_with_alloc(alloc, rgba_len).ok()?;
+        match color_type {
+            ColorType::Rgba => {
+                let info = frame.next_frame(&mut bytes).ok()?;
+                if info.width != width
+                    || info.height != height
+                    || info.color_type != ColorType::Rgba
+                    || info.bit_depth != BitDepth::Eight
+                    || info.buffer_size() != rgba_len
+                {
+                    return None;
+                }
+            }
+            ColorType::GrayscaleAlpha => {
+                let ga_len = pixel_count.checked_mul(2)?;
+                let info = frame.next_frame(&mut bytes[..ga_len]).ok()?;
+                if info.width != width
+                    || info.height != height
+                    || info.color_type != ColorType::GrayscaleAlpha
+                    || info.bit_depth != BitDepth::Eight
+                    || info.buffer_size() != ga_len
+                {
+                    return None;
+                }
+                for idx in (0..pixel_count).rev() {
+                    let gray = bytes[idx * 2];
+                    let alpha = bytes[idx * 2 + 1];
+                    let dst = idx * 4;
+                    bytes[dst] = gray;
+                    bytes[dst + 1] = gray;
+                    bytes[dst + 2] = gray;
+                    bytes[dst + 3] = alpha;
+                }
+            }
+            _ => return None,
+        }
         frame.finish().ok()?;
 
         Some(DecodedImage {
-            width: info.width,
-            height: info.height,
+            width,
+            height,
             data: bytes,
         })
     }
@@ -804,11 +911,11 @@ impl DecodePng for RustPngDecoder {
 /// decode callback. The library takes ownership and will free it with the
 /// same allocator.
 #[derive(Debug)]
-pub struct DecodedImage {
+pub struct DecodedImage<'a> {
     /// Image width in pixels.
     pub width: u32,
     /// Image height in pixels.
     pub height: u32,
     /// Byte buffer containing the decoded RGBA pixel data.
-    pub data: Bytes,
+    pub data: Bytes<'a>,
 }

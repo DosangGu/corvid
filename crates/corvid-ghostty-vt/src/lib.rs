@@ -106,10 +106,168 @@ mod tests {
         assert_eq!(unicode::grapheme_width(&['\u{261D}', '\u{1F3FB}']), (2, 2));
     }
 
+    static PNG_DECODER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct PngDecoderGuard<'a> {
+        _lock: std::sync::MutexGuard<'a, ()>,
+    }
+
+    impl<'a> PngDecoderGuard<'a> {
+        fn install(decoder: kitty::graphics::RustPngDecoder) -> Self {
+            let lock = PNG_DECODER_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            kitty::graphics::set_png_decoder(Some(Box::new(decoder))).unwrap();
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for PngDecoderGuard<'_> {
+        fn drop(&mut self) {
+            let _ = kitty::graphics::set_png_decoder(Some(Box::new(
+                kitty::graphics::RustPngDecoder::new(),
+            )));
+        }
+    }
+
+    fn encode_png(width: u32, height: u32, color: png::ColorType, pixels: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(color);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(pixels).unwrap();
+        }
+        out
+    }
+
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = chunk.get(1).copied().map_or(0, u32::from);
+            let b2 = chunk.get(2).copied().map_or(0, u32::from);
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn transmit_kitty_png(terminal: &mut Terminal, id: u32, png_bytes: &[u8]) {
+        let b64 = encode_base64(png_bytes);
+        let seq = format!("\x1b_Ga=T,f=100,i={id};{b64}\x1b\\");
+        terminal.vt_write(seq.as_bytes());
+    }
+
     #[test]
     fn registers_rust_png_decoder() {
-        kitty::graphics::set_png_decoder(Some(Box::new(kitty::graphics::RustPngDecoder::new())))
+        let _guard = PngDecoderGuard::install(kitty::graphics::RustPngDecoder::new());
+    }
+
+    #[test]
+    fn decodes_kitty_png_across_worker_threads() {
+        let _guard = PngDecoderGuard::install(kitty::graphics::RustPngDecoder::new());
+        let expected = [0x10u8, 0x20, 0x30, 0xff, 0xaa, 0xbb, 0xcc, 0x80];
+        let png_bytes = encode_png(2, 1, png::ColorType::Rgba, &expected);
+
+        let handle = std::thread::spawn(move || {
+            let mut terminal = Terminal::new(TerminalOptions {
+                cols: 20,
+                rows: 4,
+                ..Default::default()
+            })
             .unwrap();
+            transmit_kitty_png(&mut terminal, 1, &png_bytes);
+            let graphics = terminal.kitty_graphics().unwrap();
+            let image = graphics.image(1).expect("image decoded on worker thread");
+            (
+                image.width().unwrap(),
+                image.height().unwrap(),
+                image.format().unwrap(),
+                image.data().unwrap().to_vec(),
+            )
+        });
+
+        let (width, height, format, data) = handle.join().unwrap();
+        assert_eq!(width, 2);
+        assert_eq!(height, 1);
+        assert_eq!(format, kitty::graphics::ImageFormat::Rgba);
+        assert_eq!(data, expected);
+    }
+
+    #[test]
+    fn expands_grayscale_png_to_rgba8() {
+        let _guard = PngDecoderGuard::install(kitty::graphics::RustPngDecoder::new());
+        let png_bytes = encode_png(2, 1, png::ColorType::Grayscale, &[0x12, 0xab]);
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 20,
+            rows: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        transmit_kitty_png(&mut terminal, 2, &png_bytes);
+
+        let graphics = terminal.kitty_graphics().unwrap();
+        let image = graphics.image(2).expect("grayscale png decoded");
+        assert_eq!(image.width().unwrap(), 2);
+        assert_eq!(image.height().unwrap(), 1);
+        assert_eq!(image.format().unwrap(), kitty::graphics::ImageFormat::Rgba);
+        assert_eq!(
+            image.data().unwrap(),
+            &[0x12, 0x12, 0x12, 0xff, 0xab, 0xab, 0xab, 0xff]
+        );
+    }
+
+    #[test]
+    fn rejects_png_exceeding_configured_limits() {
+        let _guard =
+            PngDecoderGuard::install(kitty::graphics::RustPngDecoder::with_limits(8, 8 * 8 * 4));
+        let large_png = encode_png(16, 16, png::ColorType::Rgba, &vec![0xffu8; 16 * 16 * 4]);
+        let small_png = encode_png(4, 4, png::ColorType::Rgba, &[0x42u8; 4 * 4 * 4]);
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 20,
+            rows: 4,
+            ..Default::default()
+        })
+        .unwrap();
+
+        transmit_kitty_png(&mut terminal, 3, &large_png);
+        transmit_kitty_png(&mut terminal, 4, &small_png);
+
+        let graphics = terminal.kitty_graphics().unwrap();
+        assert!(graphics.image(3).is_none());
+        let accepted = graphics.image(4).expect("4x4 png within limits");
+        assert_eq!(accepted.width().unwrap(), 4);
+        assert_eq!(accepted.height().unwrap(), 4);
+    }
+
+    #[test]
+    fn rejects_malformed_png_gracefully() {
+        let _guard = PngDecoderGuard::install(kitty::graphics::RustPngDecoder::new());
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 20,
+            rows: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        transmit_kitty_png(&mut terminal, 5, b"\x89PNG\r\n\x1a\ncorrupt-payload");
+
+        let graphics = terminal.kitty_graphics().unwrap();
+        assert!(graphics.image(5).is_none());
     }
 
     #[test]
