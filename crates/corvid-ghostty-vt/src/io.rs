@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::io::{Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::{
     error::{Result, from_result},
@@ -9,11 +10,21 @@ use crate::{
 };
 
 unsafe extern "C" fn write_cb(userdata: *mut c_void, data: *const u8, len: usize) -> bool {
-    // SAFETY: `userdata` is the `&mut dyn Write` installed by `with_writer`
-    // and libghostty only calls this during that call.
-    let writer = unsafe { &mut **userdata.cast::<&mut dyn Write>() };
-    let data = unsafe { std::slice::from_raw_parts(data, len) };
-    writer.write_all(data).is_ok()
+    if userdata.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `userdata` is the `&mut dyn Write` installed by `with_writer`
+        // and libghostty only calls this during that call.
+        let writer = unsafe { &mut **userdata.cast::<&mut dyn Write>() };
+        let data = if data.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data, len) }
+        };
+        writer.write_all(data).is_ok()
+    }))
+    .unwrap_or(false)
 }
 
 /// Run `f` with a libghostty writer that forwards to `writer`.
@@ -35,20 +46,30 @@ unsafe extern "C" fn read_cb(
     capacity: usize,
     out_read: *mut usize,
 ) -> bool {
-    // SAFETY: `userdata` is the boxed reader owned by the caller, which keeps
-    // it alive for as long as libghostty may call back.
-    let reader = unsafe { &mut **userdata.cast::<Box<dyn Read>>() };
-    let buffer = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
-    loop {
-        match reader.read(buffer) {
-            Ok(n) => {
-                unsafe { *out_read = n };
-                return true;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return false,
-        }
+    if userdata.is_null() || out_read.is_null() {
+        return false;
     }
+    if buffer.is_null() || capacity == 0 {
+        unsafe { *out_read = 0 };
+        return true;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `userdata` is the boxed reader owned by the caller, which keeps
+        // it alive for as long as libghostty may call back.
+        let reader = unsafe { &mut **userdata.cast::<Box<dyn Read>>() };
+        let buffer = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
+        loop {
+            match reader.read(buffer) {
+                Ok(n) => {
+                    unsafe { *out_read = n };
+                    return true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+    }))
+    .unwrap_or(false)
 }
 
 /// A libghostty reader over a boxed `std::io::Read`.

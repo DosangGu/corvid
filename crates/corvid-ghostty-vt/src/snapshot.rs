@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// Encode a complete terminal snapshot into libghostty-allocated bytes.
-pub fn encode(terminal: &Terminal) -> Result<Bytes> {
+pub fn encode(terminal: &Terminal) -> Result<Bytes<'static>> {
     let mut ptr = std::ptr::null_mut();
     let mut len = 0usize;
     let result = unsafe {

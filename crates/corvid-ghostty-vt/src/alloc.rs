@@ -9,6 +9,7 @@
 use std::{
     borrow::Borrow,
     marker::PhantomData,
+    mem::ManuallyDrop,
     ops::{Deref, DerefMut},
     ptr::NonNull,
 };
@@ -22,13 +23,14 @@ use crate::{
 ///
 /// It is only valid for the duration of that callback.
 #[derive(Debug, Clone, Copy)]
-pub struct Allocator {
+pub struct Allocator<'a> {
     /// The pointer libghostty gave the callback. libghostty supports the
     /// allocator only through this pointer, never through a copy of it.
     inner: *const ffi::Allocator,
+    _phan: PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
-impl Allocator {
+impl Allocator<'_> {
     pub(crate) fn as_raw(&self) -> *const ffi::Allocator {
         self.inner
     }
@@ -38,7 +40,10 @@ impl Allocator {
     /// `raw` must point to a valid allocator for as long as the returned
     /// value is used.
     pub(crate) unsafe fn from_raw(raw: *const ffi::Allocator) -> Self {
-        Self { inner: raw }
+        Self {
+            inner: raw,
+            _phan: PhantomData,
+        }
     }
 }
 
@@ -82,21 +87,24 @@ impl<T> Ref<'_, T> {
 ///
 /// The bytes are freed through libghostty when dropped.
 #[derive(Debug)]
-pub struct Bytes {
+pub struct Bytes<'a> {
     ptr: NonNull<u8>,
     len: usize,
     alloc: *const ffi::Allocator,
+    _phan: PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
-impl Bytes {
+impl Bytes<'static> {
     /// Allocate `len` bytes with libghostty's default allocator.
     pub fn new(len: usize) -> Result<Self> {
         // SAFETY: A NULL allocator is always valid
         unsafe { Self::new_inner(std::ptr::null(), len) }
     }
+}
 
+impl<'a> Bytes<'a> {
     /// Allocate `len` bytes with the allocator a callback received.
-    pub fn new_with_alloc(alloc: &Allocator, len: usize) -> Result<Self> {
+    pub fn new_with_alloc(alloc: &Allocator<'a>, len: usize) -> Result<Self> {
         // SAFETY: The allocator is valid for the duration of the callback.
         unsafe { Self::new_inner(alloc.as_raw(), len) }
     }
@@ -115,7 +123,22 @@ impl Bytes {
         len: usize,
         alloc: *const ffi::Allocator,
     ) -> Self {
-        Self { ptr, len, alloc }
+        Self {
+            ptr,
+            len,
+            alloc,
+            _phan: PhantomData,
+        }
+    }
+
+    pub(crate) fn alloc_raw(&self) -> *const ffi::Allocator {
+        self.alloc
+    }
+
+    /// Consume this buffer without freeing it and return its raw pointer and length.
+    pub(crate) fn into_raw_parts(self) -> (*mut u8, usize) {
+        let this = ManuallyDrop::new(self);
+        (this.ptr.as_ptr(), this.len)
     }
 
     /// Copy the bytes into a `Vec`.
@@ -125,7 +148,7 @@ impl Bytes {
     }
 }
 
-impl Drop for Bytes {
+impl Drop for Bytes<'_> {
     fn drop(&mut self) {
         // Empty output from libghostty has no allocation behind it.
         if self.len == 0 {
@@ -136,7 +159,7 @@ impl Drop for Bytes {
     }
 }
 
-impl Deref for Bytes {
+impl Deref for Bytes<'_> {
     type Target = [u8];
 
     #[inline]
@@ -146,7 +169,7 @@ impl Deref for Bytes {
     }
 }
 
-impl DerefMut for Bytes {
+impl DerefMut for Bytes<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: See Drop
@@ -154,25 +177,25 @@ impl DerefMut for Bytes {
     }
 }
 
-impl AsRef<[u8]> for Bytes {
+impl AsRef<[u8]> for Bytes<'_> {
     fn as_ref(&self) -> &[u8] {
         self
     }
 }
 
-impl AsMut<[u8]> for Bytes {
+impl AsMut<[u8]> for Bytes<'_> {
     fn as_mut(&mut self) -> &mut [u8] {
         self
     }
 }
 
-impl Borrow<[u8]> for Bytes {
+impl Borrow<[u8]> for Bytes<'_> {
     fn borrow(&self) -> &[u8] {
         self
     }
 }
 
-impl<'a> IntoIterator for &'a Bytes {
+impl<'a> IntoIterator for &'a Bytes<'_> {
     type Item = &'a u8;
     type IntoIter = std::slice::Iter<'a, u8>;
 

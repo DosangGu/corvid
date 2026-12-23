@@ -46,6 +46,7 @@ use history::{HistoryBuilder, HistoryLine};
 use reply_filter::profile_reply;
 
 const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
+const KITTY_IMAGE_STORAGE_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const CONTINUATION_MAX_BYTES: usize = 64 * 1024;
 const UNKNOWN_MAX_BYTES: usize = 4096;
 const MAX_CELL_CODEPOINTS: usize = 24;
@@ -1287,7 +1288,10 @@ fn configure_terminal_runtime(
     policy: crate::KittyGraphicsPolicy,
 ) -> Result<()> {
     PNG_DECODER_INIT.call_once(|| {
-        let _ = set_png_decoder(Some(Box::new(RustPngDecoder::new())));
+        let _ = set_png_decoder(Some(Box::new(RustPngDecoder::with_limits(
+            TERMINAL_IMAGE_MAX_DIMENSION,
+            KITTY_IMAGE_STORAGE_LIMIT_BYTES,
+        ))));
     });
     // Ghostty prunes whole pages. Keep enough rows to report when the
     // smaller exported history limit truncates a snapshot.
@@ -1317,7 +1321,7 @@ fn apply_kitty_graphics_policy(
     policy: crate::KittyGraphicsPolicy,
 ) -> Result<()> {
     if policy.enabled {
-        terminal.set_kitty_image_storage_limit(32 * 1024 * 1024)?;
+        terminal.set_kitty_image_storage_limit(KITTY_IMAGE_STORAGE_LIMIT_BYTES as u64)?;
         terminal.set_apc_max_bytes_kitty(Some(1024 * 1024))?;
         terminal.set_kitty_image_from_file_allowed(policy.allow_file_transfer)?;
         terminal.set_kitty_image_from_shared_mem_allowed(policy.allow_file_transfer)?;

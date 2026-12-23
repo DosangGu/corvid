@@ -1440,8 +1440,7 @@ unsafe extern "C" fn cb_unknown_sequence(
 
 unsafe extern "C" fn cb_render_hold(t: ffi::Terminal, ud: *mut c_void, held: bool) {
     unsafe { emit_event(t, ud, Event::RenderHold(held)) };
-    let shared = unsafe { shared_from_userdata(ud) };
-    let Some(mut callback) = shared.render_hold.take() else {
+    let Some(mut callback) = (unsafe { shared_from_userdata(ud) }).render_hold.take() else {
         return;
     };
     {
