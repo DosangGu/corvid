@@ -12,6 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tree = usvg::Tree::from_data(
             &fs::read(directory.join(format!("{name}.svg")))?,
             &usvg::Options::default(),
+            &usvg::Resolvers::default(),
         )?;
         let sizes = [16_u32, 20, 24, 32, 48, 64, 128, 256];
         let mut images = Vec::new();
