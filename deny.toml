@@ -28,8 +28,6 @@ exceptions = [
     { crate = "cbindgen", allow = ["MPL-2.0"] },
     { crate = "dwrote", allow = ["MPL-2.0"] },
     { crate = "option-ext", allow = ["MPL-2.0"] },
-    # Existing transitive NCSA dependency pulled in by rav1e.
-    { crate = "libfuzzer-sys", allow = ["NCSA"] },
 ]
 
 [sources]
