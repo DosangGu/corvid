@@ -4,3 +4,44 @@
 unmaintained = "workspace"
 yanked = "warn"
 ignore = []
+
+[licenses]
+# Avoid warning on standard permissive licenses if a transitive dependency drops one.
+unused-allowed-license = "allow"
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+exceptions = [
+    # Internal workspace crates intentionally licensed under GPL-3.0-or-later.
+    { crate = "corvid-plugin-sdk", allow = ["GPL-3.0-or-later"] },
+    { crate = "corvid-agent-deck-ui", allow = ["GPL-3.0-or-later"] },
+    { crate = "corvid-ai-agents", allow = ["GPL-3.0-or-later"] },
+    # Existing transitive MPL-2.0 dependencies; require explicit review before adding new ones.
+    { crate = "cbindgen", allow = ["MPL-2.0"] },
+    { crate = "dwrote", allow = ["MPL-2.0"] },
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    # Existing transitive NCSA dependency pulled in by rav1e.
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+deny = [
+    { crate = "ghostty-vt", use-instead = "corvid-ghostty-vt", reason = "Use the internalized workspace binding instead of the third-party crate" },
+    { crate = "ghostty-vt-sys", use-instead = "corvid-ghostty-vt-sys", reason = "Use the internalized workspace sys crate instead of the third-party crate" },
+]

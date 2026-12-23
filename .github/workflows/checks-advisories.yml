@@ -5,6 +5,9 @@ on:
     branches: [main, 'feature/**', 'release/**']
     paths:
       - "Cargo.toml"
+      - "crates/*/Cargo.toml"
+      - "plugins/*/Cargo.toml"
+      - "deploy/*/Cargo.toml"
       - "Cargo.lock"
       - "deny.toml"
       - ".github/workflows/checks-advisories.yml"
@@ -30,11 +33,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check vulnerabilities (hard fail)
+      - name: Check advisories, licenses, sources, and bans (hard fail)
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           arguments: --locked
-          command-arguments: advisories
+          command-arguments: advisories licenses sources bans
       - name: Report unmaintained and yanked advisories
         if: always()
         continue-on-error: true
