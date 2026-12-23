@@ -39,6 +39,7 @@ The schema reproducibility fixture uses a pinned `protoc` archive. Run
 - `cargo test --workspace`: run unit and integration tests.
 - `cargo fmt --all -- --check`: verify Rust formatting.
 - `cargo clippy --workspace --all-targets -- -D warnings`: reject lint warnings.
+- `cargo deny --locked check advisories licenses sources bans`: verify advisories, licenses, sources, and bans.
 
 ## Coding Style and Testing
 
