@@ -16,6 +16,7 @@ path = "src/main.rs"
 platform-tests = []
 
 [dependencies]
+async-channel.workspace = true
 compio.workspace = true
 corvid-async.workspace = true
 anyhow.workspace = true
@@ -46,7 +47,6 @@ cc.workspace = true
 embed-resource.workspace = true
 
 [dev-dependencies]
-async-channel.workspace = true
 corvid-extension-host.workspace = true
 corvid-hub.workspace = true
 tempfile.workspace = true
