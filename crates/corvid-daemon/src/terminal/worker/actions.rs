@@ -4,7 +4,6 @@ use uuid::Uuid;
 use super::super::handle::{
     Action, Event, Reply, input_busy, overloaded, stale_route, terminal_fault,
 };
-use super::super::launch::Launch;
 use super::super::lease::{Lease, encode_mouse_click};
 use super::super::ui::history_view::HistoryView;
 use super::super::ui::keys::{InputMode, KeyCommand};
@@ -169,8 +168,17 @@ impl Worker {
                 action_id,
                 title,
             } => {
-                self.invoke_plugin_action(plugin_id, action_id, title);
-                return;
+                lease.switch_pending = true;
+                should_revoke = lease
+                    .events
+                    .try_send(Event::InvokePlugin {
+                        route: lease.route,
+                        plugin_id,
+                        action_id,
+                        title,
+                        allow_panes: lease.keymap.panes,
+                    })
+                    .is_err();
             }
             KeyCommand::PreviousCommand => open_previous_command(lease, terminal),
             KeyCommand::CopyLastOutput => copy_last_output(lease, terminal),
@@ -223,60 +231,6 @@ impl Worker {
         lease.naming = Some(super::super::ui::rename::NameEditor::for_tab(
             tab_id, &label, manual,
         ));
-    }
-
-    fn invoke_plugin_action(&mut self, plugin_id: String, action_id: String, title: String) {
-        let Some(lease) = self.lease.as_mut() else {
-            return;
-        };
-        let should_revoke = match self.scope.invoke_plugin_command(&plugin_id, &action_id) {
-            Ok(Some(req)) if !corvid_protocol::valid_launcher_argv(&req.argv) => {
-                lease.set_notice(format!(
-                    "Plugin '{plugin_id}' provided an invalid launch command."
-                ));
-                false
-            }
-            Ok(Some(req)) => {
-                let axis = match req.target {
-                    corvid_extension_host::PluginLaunchTarget::SplitHorizontal
-                        if lease.keymap.panes =>
-                    {
-                        Some(corvid_core::layout::Axis::Horizontal)
-                    }
-                    corvid_extension_host::PluginLaunchTarget::SplitVertical
-                        if lease.keymap.panes =>
-                    {
-                        Some(corvid_core::layout::Axis::Vertical)
-                    }
-                    _ => None,
-                };
-                let cmd = super::super::ui::keys::TabCommand::Launch {
-                    launch: Launch {
-                        argv: req.argv.into_iter().map(std::ffi::OsString::from).collect(),
-                        display_label: Some(req.label),
-                        use_shell_env: true,
-                        ..Default::default()
-                    },
-                    axis,
-                };
-                lease.switch_pending = true;
-                lease.navigation_dirty = true;
-                lease.events.try_send(Event::Tab(cmd)).is_err()
-            }
-            Ok(None) => {
-                lease.set_notice(format!("Ran {title}"));
-                lease.navigation_dirty = true;
-                false
-            }
-            Err(message) => {
-                lease.set_notice(message);
-                lease.navigation_dirty = true;
-                false
-            }
-        };
-        if should_revoke {
-            self.revoke();
-        }
     }
 
     fn apply_toggle_command_palette(&mut self, route: InputRoute) -> Reply<()> {

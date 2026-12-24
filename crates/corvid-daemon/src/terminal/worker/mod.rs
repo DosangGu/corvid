@@ -322,6 +322,7 @@ impl Worker {
             | Command::Thaw(..)
             | Command::Activate(..)
             | Command::Resume(..)
+            | Command::FinishPluginInvoke { .. }
             | Command::SetColors(..)
             | Command::Restart(..)
             | Command::Action { .. } => {
@@ -397,6 +398,21 @@ impl Worker {
                     && lease.route == route
                 {
                     lease.switch_pending = false;
+                    if let Some(flight) = &mut lease.in_flight {
+                        flight.sent = Instant::now();
+                    }
+                }
+            }
+            Command::FinishPluginInvoke { route, notice } => {
+                if let Some(lease) = &mut self.lease
+                    && lease.route == route
+                {
+                    lease.switch_pending = false;
+                    if let Some(flight) = &mut lease.in_flight {
+                        flight.sent = Instant::now();
+                    }
+                    lease.set_notice(notice);
+                    lease.navigation_dirty = true;
                 }
             }
             Command::Preview(reply) => {
@@ -944,11 +960,12 @@ impl Worker {
     fn revoke_if_disconnected(&mut self) {
         if self.lease.as_ref().is_some_and(|lease| {
             lease.events.is_closed()
-                || (!lease.frozen
-                    && lease
-                        .in_flight
-                        .as_ref()
-                        .is_some_and(|flight| flight.sent.elapsed() >= COMMAND_TIMEOUT))
+                || lease_render_timed_out(
+                    lease.frozen,
+                    lease.switch_pending,
+                    lease.in_flight.as_ref().map(|flight| flight.sent.elapsed()),
+                    COMMAND_TIMEOUT,
+                )
         }) {
             self.revoke();
         }
@@ -965,6 +982,15 @@ impl Worker {
             }
         }
     }
+}
+
+pub(super) fn lease_render_timed_out(
+    frozen: bool,
+    switch_pending: bool,
+    in_flight_elapsed: Option<Duration>,
+    timeout: Duration,
+) -> bool {
+    !frozen && !switch_pending && in_flight_elapsed.is_some_and(|elapsed| elapsed >= timeout)
 }
 
 pub(super) fn bump_version(screen_version: &watch::Sender<u64>) {

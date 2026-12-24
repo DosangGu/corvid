@@ -122,6 +122,13 @@ pub(crate) enum Event {
     },
     Detached,
     Tab(TabCommand),
+    InvokePlugin {
+        route: InputRoute,
+        plugin_id: String,
+        action_id: String,
+        title: String,
+        allow_panes: bool,
+    },
     Click(Uuid, Mouse),
     Close(corvid_core::layout::CloseTarget),
     Restart(corvid_core::layout::Location),
@@ -168,6 +175,10 @@ pub(super) enum Command {
     Thaw(InputRoute, oneshot::Sender<Reply<InputRoute>>),
     Activate(InputRoute, TuiViewport, oneshot::Sender<Reply<()>>),
     Resume(InputRoute),
+    FinishPluginInvoke {
+        route: InputRoute,
+        notice: String,
+    },
     Preview(oneshot::Sender<Reply<PreviewFrame>>),
     PreviewSnapshot(oneshot::Sender<Reply<(Viewport, Arc<ScreenSnapshot>)>>),
     History(
@@ -489,6 +500,21 @@ impl TerminalHandle {
         crate::runtime::executor::time::timeout(
             COMMAND_TIMEOUT,
             self.commands.send(Command::Resume(route)),
+        )
+        .await
+        .map_err(|_| overloaded())?
+        .map_err(|_| terminal_fault())
+    }
+
+    pub(crate) async fn finish_plugin_invoke(
+        &self,
+        route: InputRoute,
+        notice: String,
+    ) -> Reply<()> {
+        crate::runtime::executor::time::timeout(
+            COMMAND_TIMEOUT,
+            self.commands
+                .send(Command::FinishPluginInvoke { route, notice }),
         )
         .await
         .map_err(|_| overloaded())?

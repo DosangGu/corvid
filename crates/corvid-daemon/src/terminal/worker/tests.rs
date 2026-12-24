@@ -1,10 +1,13 @@
+use std::time::Duration;
+
 use portable_pty::ExitStatus;
 
 use super::running::wire_exit_status;
 use super::{
     PHASE_ADVANCE_POLL, PHASE_ADVANCE_RENDER, PHASE_DROP_REGISTRY, PHASE_DROP_STOP_SESSION,
     PHASE_DROP_STOP_TERMINAL, PHASE_EXITED, PHASE_HANDLE_COMMAND, PHASE_IDLE_RECV, PHASE_INIT,
-    PHASE_RESTART_SPAWN, PHASE_RESTART_STOP, PHASE_TICK_SLEEP, bump_version, phase_name,
+    PHASE_RESTART_SPAWN, PHASE_RESTART_STOP, PHASE_TICK_SLEEP, bump_version,
+    lease_render_timed_out, phase_name,
 };
 
 #[test]
@@ -55,4 +58,25 @@ fn bump_version_increments_and_wraps_u64() {
     assert_eq!(*rx.borrow(), u64::MAX);
     bump_version(&tx);
     assert_eq!(*rx.borrow(), 0);
+}
+
+#[test]
+fn lease_render_timeout_respects_frozen_and_switch_pending() {
+    let limit = Duration::from_secs(5);
+    assert!(lease_render_timed_out(false, false, Some(limit), limit));
+    assert!(lease_render_timed_out(
+        false,
+        false,
+        Some(limit + Duration::from_millis(1)),
+        limit
+    ));
+    assert!(!lease_render_timed_out(
+        false,
+        false,
+        Some(limit - Duration::from_millis(1)),
+        limit
+    ));
+    assert!(!lease_render_timed_out(false, false, None, limit));
+    assert!(!lease_render_timed_out(true, false, Some(limit * 2), limit));
+    assert!(!lease_render_timed_out(false, true, Some(limit * 2), limit));
 }
