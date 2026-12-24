@@ -68,7 +68,6 @@ impl std::error::Error for ViewRestoreFailed {
         Some(self.source.as_ref())
     }
 }
-#[cfg(not(unix))]
 pub(super) const RESIZE_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]

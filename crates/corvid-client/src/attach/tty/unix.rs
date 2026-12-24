@@ -85,6 +85,10 @@ impl Tty {
         self.reset.set_alternate_screen_active(active);
     }
 
+    pub(crate) fn receives_sigwinch(&self) -> bool {
+        nix::unistd::tcgetpgrp(self.input.as_fd()) == Ok(nix::unistd::getpgrp())
+    }
+
     pub(crate) fn enter(_mouse: bool) -> Result<Self> {
         // Reopen the devices so nonblocking mode does not affect the inherited descriptors.
         #[cfg(target_os = "linux")]
