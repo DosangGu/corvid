@@ -155,6 +155,13 @@ jobs:
               ))
               for path in files
           )
+          platform_macos = platform_common or any(
+              matches(path, (
+                  "tests/platform/macos/",
+                  "plugins/agent-deck/tests/platform/macos/",
+              ))
+              for path in files
+          )
           platform_windows = platform_common or any(
               matches(path, (
                   "tests/platform/windows/",
@@ -199,6 +206,8 @@ jobs:
                       "crates/corvid-client/",
                       "crates/corvid-desktop/",
                       "plugins/agent-deck/",
+                      "deploy/macos/relaunch.swift",
+                      "deploy/macos_package.py",
                       "tests/platform/",
                       "crates/corvid-tui/build.rs",
                       "crates/corvid-tui/Cargo.toml",
@@ -237,13 +246,10 @@ jobs:
               "agent_deck": agent_deck,
               "plugins": plugins,
               "platform_linux": platform_linux,
-              # Exclude hosted macos-latest from automatic feature/** PR runs to avoid
-              # Apple Silicon pre-assignment cancellations. Manual workflow_dispatch and
-              # full macOS qualification on main/release/** (Checks / Release) remain active.
-              "platform_macos": False,
+              "platform_macos": platform_macos,
               "platform_windows": platform_windows,
               "run_linux": any_component or platform_linux,
-              "run_macos": False,
+              "run_macos": desktop or platform_macos,
               "run_windows": any_component or platform_windows,
           })
 
