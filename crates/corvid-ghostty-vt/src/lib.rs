@@ -256,6 +256,35 @@ mod tests {
     }
 
     #[test]
+    fn cell_summary_matches_individual_getters() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 20,
+            rows: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        terminal.vt_write(b"A\x1b[1;31m\xe4\xb8\xad\x1b[0me\xcc\x81");
+        terminal.vt_write(b"\x1b]8;;https://example.com\x1b\\L\x1b]8;;\x1b\\ ");
+        terminal.vt_write(b"\x1b[48;2;1;2;3m \x1b[0m");
+        for x in 0..8 {
+            let reference = terminal
+                .grid_ref(terminal::Point::Viewport(terminal::PointCoordinate {
+                    x,
+                    y: 0,
+                }))
+                .unwrap();
+            let cell = reference.cell().unwrap();
+            let summary = cell.summary().unwrap();
+            assert_eq!(summary.codepoint, cell.codepoint().unwrap());
+            assert_eq!(summary.content_tag, cell.content_tag().unwrap());
+            assert_eq!(summary.wide, cell.wide().unwrap());
+            assert_eq!(summary.has_styling, cell.has_styling().unwrap());
+            assert_eq!(summary.style_id, cell.style_id().unwrap());
+            assert_eq!(summary.has_hyperlink, cell.has_hyperlink().unwrap());
+        }
+    }
+
+    #[test]
     fn rejects_malformed_png_gracefully() {
         let _guard = PngDecoderGuard::install(kitty::graphics::RustPngDecoder::new());
         let mut terminal = Terminal::new(TerminalOptions {
