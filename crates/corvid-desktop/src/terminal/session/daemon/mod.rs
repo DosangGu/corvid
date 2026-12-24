@@ -258,7 +258,7 @@ pub(super) async fn run(
         route,
         grid,
         record_navigation,
-    } = match attach_session(
+    } = match Box::pin(attach_session(
         &destination,
         target,
         explicit,
@@ -270,7 +270,7 @@ pub(super) async fn run(
         writer_resume_token,
         parked,
         shared,
-    )
+    ))
     .await?
     {
         AttachOutcome::Attached(session) => *session,
@@ -442,7 +442,7 @@ pub(super) async fn run(
             .capabilities
             .iter()
             .any(|cap| cap == corvid_protocol::PARK_TERMINAL_CAPABILITY);
-    match timeout(DETACH_TIMEOUT, client.detach(keep_connection)).await {
+    match Box::pin(timeout(DETACH_TIMEOUT, client.detach(keep_connection))).await {
         Ok(Ok(true)) => parked.insert(destination, endpoint, client.link).await,
         Ok(Ok(false)) => {}
         Ok(Err(error)) => eprintln!("Desktop detach was not acknowledged: {error:#}"),

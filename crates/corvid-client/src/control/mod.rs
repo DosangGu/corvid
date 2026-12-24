@@ -90,11 +90,11 @@ impl ControlEndpoint {
     }
 
     async fn request(&self, body: Body, capability: &str) -> Result<Body> {
-        let connection = self.connect(capability, None).await?;
-        timeout(
+        let connection = Box::pin(self.connect(capability, None)).await?;
+        Box::pin(timeout(
             COMMAND_TIMEOUT,
             exchange(connection, body, Uuid::new_v4().to_string()),
-        )
+        ))
         .await
         .context("control command timed out")?
     }
