@@ -439,12 +439,11 @@ fn attach_shutdown() -> Result<impl Future<Output = Result<()>>> {
     Ok(async {
         #[cfg(unix)]
         {
-            use compio::signal::unix::signal;
-            use nix::libc::{SIGHUP, SIGTERM};
+            use corvid_async::signal::{UnixSignal, ctrl_c, signal};
             corvid_async::select! {
-                result = signal(SIGTERM) => result?,
-                result = signal(SIGHUP) => result?,
-                result = compio::signal::ctrl_c() => result?,
+                result = signal(UnixSignal::Term) => result?,
+                result = signal(UnixSignal::Hup) => result?,
+                result = ctrl_c() => result?,
             }
         }
         #[cfg(windows)]

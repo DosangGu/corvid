@@ -22,7 +22,7 @@ compio = []
 [dependencies]
 corvid-async.workspace = true
 async-channel.workspace = true
-compio = { workspace = true, features = ["macros", "signal"] }
+compio = { workspace = true, features = ["macros"] }
 futures-util.workspace = true
 anyhow.workspace = true
 base64.workspace = true
@@ -52,6 +52,7 @@ nix = { workspace = true, features = ["fs", "hostname", "ioctl", "poll", "signal
 semver.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+compio = { workspace = true, features = ["signal"] }
 corvid-update.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console",

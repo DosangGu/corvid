@@ -94,13 +94,22 @@ async fn forward(
     eof: EofAction,
 ) -> Result<()> {
     while let Some(frame) = reader.next_frame().await? {
-        timeout(COMMAND_TIMEOUT, async {
+        let write_result = timeout(COMMAND_TIMEOUT, async {
             match frame {
                 Frame::Structured(payload) => writer.opaque_envelope(payload).await,
                 Frame::Render(render) => writer.render(render).await,
             }
         })
-        .await??;
+        .await?;
+        match write_result {
+            Ok(()) => {}
+            Err(FrameError::Io(ref error))
+                if matches!(eof, EofAction::CloseDaemon) && is_peer_closed(error) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     match eof {
         EofAction::FlushStdout => writer.shutdown().await?,
@@ -121,15 +130,20 @@ async fn forward(
 
 fn is_peer_closed(error: &io::Error) -> bool {
     #[cfg(windows)]
-    if error.raw_os_error().is_some_and(|code| {
-        matches!(
-            code as u32,
-            windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE
-                | windows_sys::Win32::Foundation::ERROR_NO_DATA
-                | windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED
-        )
-    }) {
-        return true;
+    {
+        if error.kind() == io::ErrorKind::WriteZero {
+            return true;
+        }
+        if error.raw_os_error().is_some_and(|code| {
+            matches!(
+                code as u32,
+                windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE
+                    | windows_sys::Win32::Foundation::ERROR_NO_DATA
+                    | windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED
+            )
+        }) {
+            return true;
+        }
     }
     matches!(
         error.kind(),
@@ -191,4 +205,158 @@ fn bootstrap_reply(request: Envelope, fault: ProtocolFault) -> Result<Envelope> 
         body: Some(Body::Error(fault.into_wire())),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use compio::BufResult;
+    use compio::buf::IoBuf;
+
+    use super::*;
+
+    struct FailAfterPreamble {
+        preamble_sent: bool,
+        kind: Option<io::ErrorKind>,
+    }
+
+    impl AsyncWrite for FailAfterPreamble {
+        async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+            if !self.preamble_sent {
+                self.preamble_sent = true;
+                return BufResult(Ok(buf.buf_len()), buf);
+            }
+            match self.kind {
+                Some(kind) => BufResult(Err(io::Error::from(kind)), buf),
+                None => BufResult(Ok(0), buf),
+            }
+        }
+
+        async fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> io::Result<()> {
+            if cfg!(windows) {
+                Ok(())
+            } else if let Some(kind) = self.kind {
+                Err(io::Error::from(kind))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn classifies_peer_closed_errors() {
+        assert!(is_peer_closed(&io::Error::from(io::ErrorKind::BrokenPipe)));
+        assert!(is_peer_closed(&io::Error::from(
+            io::ErrorKind::NotConnected
+        )));
+        assert!(!is_peer_closed(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        #[cfg(windows)]
+        {
+            assert!(is_peer_closed(&io::Error::from(io::ErrorKind::WriteZero)));
+            for code in [
+                windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE,
+                windows_sys::Win32::Foundation::ERROR_NO_DATA,
+                windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED,
+            ] {
+                assert!(is_peer_closed(&io::Error::from_raw_os_error(code as i32)));
+            }
+        }
+    }
+
+    #[compio::test]
+    async fn forward_upload_drains_cleanly_on_peer_close_during_frame_and_eof() {
+        let mut encoded = Vec::new();
+        let mut seed_writer = CompioFrameWriter::start(&mut encoded, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        seed_writer
+            .opaque_envelope(b"hello".to_vec())
+            .await
+            .unwrap();
+
+        #[cfg(windows)]
+        let kinds = [Some(io::ErrorKind::BrokenPipe), None];
+        #[cfg(not(windows))]
+        let kinds = [Some(io::ErrorKind::BrokenPipe)];
+        for kind in kinds {
+            let mut reader =
+                CompioFrameReader::start(encoded.as_slice(), FrameRole::StructuredOnly)
+                    .await
+                    .unwrap();
+            let mut writer = CompioFrameWriter::start(
+                FailAfterPreamble {
+                    preamble_sent: false,
+                    kind,
+                },
+                FrameRole::StructuredOnly,
+            )
+            .await
+            .unwrap();
+            forward(&mut reader, &mut writer, EofAction::CloseDaemon)
+                .await
+                .expect("upload peer close should return Ok so download can drain");
+        }
+
+        // EOF-only closure after preamble (no queued upload frames).
+        let mut empty_reader = CompioFrameReader::start(
+            corvid_protocol::FRAME_PREAMBLE.as_slice(),
+            FrameRole::StructuredOnly,
+        )
+        .await
+        .unwrap();
+        let mut eof_writer = CompioFrameWriter::start(
+            FailAfterPreamble {
+                preamble_sent: false,
+                #[cfg(windows)]
+                kind: None,
+                #[cfg(not(windows))]
+                kind: Some(io::ErrorKind::BrokenPipe),
+            },
+            FrameRole::StructuredOnly,
+        )
+        .await
+        .unwrap();
+        forward(&mut empty_reader, &mut eof_writer, EofAction::CloseDaemon)
+            .await
+            .expect("upload EOF peer close should return Ok");
+    }
+
+    #[compio::test]
+    async fn forward_download_propagates_peer_close_error() {
+        let mut encoded = Vec::new();
+        let mut seed_writer = CompioFrameWriter::start(&mut encoded, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        seed_writer
+            .opaque_envelope(b"reply".to_vec())
+            .await
+            .unwrap();
+
+        let mut reader = CompioFrameReader::start(encoded.as_slice(), FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let mut writer = CompioFrameWriter::start(
+            FailAfterPreamble {
+                preamble_sent: false,
+                kind: Some(io::ErrorKind::BrokenPipe),
+            },
+            FrameRole::StructuredOnly,
+        )
+        .await
+        .unwrap();
+        let err = forward(&mut reader, &mut writer, EofAction::FlushStdout)
+            .await
+            .expect_err("download write failure must propagate");
+        assert!(
+            err.downcast_ref::<FrameError>().is_some_and(|frame_err| {
+                matches!(frame_err, FrameError::Io(io_err) if io_err.kind() == io::ErrorKind::BrokenPipe)
+            }),
+            "unexpected error: {err:#}"
+        );
+    }
 }

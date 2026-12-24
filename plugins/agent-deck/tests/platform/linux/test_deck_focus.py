@@ -77,11 +77,11 @@ def key_colors(frame, expected):
 def tooltip_color(frame, expected):
     width, pixels = deck_pixels(frame)
     scale = width / 392
-    # The first key's tooltip opens at the pointer. Its status text crosses
-    # the otherwise empty gap between the first two cards.
+    # The first key's hover detail opens near the pointer. Its status text crosses
+    # the otherwise empty vertical gap between the first two columns.
     left, right = round(98 * scale), round(108 * scale)
     color = bytes.fromhex(expected)
-    for y in range(round(30 * scale), round(80 * scale)):
+    for y in range(round(36 * scale), round(215 * scale)):
         for x in range(left, right):
             offset = (y * width + x) * 3
             pixel = pixels[offset:offset + 3]

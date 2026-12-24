@@ -2,10 +2,13 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
 import zipfile
+
+WINDOWS_ERROR_DIR_NOT_EMPTY = 145
 
 COMMON_DIR = Path(__file__).resolve().parent
 PLATFORM_DIR = COMMON_DIR.parent
@@ -57,20 +60,81 @@ def binaries(stack, system, build, assets, root):
             deck / f"corvid-agent-deck{suffix}")
 
 
+def _is_retryable_windows_cleanup_error(error):
+    return isinstance(error, PermissionError) or (
+        isinstance(error, OSError)
+        and getattr(error, "winerror", None) == WINDOWS_ERROR_DIR_NOT_EMPTY
+    )
+
+
+def kill_windows_process_tree(pid, *, timeout=10.0):
+    flags = (
+        {"creationflags": subprocess.CREATE_NO_WINDOW}
+        if hasattr(subprocess, "CREATE_NO_WINDOW")
+        else {}
+    )
+    try:
+        subprocess.run(
+            ["taskkill.exe", "/t", "/f", "/pid", str(pid)],
+            capture_output=True,
+            timeout=timeout,
+            **flags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _finish_process(process, *, timeout, drain):
+    if drain:
+        return process.communicate(timeout=timeout)
+    return process.wait(timeout=timeout)
+
+
+def stop_process_tree(process, *, timeout=15.0, drain=False):
+    if process.poll() is None:
+        if os.name == "nt":
+            kill_windows_process_tree(process.pid, timeout=min(timeout, 10.0))
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+        else:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+    try:
+        return _finish_process(process, timeout=timeout, drain=drain)
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            kill_windows_process_tree(process.pid, timeout=min(timeout, 10.0))
+        try:
+            process.kill()
+        except OSError:
+            pass
+        return _finish_process(process, timeout=timeout, drain=drain)
+
+
 @contextmanager
-def fixture_directory(parent):
-    directory = tempfile.TemporaryDirectory(prefix="cvui-", dir=parent)
+def fixture_directory(parent=None, *, prefix="cvui-", timeout=10.0):
+    directory = tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
     try:
         yield Path(directory.name)
     finally:
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + timeout
         while True:
             try:
                 directory.cleanup()
                 break
-            except PermissionError:
-                # A stopped Windows monitor can hold an executable briefly after its pipe closes.
-                if os.name != "nt" or time.monotonic() >= deadline:
+            except OSError as error:
+                # Stopped Windows descendants (such as corvidd.exe -> corvid-ai-agents.exe)
+                # can hold executable image locks or delete-pending handles briefly after exit.
+                if (
+                    os.name != "nt"
+                    or not _is_retryable_windows_cleanup_error(error)
+                    or time.monotonic() >= deadline
+                ):
                     raise
                 time.sleep(0.1)
 

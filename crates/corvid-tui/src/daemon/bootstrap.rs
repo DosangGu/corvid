@@ -222,5 +222,66 @@ fn forward(mut command: Command) -> Result<u32> {
         let _ = child.wait();
         return Err(error).context("assigning the daemon to its foreground job");
     }
+    let _ctrl_c_guard = ConsoleCtrlCGuard::install();
     Ok(child.wait()?.code().unwrap_or(1) as u32)
+}
+
+#[cfg(windows)]
+fn should_ignore_console_ctrl(ctrl_type: u32) -> bool {
+    ctrl_type == windows_sys::Win32::System::Console::CTRL_C_EVENT
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn ignore_ctrl_c_handler(ctrl_type: u32) -> windows_sys::core::BOOL {
+    windows_sys::core::BOOL::from(should_ignore_console_ctrl(ctrl_type))
+}
+
+#[cfg(windows)]
+struct ConsoleCtrlCGuard {
+    registered: bool,
+}
+
+#[cfg(windows)]
+impl ConsoleCtrlCGuard {
+    fn install() -> Self {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+        // Custom console handlers are not inherited by child processes, so corvidd.exe
+        // still handles CTRL_C_EVENT gracefully while corvid.exe waits for it to exit.
+        let registered = unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c_handler), 1) } != 0;
+        Self { registered }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleCtrlCGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+            unsafe {
+                SetConsoleCtrlHandler(Some(ignore_ctrl_c_handler), 0);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT};
+
+    use super::*;
+
+    #[test]
+    fn console_ctrl_guard_ignores_only_ctrl_c() {
+        assert!(should_ignore_console_ctrl(CTRL_C_EVENT));
+        assert!(!should_ignore_console_ctrl(CTRL_BREAK_EVENT));
+        assert!(!should_ignore_console_ctrl(CTRL_CLOSE_EVENT));
+    }
+
+    #[test]
+    fn console_ctrl_guard_installs_and_drops_cleanly() {
+        let guard = ConsoleCtrlCGuard::install();
+        drop(guard);
+    }
 }

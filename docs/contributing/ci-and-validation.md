@@ -239,6 +239,43 @@ daemon upgrade. It unregisters the temporary distribution it imported.
 When you find an intermittent CI workflow failure, open a GitHub issue to track it.
 If an issue already tracks the failure, add a comment linking to the failed workflow run.
 
+## Code Health (`Checks / Code Health`)
+
+**Checks / Code Health** runs every Monday at 09:00 Asia/Seoul (`0 0 * * 1` UTC)
+and supports manual `workflow_dispatch` runs on `ubuntu-latest`. It executes the
+same stdlib-only Python collector (`tools/code_health.py`) used locally to
+produce deterministic, non-blocking reports without committing generated files to
+`main`.
+
+- **Manual inputs**: `mode` (`full` runs `cargo-llvm-cov` under `xvfb-run`;
+  `static` skips coverage), `git_window_days` (default `90`),
+  `compare_previous` (download the latest successful `main` artifact as the
+  delta baseline), and `update_issue` (always enabled on `schedule` runs).
+- **Report destinations**:
+  - **Step Summary**: compact KPI table, crate matrix, hotspots, complexity
+    findings, uncovered functions, and baseline deltas.
+  - **Artifact (`code-health-report`, 90-day retention)**: `health.json`
+    (`schema_version: 1`), `report.md`, `summary.md`, and `raw/cov_summary.txt`.
+    Download locally for agent-assisted analysis or refactoring planning with
+    `gh run download <RUN_ID> -n code-health-report -D target/code-health/latest`.
+  - **Rolling issue (`Weekly Code Health Report`, label `code-health`)**:
+    updates the issue body with the latest summary and a 26-week trend table
+    (preserving history after artifacts expire) and posts a weekly comment.
+
+Reproduce locally (outputs stay under `target/code-health/`, keeping
+`target/debug` and `target/release` untouched):
+
+```sh
+python3 tools/code_health.py --mode static
+python3 tools/code_health.py --mode full --baseline target/code-health/health.json
+python3 tools/test_code_health.py
+```
+
+CI coverage reflects Linux (`ubuntu-latest`) unit and integration tests only;
+macOS/Windows `#[cfg]` paths and separate platform UI/PTY/SSH suites under
+`tests/platform/` are excluded. Baseline deltas flag OS mismatches so
+comparisons stay meaningful within the same platform.
+
 ## Dependency updates (Dependabot)
 
 [Dependabot](../../.github/dependabot.yml) checks Cargo dependencies and GitHub Actions

@@ -170,7 +170,7 @@ impl Interactive {
             let mut resize_recheck = false;
             let mut watcher = tty
                 .receives_sigwinch()
-                .then(SigwinchWatcher::new)
+                .then(|| corvid_async::signal::subscribe(corvid_async::signal::UnixSignal::Winch))
                 .and_then(Result::ok);
             let mut next_resize = Instant::now() + RESIZE_INTERVAL;
             loop {
@@ -190,8 +190,8 @@ impl Interactive {
                 };
                 let sigwinch = async {
                     match watcher.as_mut() {
-                        Some(watcher) => watcher.wait().await.is_ok(),
-                        None => pending::<bool>().await,
+                        Some(watcher) => watcher.recv().await,
+                        None => pending::<()>().await,
                     }
                 };
                 corvid_async::select! {
@@ -212,16 +212,11 @@ impl Interactive {
                         let events = self.keys.feed(&buffer[..count], self.pending_resize.is_none())?;
                         self.forward(tty, events).await?;
                     }
-                    ok = sigwinch => {
-                        if ok {
-                            if self.pending_resize.is_some() || self.keys.capturing_paste() {
-                                resize_recheck = true;
-                            } else {
-                                self.resize().await?;
-                            }
+                    () = sigwinch => {
+                        if self.pending_resize.is_some() || self.keys.capturing_paste() {
+                            resize_recheck = true;
                         } else {
-                            watcher = None;
-                            next_resize = Instant::now() + RESIZE_INTERVAL;
+                            self.resize().await?;
                         }
                     }
                     _ = fallback_resize => {
@@ -603,95 +598,6 @@ pub(super) fn peer_disconnected(error: &std::io::Error) -> bool {
     )
 }
 
-#[cfg(unix)]
-struct SigwinchWatcher {
-    read_fd: compio::runtime::fd::PollFd<std::os::fd::OwnedFd>,
-    _write_fd: std::os::fd::OwnedFd,
-    previous: nix::sys::signal::SigAction,
-}
-
-#[cfg(unix)]
-static SIGWINCH_WRITE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-
-#[cfg(unix)]
-extern "C" fn handle_sigwinch(_: nix::libc::c_int) {
-    let fd = SIGWINCH_WRITE_FD.load(std::sync::atomic::Ordering::Relaxed);
-    if fd >= 0 {
-        let byte = 1u8;
-        let _ = unsafe { nix::libc::write(fd, (&byte as *const u8).cast(), 1) };
-    }
-}
-
-#[cfg(unix)]
-impl SigwinchWatcher {
-    fn new() -> std::io::Result<Self> {
-        use std::os::fd::AsRawFd as _;
-
-        use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
-        use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
-        use nix::unistd::pipe;
-
-        let (read_fd, write_fd) = pipe().map_err(std::io::Error::from)?;
-        for fd in [&read_fd, &write_fd] {
-            fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(std::io::Error::from)?;
-            let flags = OFlag::from_bits_truncate(
-                fcntl(fd, FcntlArg::F_GETFL).map_err(std::io::Error::from)?,
-            );
-            fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))
-                .map_err(std::io::Error::from)?;
-        }
-        let poll_fd = compio::runtime::fd::PollFd::new(read_fd)?;
-        let raw_write = write_fd.as_raw_fd();
-        SIGWINCH_WRITE_FD.store(raw_write, std::sync::atomic::Ordering::Release);
-        let action = SigAction::new(
-            SigHandler::Handler(handle_sigwinch),
-            SaFlags::SA_RESTART,
-            SigSet::empty(),
-        );
-        let previous = match unsafe { sigaction(Signal::SIGWINCH, &action) } {
-            Ok(previous) => previous,
-            Err(error) => {
-                SIGWINCH_WRITE_FD.store(-1, std::sync::atomic::Ordering::Release);
-                return Err(std::io::Error::from(error));
-            }
-        };
-        Ok(Self {
-            read_fd: poll_fd,
-            _write_fd: write_fd,
-            previous,
-        })
-    }
-
-    async fn wait(&mut self) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd as _;
-
-        self.read_fd.read_ready().await?;
-        let raw_read = self.read_fd.as_raw_fd();
-        let mut buf = [0u8; 64];
-        loop {
-            let count = unsafe { nix::libc::read(raw_read, buf.as_mut_ptr().cast(), buf.len()) };
-            if count > 0 {
-                continue;
-            }
-            if count < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-impl Drop for SigwinchWatcher {
-    fn drop(&mut self) {
-        use nix::sys::signal::{Signal, sigaction};
-
-        SIGWINCH_WRITE_FD.store(-1, std::sync::atomic::Ordering::Release);
-        let _ = unsafe { sigaction(Signal::SIGWINCH, &self.previous) };
-    }
-}
-
 pub(super) async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => sleep_until(deadline).await,
@@ -707,18 +613,18 @@ mod tests {
     fn sigwinch_watcher_stays_silent_when_idle_and_wakes_on_signal() {
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let mut watcher = SigwinchWatcher::new().unwrap();
+            let mut watcher =
+                corvid_async::signal::subscribe(corvid_async::signal::UnixSignal::Winch).unwrap();
             assert!(
-                timeout(Duration::from_millis(80), watcher.wait())
+                timeout(Duration::from_millis(80), watcher.recv())
                     .await
                     .is_err()
             );
             let start = Instant::now();
             nix::sys::signal::raise(nix::sys::signal::Signal::SIGWINCH).unwrap();
-            timeout(Duration::from_secs(2), watcher.wait())
+            timeout(Duration::from_secs(2), watcher.recv())
                 .await
-                .expect("SIGWINCH wait timed out")
-                .expect("SIGWINCH wait failed");
+                .expect("SIGWINCH wait timed out");
             assert!(start.elapsed() < Duration::from_millis(500));
         });
     }

@@ -1,11 +1,30 @@
 import AppKit
+import Darwin
 import Foundation
 
-let args = CommandLine.arguments
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+    exit(1)
+}
+
+var rawArgs = Array(CommandLine.arguments.dropFirst())
+var relaunchStderrPath: String?
+rawArgs.removeAll { arg in
+    if arg.hasPrefix("--relaunch-stderr=") {
+        relaunchStderrPath = String(arg.dropFirst("--relaunch-stderr=".count))
+        return true
+    }
+    return false
+}
+let args = [CommandLine.arguments[0]] + rawArgs
+guard args.count >= 4 else {
+    fail("Usage: dock-test <op> <app> <bookmark> [...]")
+}
 let app = URL(fileURLWithPath: args[2], isDirectory: true).resolvingSymlinksInPath()
 let bookmark = URL(fileURLWithPath: args[3])
-let bundle = Bundle(url: app)!
-let identifier = bundle.bundleIdentifier!
+guard let bundle = Bundle(url: app), let identifier = bundle.bundleIdentifier else {
+    fail("Invalid fixture bundle at \(app.path)")
+}
 let prefs = UserDefaults(suiteName: "com.apple.dock")!
 let label = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
     ?? bundle.object(forInfoDictionaryKey: "CFBundleName") as? String
@@ -47,7 +66,9 @@ func describe(_ apps: [NSRunningApplication]) -> String {
 
 func singleApplication(_ phase: String) -> NSRunningApplication? {
     let apps = applications()
-    precondition(apps.count <= 1, "\(phase): found \(apps.count) running apps: \(describe(apps))")
+    if apps.count > 1 {
+        fail("\(phase): found \(apps.count) running apps: \(describe(apps))")
+    }
     return apps.first
 }
 
@@ -60,14 +81,19 @@ func waitForApplication(after previous: pid_t?) -> NSRunningApplication {
         }
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
     } while ContinuousClock.now < deadline
-    fatalError("Desktop did not register a new process (previous PID \(String(describing: previous))); found: \(describe(applications()))")
+    fail("Desktop did not register a new process (previous PID \(String(describing: previous))); found: \(describe(applications()))")
 }
 
-func waitForExit(_ apps: [NSRunningApplication], observing: () -> Void) -> Bool {
-    let deadline = ContinuousClock.now + .seconds(10)
+func isProcessGone(_ app: NSRunningApplication) -> Bool {
+    if app.isTerminated { return true }
+    return kill(app.processIdentifier, 0) != 0 && errno == ESRCH
+}
+
+func waitForExit(_ apps: [NSRunningApplication], timeout: Duration, observing: () -> Void) -> Bool {
+    let deadline = ContinuousClock.now + timeout
     repeat {
         observing()
-        if apps.allSatisfy(\.isTerminated) { return true }
+        if apps.allSatisfy(isProcessGone) { return true }
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
     } while ContinuousClock.now < deadline
     return false
@@ -75,10 +101,15 @@ func waitForExit(_ apps: [NSRunningApplication], observing: () -> Void) -> Bool 
 
 func quit(_ apps: [NSRunningApplication], observing: () -> Void = {}) {
     for app in apps { app.terminate() }
-    if waitForExit(apps, observing: observing) { return }
-    for app in apps where !app.isTerminated { app.forceTerminate() }
-    precondition(waitForExit(apps, observing: observing),
-                 "Desktop did not quit: \(describe(apps.filter { !$0.isTerminated }))")
+    if waitForExit(apps, timeout: .seconds(4), observing: observing) { return }
+    for app in apps where !isProcessGone(app) {
+        _ = kill(app.processIdentifier, SIGTERM)
+    }
+    if waitForExit(apps, timeout: .seconds(3), observing: observing) { return }
+    for app in apps where !isProcessGone(app) { app.forceTerminate() }
+    if !waitForExit(apps, timeout: .seconds(5), observing: observing) {
+        fail("Desktop did not quit: \(describe(apps.filter { !isProcessGone($0) }))")
+    }
 }
 
 switch args[1] {
@@ -113,7 +144,9 @@ case "resolve":
     var stale = false
     let resolved = try URL(resolvingBookmarkData: saved, options: .withoutUI,
                            relativeTo: nil, bookmarkDataIsStale: &stale)
-    precondition(resolved.resolvingSymlinksInPath().path == app.path)
+    if resolved.resolvingSymlinksInPath().path != app.path {
+        fail("Dock bookmark resolved to \(resolved.path), expected \(app.path)")
+    }
 case "inspect":
     let running = NSRunningApplication.runningApplications(withBundleIdentifier: identifier).filter {
         !$0.isTerminated
@@ -131,7 +164,7 @@ case "handoff", "handoff-with-launch-error":
     // Emulate the published updater. Hold the helper's parent alive until the
     // old GUI quits, so early foreground registration is observable.
     guard let original = singleApplication("Before relaunch handoff") else {
-        fatalError("The original Desktop is missing")
+        fail("The original Desktop is missing")
     }
     let originalPID = original.processIdentifier
     let replacement = Process()
@@ -139,21 +172,37 @@ case "handoff", "handoff-with-launch-error":
     let ready = URL(fileURLWithPath: args[5]).appendingPathComponent("ready")
     replacement.arguments = ["--update-ready-directory", args[5]] + Array(args.dropFirst(6))
     replacement.standardOutput = FileHandle.nullDevice
+    var stderrHandle: FileHandle?
+    if let relaunchStderrPath {
+        FileManager.default.createFile(atPath: relaunchStderrPath, contents: nil)
+        guard let handle = FileHandle(forWritingAtPath: relaunchStderrPath) else {
+            fail("Could not open relaunch stderr log at \(relaunchStderrPath)")
+        }
+        replacement.standardError = handle
+        stderrHandle = handle
+    }
+    defer { try? stderrHandle?.close() }
     try replacement.run()
     for _ in 0..<200 {
-        precondition(replacement.isRunning)
+        if !replacement.isRunning {
+            fail("Relaunch helper exited early with status \(replacement.terminationStatus)")
+        }
         let current = singleApplication("Before relaunch acknowledgment")
-        precondition(current?.processIdentifier == originalPID,
-                     "Original Desktop PID \(originalPID) changed: \(describe([current].compactMap { $0 }))")
+        if current?.processIdentifier != originalPID {
+            fail("Original Desktop PID \(originalPID) changed: \(describe([current].compactMap { $0 }))")
+        }
         if FileManager.default.fileExists(atPath: ready.path) { break }
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
     }
-    precondition(FileManager.default.fileExists(atPath: ready.path), "Relaunch handoff timed out")
+    if !FileManager.default.fileExists(atPath: ready.path) {
+        fail("Relaunch handoff timed out")
+    }
     quit([original]) {
         let current = singleApplication("During relaunch handoff")
-        if let current, !original.isTerminated {
-            precondition(current.processIdentifier == originalPID,
-                         "Replacement registered before original PID \(originalPID) exited: \(describe([current]))")
+        if let current, !isProcessGone(original) {
+            if current.processIdentifier != originalPID {
+                fail("Replacement registered before original PID \(originalPID) exited: \(describe([current]))")
+            }
         }
     }
     if args[1] == "handoff-with-launch-error" {
@@ -168,13 +217,17 @@ case "running":
     print(waitForApplication(after: previous).processIdentifier)
 case "quit":
     quit(applications())
-    precondition(applications().isEmpty)
+    if !applications().isEmpty {
+        fail("Desktop did not finish quitting: \(describe(applications()))")
+    }
 case "remove":
     let guid = Int(args[4])!
     quit(applications())
-    precondition(applications().isEmpty, "The Dock fixture is still running")
+    if !applications().isEmpty {
+        fail("The Dock fixture is still running: \(describe(applications()))")
+    }
     writeTiles(tiles().filter { ($0["GUID"] as? Int) != guid })
     try reloadDock()
 default:
-    fatalError("Unknown Dock fixture operation")
+    fail("Unknown Dock fixture operation: \(args[1])")
 }

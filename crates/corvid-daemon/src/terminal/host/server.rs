@@ -164,16 +164,10 @@ async fn wait_pty_ready(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn wait_sigchld(enabled: bool) {
-    if !enabled {
-        std::future::pending::<()>().await;
-        return;
-    }
-    if compio::signal::unix::signal(nix::libc::SIGCHLD)
-        .await
-        .is_err()
-    {
-        std::future::pending::<()>().await;
+async fn wait_sigchld(watcher: Option<&mut corvid_async::signal::UnixSignalStream>) {
+    match watcher {
+        Some(watcher) => watcher.recv().await,
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -354,6 +348,8 @@ struct Host {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pty_watcher_failed: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    sigchld: Option<corvid_async::signal::UnixSignalStream>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     notify_peer: Option<std::os::unix::net::UnixStream>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     notify_armed: bool,
@@ -382,6 +378,8 @@ impl Host {
             .and_then(|fd| compio::runtime::fd::PollFd::new(fd).ok());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let pty_watcher_failed = pty_watcher.is_none() && session.pty_raw_fd().is_some();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let sigchld = corvid_async::signal::subscribe(corvid_async::signal::UnixSignal::Chld).ok();
         Ok(Self {
             id,
             host_dir: host_dir.to_path_buf(),
@@ -396,6 +394,8 @@ impl Host {
             pty_watcher,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             pty_watcher_failed,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            sigchld,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             notify_peer: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -417,6 +417,7 @@ impl Host {
             .try_clone_pty_fd()
             .and_then(|fd| compio::runtime::fd::PollFd::new(fd).ok());
         let pty_watcher_failed = pty_watcher.is_none() && session.pty_raw_fd().is_some();
+        let sigchld = corvid_async::signal::subscribe(corvid_async::signal::UnixSignal::Chld).ok();
         Self {
             id,
             host_dir: host_dir.to_path_buf(),
@@ -429,6 +430,7 @@ impl Host {
             idle_backoff: TICK,
             pty_watcher,
             pty_watcher_failed,
+            sigchld,
             notify_peer: None,
             notify_armed: false,
             retain: false,
@@ -543,10 +545,15 @@ impl Host {
                 let watch_pty = !self.migrating && self.exit.is_none();
                 let watch_sigchld = watch_pty && !self.session.pty_is_adopted();
                 let pty_watcher = watch_pty.then_some(self.pty_watcher.as_ref()).flatten();
+                let sigchld = if watch_sigchld {
+                    self.sigchld.as_mut()
+                } else {
+                    None
+                };
                 corvid_async::select! {
                     result = &mut accept => return result,
                     ready = wait_pty_ready(pty_watcher) => Wake::Pty(ready),
-                    () = wait_sigchld(watch_sigchld) => Wake::Signal,
+                    () = wait_sigchld(sigchld) => Wake::Signal,
                     () = wait_optional(delay) => Wake::Timer,
                 }
             };
@@ -629,6 +636,11 @@ impl Host {
                         let watch_pty = !self.migrating && self.exit.is_none();
                         let watch_sigchld = watch_pty && !self.session.pty_is_adopted();
                         let pty_watcher = watch_pty.then_some(self.pty_watcher.as_ref()).flatten();
+                        let sigchld = if watch_sigchld {
+                            self.sigchld.as_mut()
+                        } else {
+                            None
+                        };
                         corvid_async::select! {
                             result = &mut read => break result,
                             accepted = notify_listener.accept() => {
@@ -646,7 +658,7 @@ impl Host {
                                 continue;
                             }
                             ready = wait_pty_ready(pty_watcher) => Wake::Pty(ready),
-                            () = wait_sigchld(watch_sigchld) => Wake::Signal,
+                            () = wait_sigchld(sigchld) => Wake::Signal,
                             () = wait_optional(delay) => Wake::Timer,
                         }
                     };

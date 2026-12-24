@@ -51,6 +51,8 @@ jobs:
           python3 deploy/test_package.py
           python3 deploy/test_macos_package.py
           python3 deploy/test_release.py
+          python3 tests/platform/common/test_harness.py
+          python3 tools/test_code_health.py
       - name: Check installer shell syntax
         run: |
           for script in deploy/install.sh deploy/linux/*.sh deploy/macos/*.sh; do

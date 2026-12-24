@@ -160,6 +160,7 @@ impl DeckView {
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.section = section;
                             view.held.cancel();
+                            view.hover.clear();
                             view.set_page(0);
                             cx.notify();
                         }))

@@ -4,14 +4,15 @@ import argparse
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[3]
-if str(ROOT / "deploy") not in sys.path:
-    sys.path.insert(0, str(ROOT / "deploy"))
+for _path in (str(ROOT / "deploy"), str(ROOT / "tests/platform/common")):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
+from harness import fixture_directory, stop_process_tree
 from native_package import build, unpack
 from package import digest, write_json
 
@@ -78,9 +79,7 @@ def run_lifecycle(old_executable, new_executable, fixture, install_next):
         assert after.stdout == probe.stdout
         assert daemon.poll() is None
     finally:
-        if daemon.poll() is None:
-            daemon.terminate()
-        daemon.wait(timeout=10)
+        stop_process_tree(daemon, timeout=10)
     return sentinel
 
 
@@ -145,8 +144,7 @@ if __name__ == "__main__":
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--iscc", type=Path)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="corvid-native-test-") as directory:
-        fixture = Path(directory)
+    with fixture_directory(None, prefix="corvid-native-test-") as fixture:
         archive = previous_archive(args.archive, fixture)
         build(archive, fixture, args.iscc)
         previous, = fixture.glob("corvid-desktop-*-setup.exe")

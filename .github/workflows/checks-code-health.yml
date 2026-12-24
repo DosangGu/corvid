@@ -1,0 +1,224 @@
+name: Checks / Code Health
+
+on:
+  schedule:
+    # Mondays at 09:00 Asia/Seoul (00:00 UTC).
+    - cron: '0 0 * * 1'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Measurement scope (full includes cargo-llvm-cov coverage)
+        type: choice
+        options: [full, static]
+        default: full
+      git_window_days:
+        description: Git churn lookback window in days
+        type: string
+        default: '90'
+      compare_previous:
+        description: Compare against the latest successful Code Health artifact on main
+        type: boolean
+        default: true
+      update_issue:
+        description: Update the rolling Weekly Code Health Report issue (always true on schedule)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+concurrency:
+  group: checks-code-health-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  code-health:
+    name: Code health report
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/install-zig
+      - name: Install Linux build and Xvfb dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: build-essential ncurses-bin libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev libvulkan1 mesa-vulkan-drivers xvfb xauth protobuf-compiler fonts-dejavu-core fonts-noto-color-emoji
+      - name: Install Rust toolchain
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update
+          mode="${INPUT_MODE:-full}"
+          if [[ "$mode" == "full" ]]; then
+            rustup component add llvm-tools-preview
+          fi
+      - name: Restore code health tool binaries cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/corvid-health-tools
+          key: code-health-tools-linux-x64-deny-0.22.3-llvmcov-0.9.4
+      - name: Install verified cargo-deny and cargo-llvm-cov
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools_bin="${RUNNER_TEMP}/corvid-health-tools/bin"
+          mkdir -p "$tools_bin"
+
+          install_tar_bin() {
+            local name="$1"
+            local url="$2"
+            local expected_sha="$3"
+            local dest="${tools_bin}/${name}"
+            if [[ -x "$dest" ]]; then
+              echo "Using cached ${name}"
+              return 0
+            fi
+            local tmp
+            tmp="$(mktemp -d)"
+            local archive="${tmp}/${name}.tar.gz"
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --connect-timeout 15 --max-time 120 --retry 3 --output "$archive" "$url"
+            local actual_sha
+            actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
+            if [[ "$actual_sha" != "$expected_sha" ]]; then
+              echo "Checksum mismatch for ${name}: expected ${expected_sha}, got ${actual_sha}" >&2
+              rm -rf "$tmp"
+              exit 1
+            fi
+            tar -xzf "$archive" -C "$tmp"
+            local found
+            found="$(find "$tmp" -type f -name "$name" | head -n 1)"
+            if [[ -z "$found" ]]; then
+              echo "Binary ${name} not found inside archive" >&2
+              rm -rf "$tmp"
+              exit 1
+            fi
+            install -m 0755 "$found" "$dest"
+            rm -rf "$tmp"
+          }
+
+          install_tar_bin \
+            "cargo-deny" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz" \
+            "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+          install_tar_bin \
+            "cargo-llvm-cov" \
+            "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.4/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz" \
+            "bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267"
+
+          echo "$tools_bin" >> "$GITHUB_PATH"
+          "${tools_bin}/cargo-deny" --version
+          "${tools_bin}/cargo-llvm-cov" --version
+      - uses: ./.github/actions/rust-cache/restore
+        id: rust-cache
+        with:
+          target-path: &code-health-cache-paths |
+            target/debug
+            target/llvm-cov-target/debug
+          target-key: code-health-${{ inputs.mode || 'full' }}-linux-x64-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-code-health.yml') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: code-health-${{ inputs.mode || 'full' }}-linux-x64-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', '.github/workflows/checks-code-health.yml') }}-
+      - name: Download previous baseline report
+        if: github.event_name == 'schedule' || inputs.compare_previous == true
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline_dir="${RUNNER_TEMP}/baseline"
+          mkdir -p "$baseline_dir"
+          mapfile -t run_ids < <(
+            gh run list \
+              --repo "$GITHUB_REPOSITORY" \
+              --workflow checks-code-health.yml \
+              --branch main \
+              --status success \
+              --limit 5 \
+              --json databaseId \
+              --jq '.[].databaseId'
+          )
+          for rid in "${run_ids[@]}"; do
+            if [[ "$rid" == "$GITHUB_RUN_ID" ]]; then
+              continue
+            fi
+            if gh run download "$rid" --repo "$GITHUB_REPOSITORY" -n code-health-report -D "$baseline_dir" >/dev/null 2>&1; then
+              if [[ -f "${baseline_dir}/health.json" ]]; then
+                echo "Downloaded baseline health.json from run ${rid}"
+                break
+              fi
+            fi
+          done
+      - name: Collect code health metrics and render reports
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_WINDOW_DAYS: ${{ inputs.git_window_days }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.corvid-tests"
+          chmod 700 "$HOME/.corvid-tests"
+          mode="${INPUT_MODE:-full}"
+          window_days="${INPUT_WINDOW_DAYS:-90}"
+          args=(
+            --mode "$mode"
+            --git-window-days "$window_days"
+            --output-dir target/code-health
+            --summary-md "$GITHUB_STEP_SUMMARY"
+            --xvfb
+            --run-id "$GITHUB_RUN_ID"
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          )
+          if [[ -f "${RUNNER_TEMP}/baseline/health.json" ]]; then
+            args+=(--baseline "${RUNNER_TEMP}/baseline/health.json")
+          fi
+          TMPDIR="$HOME/.corvid-tests" python3 tools/code_health.py "${args[@]}"
+      - name: Upload code health report artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: code-health-report
+          retention-days: 90
+          if-no-files-found: warn
+          path: |
+            target/code-health/health.json
+            target/code-health/report.md
+            target/code-health/summary.md
+            target/code-health/raw/cov_summary.txt
+      - name: Update rolling Weekly Code Health Report issue
+        if: github.event_name == 'schedule' || inputs.update_issue == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/code_health.py update-issue \
+            --health-json target/code-health/health.json \
+            --summary-md target/code-health/summary.md \
+            --repo-slug "$GITHUB_REPOSITORY"
+      - name: Clean profile artifacts before cache save
+        if: success()
+        shell: bash
+        run: rm -f target/llvm-cov-target/*.profraw target/llvm-cov-target/*.profdata
+      - uses: ./.github/actions/rust-cache/save
+        if: success()
+        with:
+          target-path: *code-health-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: ${{ github.ref == 'refs/heads/main' }}
+          profile-dirs: target/debug target/llvm-cov-target/debug

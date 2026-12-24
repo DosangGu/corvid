@@ -125,7 +125,11 @@ pub struct CompioFrameWriter<W> {
 
 impl<W: AsyncWrite> CompioFrameWriter<W> {
     pub async fn start(mut writer: W, role: FrameRole) -> Result<Self, FrameError> {
-        writer.write_all(FRAME_PREAMBLE).await.0?;
+        writer
+            .write_all(FRAME_PREAMBLE)
+            .await
+            .0
+            .map_err(map_write_error)?;
         writer.flush().await?;
         Ok(Self { writer, role })
     }
@@ -148,10 +152,22 @@ impl<W: AsyncWrite> CompioFrameWriter<W> {
             let end = prefix.len() + payload.len();
             bytes[..prefix.len()].copy_from_slice(&prefix);
             bytes[prefix.len()..end].copy_from_slice(&payload);
-            self.writer.write_all(bytes.slice(..end)).await.0?;
+            self.writer
+                .write_all(bytes.slice(..end))
+                .await
+                .0
+                .map_err(map_write_error)?;
         } else {
-            self.writer.write_all(prefix).await.0?;
-            self.writer.write_all(payload).await.0?;
+            self.writer
+                .write_all(prefix)
+                .await
+                .0
+                .map_err(map_write_error)?;
+            self.writer
+                .write_all(payload)
+                .await
+                .0
+                .map_err(map_write_error)?;
         }
         self.writer.flush().await?;
         Ok(())
@@ -166,16 +182,28 @@ impl<W: AsyncWrite> CompioFrameWriter<W> {
 
         let length = frame_length(frame.ansi.len(), 5 + header_len)?;
         let prefix = frame_prefix(self.role, length, RENDER)?;
-        self.writer.write_all(prefix).await.0?;
+        self.writer
+            .write_all(prefix)
+            .await
+            .0
+            .map_err(map_write_error)?;
         self.writer
             .write_all((header_len as u32).to_be_bytes())
             .await
-            .0?;
+            .0
+            .map_err(map_write_error)?;
         self.writer
             .write_all(frame.header.encode_to_vec())
             .await
-            .0?;
-        self.writer.write_all(frame.ansi).await.0?;
+            .0
+            .map_err(map_write_error)?;
+        if !frame.ansi.is_empty() {
+            self.writer
+                .write_all(frame.ansi)
+                .await
+                .0
+                .map_err(map_write_error)?;
+        }
         self.writer.flush().await?;
         Ok(())
     }
@@ -184,7 +212,11 @@ impl<W: AsyncWrite> CompioFrameWriter<W> {
     /// (such as Windows duplex Named Pipes), then shut down the underlying writer.
     pub async fn end_of_stream(&mut self) -> Result<(), FrameError> {
         let prefix = frame_prefix(self.role, 1, END_OF_STREAM)?;
-        self.writer.write_all(prefix).await.0?;
+        self.writer
+            .write_all(prefix)
+            .await
+            .0
+            .map_err(map_write_error)?;
         self.writer.flush().await?;
         self.writer.shutdown().await?;
         Ok(())
@@ -198,4 +230,15 @@ impl<W: AsyncWrite> CompioFrameWriter<W> {
     pub fn into_inner(self) -> W {
         self.writer
     }
+}
+
+// Compio's Windows IOCP driver maps closed named-pipe write errors
+// (ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, ERROR_NO_DATA) to Ok(0),
+// which AsyncWriteExt::write_all converts into ErrorKind::WriteZero.
+fn map_write_error(error: std::io::Error) -> FrameError {
+    #[cfg(windows)]
+    if error.kind() == ErrorKind::WriteZero {
+        return FrameError::Io(std::io::Error::new(ErrorKind::BrokenPipe, error));
+    }
+    FrameError::Io(error)
 }
