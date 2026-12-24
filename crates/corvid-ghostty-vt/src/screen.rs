@@ -332,6 +332,23 @@ impl Row {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell(pub(crate) ffi::Cell);
 
+/// Compact summary of common cell metadata fetched in a single FFI call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellSummary {
+    /// The codepoint of the cell (0 if empty or bg-color-only).
+    pub codepoint: u32,
+    /// The content tag describing what kind of content is in the cell.
+    pub content_tag: CellContentTag,
+    /// The wide property of the cell.
+    pub wide: CellWide,
+    /// Whether the cell has non-default styling.
+    pub has_styling: bool,
+    /// The style ID for the cell (for use with style lookups).
+    pub style_id: style::Id,
+    /// Whether the cell has a hyperlink.
+    pub has_hyperlink: bool,
+}
+
 impl Cell {
     fn get<T>(&self, tag: ffi::CellData::Type) -> Result<T> {
         let mut value = MaybeUninit::<T>::zeroed();
@@ -340,6 +357,54 @@ impl Cell {
         from_result(result)?;
         // SAFETY: Value should be initialized after successful call.
         Ok(unsafe { value.assume_init() })
+    }
+
+    /// Fetch common cell metadata in a single FFI call.
+    pub fn summary(self) -> Result<CellSummary> {
+        let mut codepoint: u32 = 0;
+        let mut content_tag: ffi::CellContentTag::Type = ffi::CellContentTag::CODEPOINT;
+        let mut wide: ffi::CellWide::Type = ffi::CellWide::NARROW;
+        let mut has_styling = false;
+        let mut style_id: ffi::StyleId = 0;
+        let mut has_hyperlink = false;
+        let keys = [
+            ffi::CellData::CODEPOINT,
+            ffi::CellData::CONTENT_TAG,
+            ffi::CellData::WIDE,
+            ffi::CellData::HAS_STYLING,
+            ffi::CellData::STYLE_ID,
+            ffi::CellData::HAS_HYPERLINK,
+        ];
+        let mut values: [*mut std::os::raw::c_void; 6] = [
+            (&raw mut codepoint).cast(),
+            (&raw mut content_tag).cast(),
+            (&raw mut wide).cast(),
+            (&raw mut has_styling).cast(),
+            (&raw mut style_id).cast(),
+            (&raw mut has_hyperlink).cast(),
+        ];
+        let mut written: usize = 0;
+        let result = unsafe {
+            ffi::ghostty_cell_get_multi(
+                self.0,
+                keys.len(),
+                keys.as_ptr(),
+                values.as_mut_ptr(),
+                &raw mut written,
+            )
+        };
+        from_result(result)?;
+        if written != keys.len() {
+            return Err(Error::InvalidValue);
+        }
+        Ok(CellSummary {
+            codepoint,
+            content_tag: content_tag.try_into().map_err(|_| Error::InvalidValue)?,
+            wide: wide.try_into().map_err(|_| Error::InvalidValue)?,
+            has_styling,
+            style_id: style::Id(style_id),
+            has_hyperlink,
+        })
     }
 
     /// The codepoint of the cell (0 if empty or bg-color-only).

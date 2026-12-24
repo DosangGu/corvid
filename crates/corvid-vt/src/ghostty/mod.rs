@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use corvid_core::Viewport;
 use corvid_ghostty_vt::kitty::graphics::{ImageFormat, RustPngDecoder, set_png_decoder};
-use corvid_ghostty_vt::screen::{CellWide, Screen as ActiveScreen};
-use corvid_ghostty_vt::style::{Palette, RgbColor};
+use corvid_ghostty_vt::screen::{CellContentTag, CellWide, Screen as ActiveScreen};
+use corvid_ghostty_vt::style::{Id as StyleId, Palette, RgbColor, Style as RawStyle};
 use corvid_ghostty_vt::terminal::{
     ClipboardLocation, ClipboardWritePolicy, ColorScheme, CompressionActivity, CompressionMode,
     CompressionResult, DeviceAttributes, Event, Mode, Options, OscTerminator, Point,
     PointCoordinate, SemanticPromptKind, SemanticPromptPromptKind, Terminal, UnknownSequence,
 };
-use corvid_protocol::ansi_screen::{Cell as FrameCell, Hyperlink, Screen, Width};
+use corvid_protocol::ansi_screen::{Hyperlink, Screen, Style as FrameStyle};
 use corvid_protocol::wire::{
     MouseTrackingMode, PaletteOverride, ReportedDirectory, TerminalColors, TerminalHistory,
     TerminalImagePlacement, WheelEncoding,
@@ -42,7 +42,7 @@ use super::sgr::program_resume::{
 };
 use super::sgr::program_status::Programs;
 use super::sgr::shell_markers::{Osc633Action, ShellMarker, parse_osc633};
-use history::{HistoryBuilder, HistoryLine};
+use history::{HistoryBuilder, HistoryLineBuilder};
 use reply_filter::profile_reply;
 
 const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
@@ -900,49 +900,113 @@ impl Ghostty {
         let rows = u32::try_from(self.terminal.total_rows()?)?;
         let reserved_bytes = resolved_commands.len() * 32;
         let mut history = HistoryBuilder::new(columns, reserved_bytes);
-        let mut cells = Vec::with_capacity(usize::from(columns));
         let mut link_buf = Vec::new();
+        let mut codepoints = ['\0'; MAX_CELL_CODEPOINTS];
         for y in (0..rows).rev() {
-            cells.clear();
+            let track = needed_rows.contains_key(&y);
+            let mut line_builder = HistoryLineBuilder::new(usize::from(columns), track);
             let mut wrapped = false;
+            let mut row_has_hyperlink = false;
             let mut last_link: Option<Arc<Hyperlink>> = None;
+            let mut cached_style: Option<(StyleId, RawStyle, FrameStyle)> = None;
             for x in 0..columns {
                 let reference = self
                     .terminal
                     .grid_ref(Point::Screen(PointCoordinate { x, y }))?;
                 if x == 0 {
-                    wrapped = reference.row()?.is_wrapped()?;
+                    let row = reference.row()?;
+                    wrapped = row.is_wrapped()?;
+                    row_has_hyperlink = row.has_hyperlink()?;
                 }
                 let cell = reference.cell()?;
-                let hyperlink = if cell.has_hyperlink()? {
+                let summary = cell.summary()?;
+                if matches!(summary.wide, CellWide::SpacerTail | CellWide::SpacerHead) {
+                    line_builder.push_continuation();
+                    continue;
+                }
+                let has_cell_bg = matches!(
+                    summary.content_tag,
+                    CellContentTag::BgColorRgb | CellContentTag::BgColorPalette
+                );
+                let has_hyperlink = row_has_hyperlink && summary.has_hyperlink;
+                if summary.codepoint == 0 && !summary.has_styling && !has_cell_bg && !has_hyperlink
+                {
+                    last_link = None;
+                    line_builder.push_plain_empty();
+                    continue;
+                }
+                let hyperlink = if has_hyperlink {
                     read_hyperlink(&reference, &mut link_buf, &mut last_link)?
                 } else {
                     last_link = None;
                     None
                 };
-                let raw_style = reference.style()?;
-                let style = cell_style(cell, cell.content_tag()?, raw_style)?;
-                let width = match cell.wide()? {
-                    CellWide::Wide => Width::Wide,
-                    CellWide::SpacerTail | CellWide::SpacerHead => Width::Continuation,
-                    CellWide::Narrow => Width::Single,
-                };
-                let mut codepoints = ['\0'; MAX_CELL_CODEPOINTS];
-                let text = if raw_style.invisible || width == Width::Continuation {
-                    String::new()
+                let (style, invisible) = if !summary.has_styling {
+                    let style = if has_cell_bg {
+                        cell_style(cell, summary.content_tag, RawStyle::default())?
+                    } else {
+                        FrameStyle::default()
+                    };
+                    (style, false)
+                } else if let Some((cached_id, raw_style, frame_style)) = cached_style
+                    && cached_id == summary.style_id
+                {
+                    let style = if has_cell_bg {
+                        cell_style(cell, summary.content_tag, raw_style)?
+                    } else {
+                        frame_style
+                    };
+                    (style, raw_style.invisible)
                 } else {
-                    match reference.graphemes(&mut codepoints) {
-                        Ok(count) => codepoints[..count].iter().copied().collect(),
-                        Err(corvid_ghostty_vt::Error::OutOfSpace { .. }) => {
-                            char::from_u32(cell.codepoint()?).into_iter().collect()
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
+                    let raw_style = reference.style()?;
+                    let base_frame_style = cell_style(cell, CellContentTag::Codepoint, raw_style)?;
+                    cached_style = Some((summary.style_id, raw_style, base_frame_style));
+                    let style = if has_cell_bg {
+                        cell_style(cell, summary.content_tag, raw_style)?
+                    } else {
+                        base_frame_style
+                    };
+                    (style, raw_style.invisible)
                 };
-                cells.push(FrameCell::new(&text, width, style).with_hyperlink(hyperlink));
+                if invisible || has_cell_bg {
+                    line_builder.push_empty(style, hyperlink.as_ref());
+                    continue;
+                }
+                match summary.content_tag {
+                    CellContentTag::Codepoint => {
+                        if summary.codepoint == 0 {
+                            line_builder.push_empty(style, hyperlink.as_ref());
+                        } else if let Some(ch) = char::from_u32(summary.codepoint) {
+                            line_builder.push_char(style, hyperlink.as_ref(), ch);
+                        } else {
+                            line_builder.push_empty(style, hyperlink.as_ref());
+                        }
+                    }
+                    CellContentTag::CodepointGrapheme => {
+                        match reference.graphemes(&mut codepoints) {
+                            Ok(count) => {
+                                line_builder.push_chars(
+                                    style,
+                                    hyperlink.as_ref(),
+                                    &codepoints[..count],
+                                );
+                            }
+                            Err(corvid_ghostty_vt::Error::OutOfSpace { .. }) => {
+                                if let Some(ch) = char::from_u32(summary.codepoint) {
+                                    line_builder.push_char(style, hyperlink.as_ref(), ch);
+                                } else {
+                                    line_builder.push_empty(style, hyperlink.as_ref());
+                                }
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    CellContentTag::BgColorRgb | CellContentTag::BgColorPalette => {
+                        line_builder.push_empty(style, hyperlink.as_ref());
+                    }
+                }
             }
-            let track = needed_rows.contains_key(&y);
-            let (line, offsets) = HistoryLine::from_cells(&cells, wrapped, track);
+            let (line, offsets) = line_builder.finish(wrapped);
             if !history.push(line, wrapped) {
                 break;
             }
