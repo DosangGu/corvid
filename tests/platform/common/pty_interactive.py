@@ -377,7 +377,7 @@ def verify_tabs(command, directory):
         wait_for_child_size(second_log, "100x29")
         second.output.clear()
         second.send(b"\x1d2")
-        assert second.expect(rb"PID=(\d+) TICK=\d+ SIZE=\d+x\d+")[1] == second_pid
+        second.expect(rb"PID=" + re.escape(second_pid) + rb" TICK=\d+ SIZE=100x29")
         second.expect(re.escape(b"[2 Second"))
         second.send(b"\x1dd")
         second.wait(0)
