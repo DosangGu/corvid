@@ -30,7 +30,7 @@ struct Relaunch {
         config.arguments = arguments
         config.environment = ["TMPDIR": startup.deletingLastPathComponent().path]
 
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(10)
         var delay = Duration.milliseconds(200)
         while true {
             // Updates exchange Contents in place to preserve the Dock's bookmark.
@@ -74,8 +74,10 @@ struct Relaunch {
         let temp = ProcessInfo.processInfo.environment["TMPDIR"].map {
             URL(fileURLWithPath: $0, isDirectory: true)
         } ?? FileManager.default.temporaryDirectory
-        guard handoff.deletingLastPathComponent().standardizedFileURL.path == temp.standardizedFileURL.path,
-              handoff.lastPathComponent.hasPrefix("corvid-desktop-ready-") else {
+        guard handoff.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+            == temp.resolvingSymlinksInPath().standardizedFileURL.path,
+            handoff.lastPathComponent.hasPrefix("corvid-desktop-ready-")
+        else {
             throw RelaunchError("Invalid update handoff directory.")
         }
 
@@ -98,11 +100,13 @@ struct Relaunch {
             try await waitForWindows(running, startup: startup)
         } catch {
             // The old GUI can report errors only up to the handoff acknowledgment.
-            NSApplication.shared.setActivationPolicy(.accessory)
-            let alert = NSAlert()
-            alert.messageText = "Could not reopen Corvid after the update"
-            alert.informativeText = "\(error.localizedDescription) You can reopen \(app.path) in Finder."
-            alert.runModal()
+            if ProcessInfo.processInfo.environment["CORVID_RELAUNCH_NO_ALERT"] != "1" {
+                NSApplication.shared.setActivationPolicy(.accessory)
+                let alert = NSAlert()
+                alert.messageText = "Could not reopen Corvid after the update"
+                alert.informativeText = "\(error.localizedDescription) You can reopen \(app.path) in Finder."
+                alert.runModal()
+            }
             throw error
         }
     }
