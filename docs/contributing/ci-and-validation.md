@@ -8,9 +8,12 @@ and undefined names (`pyflakes3`), workspace version consistency, shared icons,
 package manifests, and installer shell syntax.
 
 PRs targeting `feature/**` run **Checks / Feature**, which detects changed
-components and runs the matching Linux and native (`macos-latest`,
-`windows-latest`) checks in a unified workflow, alongside **Checks / Advisories**
-when dependency manifests change.
+components and runs the matching Linux (`ubuntu-latest`) and Windows
+(`windows-latest`) checks in a unified workflow, alongside **Checks / Advisories**
+when dependency manifests change. macOS (`macos-latest`) is excluded from
+automatic `feature/**` PR runs to avoid hosted Apple Silicon runner assignment
+cancellations and remains available via `workflow_dispatch`; full macOS
+qualification runs on `main` and `release/**` PRs via **Checks / Release**.
 
 PRs targeting `main` (from any branch, including single-PR tasks and final
 `feature/<name>` → `main` PRs) or `release/**` run full release qualification
@@ -21,7 +24,7 @@ documentation-only PR to `main` or `release/**` runs **Checks / Basics**.
 | Workflow | Scope on a matching PR |
 | --- | --- |
 | **Checks / Basics** (`main`, `feature/**`, `release/**` PRs) | Whitespace, Rust formatting, Python syntax/`pyflakes3`, workspace version consistency, shared icons, manifest and packaging fixtures, and installer shell syntax. |
-| **Checks / Feature** (`feature/**` PRs) | Path-filtered Linux and native (`macos-latest`, `windows-latest`) checks across Core/daemon (`corvid-async`, `corvid-core`, `corvid-protocol`, `corvid-vt`, `corvid-daemon`, `corvid-update`, Compio-only protocol build, Tokio dependency graph), TUI (`corvid-client`, `corvid-tui` integration and `pty_interactive.py --tty-only`), Desktop (unit/IPC fixtures, `desktop_symbols`, standalone daemon attach, macOS/Windows native font checks (`windows_text`), macOS `control`, Windows `windows_daemon` and `terminal::session::direct` ConPTY), Agent Deck (`corvid-agent-deck-ui` including `--features platform-tests` clippy, `corvid-ai-agents`), Plugin Platform (`corvid-hub`, `corvid-extension-host`, `corvid-plugin-sdk`, `corvid-sandbox`), and automatic per-OS platform suites when `tests/platform/**` or `plugins/agent-deck/tests/platform/**` changes (also manually dispatchable via `workflow_dispatch` with `platform`/`suite`/`case`). |
+| **Checks / Feature** (`feature/**` PRs) | Path-filtered Linux (`ubuntu-latest`) and Windows (`windows-latest`) checks across Core/daemon (`corvid-async`, `corvid-core`, `corvid-protocol`, `corvid-vt`, `corvid-daemon`, `corvid-update`, Compio-only protocol build, Tokio dependency graph), TUI (`corvid-client`, `corvid-tui` integration and `pty_interactive.py --tty-only`), Desktop (unit/IPC fixtures, `desktop_symbols`, standalone daemon attach, Windows native font checks (`windows_text`), Windows `windows_daemon` and `terminal::session::direct` ConPTY), Agent Deck (`corvid-agent-deck-ui` including `--features platform-tests` clippy, `corvid-ai-agents`), Plugin Platform (`corvid-hub`, `corvid-extension-host`, `corvid-plugin-sdk`, `corvid-sandbox`), and automatic Linux/Windows platform suites when `tests/platform/**` or `plugins/agent-deck/tests/platform/**` changes. macOS (`macos-latest`) is manual-only via `workflow_dispatch` (`platform`/`suite`/`case`). |
 | **Checks / Advisories** (`main`, `feature/**`, `release/**` PRs) | RustSec vulnerability audit, license allowlist, crate source restrictions, and crate bans (`cargo-deny`) when dependency manifests, `Cargo.lock`, or `deny.toml` change (also runs daily on `main`). |
 | **Checks / Release** (`main`, `release/**` non-doc PRs) | Full five-target release builds, runtime/workspace tests and Clippy (including `corvid-agent-deck-ui --features platform-tests`), cross-platform Desktop platform suites (`desktop-lifecycle` and `desktop-direct` on Linux x64/ARM64, Windows x64, and macOS) reusing the built release binaries, Linux SSH/Agent Deck platform suites, Windows x64 Agent Deck platform suites (`deck-focus`, `deck-tray`, `deck-ui`), five-target packaged platform smoke tests, macOS DMG/Dock tests, Windows Setup tests, Alpine WSL 2 probe and Desktop/daemon upgrade lifecycle test on Windows x64, and Cargo source package verification. |
 
@@ -47,7 +50,7 @@ maintainer approval after Stage 1 source and security review. See
 If GitHub cancels a `macos-latest` job before assigning a runner, check the
 job annotation for limited Apple Silicon capacity. **Retry macOS runner
 assignment** retries one confirmed pre-assignment cancellation in a first
-attempt of **Checks / Feature**, **Checks / Release**, or
+attempt of **Checks / Feature** (manual macOS dispatches), **Checks / Release**, or
 **Publish Corvid Release** from this repository. If multiple jobs lost their
 runner or the retry also loses its runner, use the job links to select which work to resume. Once the
 workflow attempt has completed, set `JOB_ID` to the number at the end of the
@@ -184,9 +187,10 @@ and pinning the Deck. The hosted ARM64 runner did not expose the Deck tray windo
   and keyboard input, including with two Desktop processes. Use a dedicated
   GUI session for these tests.
 
-In GitHub Actions, platform tests run automatically on matching PRs via
-**Checks / Feature** (`feature/**` branches) and **Checks / Release** (`main` and
-`release/**` branches), and can also be triggered on demand via
+In GitHub Actions, Linux and Windows platform tests run automatically on
+matching `feature/**` PRs via **Checks / Feature**, and full cross-platform
+suites run on `main` and `release/**` PRs via **Checks / Release**. Any
+platform (including macOS) can also be triggered on demand via
 **Checks / Feature** (`workflow_dispatch` with `platform`, `suite`, and `case`
 inputs). Failures report the scenario in the job log and save available
 screenshots and process logs under `target/platform-tests/`.
