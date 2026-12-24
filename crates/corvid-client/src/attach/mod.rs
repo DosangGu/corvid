@@ -120,7 +120,7 @@ pub fn check_tty() -> Result<()> {
 pub async fn attach(runtime: &Path, options: AttachOptions) -> Result<u32> {
     run_compio({
         let runtime = runtime.to_owned();
-        move || async move { attach_terminal(&runtime, options).await }
+        move || async move { Box::pin(attach_terminal(&runtime, options)).await }
     })
     .await
 }

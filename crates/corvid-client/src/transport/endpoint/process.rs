@@ -127,9 +127,9 @@ pub(super) async fn output(
         stderr_done = true;
         result
     };
-    let result = timeout_at(deadline, async {
+    let result = Box::pin(timeout_at(deadline, async {
         corvid_async::join!(child.status(), receive_stdout, receive_stderr, send)
-    })
+    }))
     .await;
     let (status, received, diagnostic, sent) = result.with_context(|| {
         let status = child.try_status();
@@ -169,7 +169,7 @@ async fn read_bounded(mut pipe: ReadPipe, limit: usize) -> Result<Vec<u8>, Frame
 
 pub(super) async fn drain_diagnostic(mut pipe: ReadPipe) -> Vec<u8> {
     let mut tail = Vec::with_capacity(super::MAX_DIAGNOSTIC);
-    let mut scratch = [0; 1024];
+    let mut scratch = vec![0u8; 1024];
     loop {
         let compio::BufResult(result, data) = pipe.read(scratch).await;
         scratch = data;

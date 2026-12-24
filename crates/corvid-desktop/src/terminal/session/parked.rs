@@ -103,14 +103,14 @@ impl ParkedConnections {
             .await
             .ok()?;
         let (_, endpoint, mut link) = result.await.ok()??;
-        let alive = timeout(Duration::from_millis(750), async {
+        let alive = Box::pin(timeout(Duration::from_millis(750), async {
             let id = link
                 .send(Body::Ping(corvid_protocol::wire::Ping {}))
                 .await?;
             let frame = link.receive().await?;
             let (reply_id, body) = envelope(&link, frame)?;
             Ok::<_, anyhow::Error>(reply_id == Some(id) && matches!(body, Body::Pong(_)))
-        })
+        }))
         .await;
         matches!(alive, Ok(Ok(true))).then_some((endpoint, link))
     }

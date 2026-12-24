@@ -43,7 +43,7 @@ pub(crate) async fn transfer(
     };
     let outcome = timeout(
         SNAPSHOT_TIMEOUT,
-        stream.start(sequence, entities, watch, workspaces),
+        Box::pin(stream.start(sequence, entities, watch, workspaces)),
     )
     .await?;
     if let Err(error) = &outcome
