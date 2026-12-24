@@ -20,6 +20,7 @@ pub(crate) use launch::{Launch, LaunchScope, RetainedTerminal};
 pub use pty::TerminalPty;
 pub use screen::TerminalScreen;
 pub(crate) use ui::keys::{InputMode, Keymap, TabCommand};
+pub(crate) use ui::navigation::Mouse;
 pub(crate) use ui::status::TuiViewport;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

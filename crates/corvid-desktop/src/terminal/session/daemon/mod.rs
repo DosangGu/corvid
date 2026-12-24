@@ -1134,17 +1134,7 @@ impl Client<'_> {
             .front()
             .is_some_and(|(expected, _)| id.as_ref() == Some(expected))
         {
-            self.pending_tab_reorders.pop_front();
-            match body {
-                Body::TabReordered(_) => {}
-                Body::Error(error) => {
-                    let message = crate::error_format::format_protocol_fault(
-                        &ProtocolFault::from_wire(&error),
-                    );
-                    self.shared.update_ui(move |ui| ui.message = message);
-                }
-                _ => bail!("unexpected tab reorder reply"),
-            }
+            self.receive_tab_reorder_reply(body)?;
             return Ok(None);
         }
         if self
@@ -1152,298 +1142,383 @@ impl Client<'_> {
             .as_ref()
             .is_some_and(|history| id.as_deref() == Some(&history.id))
         {
-            let pending = self.history.take().expect("matching history request");
-            // A quick down/up gesture or explicit shortcut can follow an in-flight read.
-            self.next_history = Instant::now() + corvid_protocol::TERMINAL_HISTORY_INTERVAL;
-            let result = match body {
-                Body::TerminalHistory(history) if self.is_compatible_revision(pending.revision) => {
-                    validate_history(&history)?;
-                    Ok(history)
-                }
-                Body::TerminalHistory(_) => {
-                    Err("The terminal view changed. Open history again.".into())
-                }
-                Body::Error(error) => Err(crate::error_format::format_protocol_fault(
-                    &ProtocolFault::from_wire(&error),
-                )),
-                _ => bail!("unexpected terminal history reply"),
-            };
-            let _ = pending.reply.send(result);
+            self.receive_history_reply(body)?;
             return Ok(None);
         }
         match body {
-            Body::ClipboardWrite(clipboard) => {
-                if clipboard.route_token.as_ref() == Some(&self.route) && self.pending.is_none() {
-                    self.flush_deferred_view_publish();
-                    self.shared.publish_clipboard(clipboard.text);
-                }
-            }
-            Body::TerminalNotification(notification) => {
-                if notification.route_token.as_ref() == Some(&self.route) && self.pending.is_none()
-                {
-                    self.flush_deferred_view_publish();
-                    self.shared.publish_notification(notification);
-                }
-            }
-            Body::TerminalImage(image) => {
-                self.shared.ingest_terminal_image(image);
-            }
-            Body::TerminalDndRequest(request) => {
-                if self.pending.is_none() {
-                    self.flush_deferred_view_publish();
-                    self.shared.publish_dnd_request(request);
-                }
-            }
-            Body::ViewRenamed(_) => {
-                let pending = self.pending.take().context("unexpected rename result")?;
-                ensure!(
-                    id.as_deref() == Some(&pending.id) && matches!(pending.kind, Operation::Rename),
-                    "rename result targets another request"
-                );
-                self.shared
-                    .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
-            }
-            Body::ViewChanged(view) => {
-                let route = view.route_token.context("view update has no route")?;
-                let selection = view.selection.context("view update has no selection")?;
-                validate_selection(&selection)?;
-                ensure!(
-                    view.view_revision == route.view_revision
-                        && valid_route(&route)
-                        && route.writer_lease_generation > 0
-                        && self.route.client_id == route.client_id
-                        && self.route.connection_generation == route.connection_generation
-                        && (route == self.route
-                            || self.route.view_revision.checked_add(1)
-                                == Some(route.view_revision)),
-                    "invalid daemon view update"
-                );
-                let switched_pane =
-                    selection != self.selected || route.terminal_id != self.route.terminal_id;
-                let matches_pending_resize = |pending: &Pending| {
-                    id.as_deref() == Some(&pending.id)
-                        || (!switched_pane
-                            && id.is_none()
-                            && matches!(pending.kind, Operation::Resize { .. }))
-                };
-                let pending_kind = self
-                    .pending
-                    .as_ref()
-                    .filter(|pending| matches_pending_resize(pending))
-                    .map(|pending| matches!(pending.kind, Operation::Resize { .. }));
-                let pending_resize_cell_size = self.pending.as_ref().and_then(|pending| {
-                    matches_pending_resize(pending)
-                        .then_some(match pending.kind {
-                            Operation::Resize {
-                                requested_cell_size,
-                            } => Some(requested_cell_size),
-                            _ => None,
-                        })
-                        .flatten()
-                });
-                let pending = pending_kind.is_some();
-                let was_resize = pending_kind == Some(true);
-                if pending {
-                    self.pending = None;
-                }
-                if route != self.route {
-                    let grid = Grid::read(view.viewport.context("view update has no viewport")?)?;
-                    if pending_resize_cell_size == Some(true) && grid.cell_width_px == 0 {
-                        self.cell_size_supported = false;
-                    }
-                    self.grid = grid;
-                    self.parser = Decoder::new(grid.rows, grid.cols);
-                    self.route = route;
-                    self.selected = selection;
-                    self.applied = None;
-                    let finish_plugin_focus = pending
-                        || self
-                            .deferred_view_publish
-                            .take()
-                            .is_some_and(|deferred| deferred.finish_plugin_focus);
-                    if switched_pane {
-                        self.resize_base_revision = self.route.view_revision;
-                        self.clear_pending_resize_input();
-                        if self.queued_change.take().is_some() {
-                            self.shared.clear_pending_select_input();
-                        }
-                        self.deferred_view_publish = Some(DeferredViewPublish {
-                            deadline: Instant::now() + VIEW_CHANGE_RENDER_WAIT,
-                            finish_plugin_focus,
-                        });
-                    } else if was_resize {
-                        self.publish_resize_revision();
-                        if finish_plugin_focus && !self.has_user_view_change() {
-                            self.finish_plugin_focus(true);
-                        }
-                        self.drain_queued_change().await?;
-                    } else {
-                        self.resize_base_revision = self.route.view_revision;
-                        self.publish_view();
-                        if finish_plugin_focus && !self.has_user_view_change() {
-                            self.finish_plugin_focus(true);
-                        }
-                    }
-                } else if pending {
-                    if was_resize {
-                        self.drain_queued_change().await?;
-                        if self.pending.is_none() {
-                            self.shared
-                                .update_ui_releasing(self.view_change.take(), |ui| {
-                                    ui.changing = false;
-                                });
-                            self.finish_plugin_focus(true);
-                            self.flush_pending_resize_input().await?;
-                        }
-                    } else if let Some(deferred) = &mut self.deferred_view_publish {
-                        deferred.finish_plugin_focus = true;
-                    } else {
-                        self.shared
-                            .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
-                        self.finish_plugin_focus(true);
-                        self.flush_pending_select_input().await?;
-                    }
-                }
-            }
+            Body::ClipboardWrite(clipboard) => self.receive_clipboard(clipboard),
+            Body::TerminalNotification(notification) => self.receive_notification(notification),
+            Body::TerminalImage(image) => self.shared.ingest_terminal_image(image),
+            Body::TerminalDndRequest(request) => self.receive_dnd_request(request),
+            Body::ViewRenamed(_) => self.receive_view_renamed(id.as_deref())?,
+            Body::ViewChanged(view) => self.receive_view_changed(id.as_deref(), view).await?,
             Body::Pong(_) => {
                 if id.is_some() && id == self.preview_tab_req {
                     self.preview_tab_req = None;
                 }
             }
-            Body::Error(error) => {
-                if id.is_some() && id == self.preview_tab_req {
-                    self.preview_tab_req = None;
-                    return Ok(None);
-                }
-                let matched = self
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| id.as_deref() == Some(&pending.id));
-                if matched {
-                    self.pending = None;
-                }
-                let fault = ProtocolFault::from_wire(&error);
-                let message = crate::error_format::format_protocol_fault(&fault);
-                if matched {
-                    self.finish_plugin_focus(false);
-                }
-                if self.deferred_view_publish.is_some() {
-                    self.flush_deferred_view_publish();
-                }
-                if matched {
-                    self.clear_pending_resize_input();
-                    self.queued_change = None;
-                    self.shared.clear_pending_select_input();
-                }
-                let release = matched.then(|| self.view_change.take()).flatten();
-                self.shared.update_ui_releasing(release, move |ui| {
-                    if matched {
-                        ui.changing = false;
-                    }
-                    ui.message = message;
-                });
-            }
+            Body::Error(error) => self.receive_error(id, error),
             Body::TerminalExited(exit) if exit.terminal_id == self.route.terminal_id => {
-                self.shared.update_ui(move |ui| {
-                    ui.closed_view = true;
-                    ui.selected = None;
-                    ui.terminal_id = None;
-                    ui.inventory = None;
-                    ui.inventory_ready = false;
-                });
-                return Ok(Some(format!("Shell exited ({}).", exit.exit_code)));
+                return Ok(Some(self.receive_terminal_exited(exit)));
             }
             Body::WorkspaceClientsDisconnected(reply) => {
-                let pending = self
-                    .pending
-                    .take()
-                    .context("unexpected disconnect result")?;
-                ensure!(
-                    id.as_deref() == Some(&pending.id)
-                        && matches!(pending.kind, Operation::DisconnectOthers),
-                    "disconnect result targets another request"
-                );
-                self.shared
-                    .update_ui_releasing(self.view_change.take(), move |ui| {
-                        ui.changing = false;
-                        ui.message = match reply.client_count {
-                            0 => "No other clients in this session.".into(),
-                            1 => "Disconnected one other client.".into(),
-                            count => format!("Disconnected {count} other clients."),
-                        };
-                    });
+                self.receive_clients_disconnected(id.as_deref(), reply)?;
             }
             Body::TerminalRestarted(reply) => {
-                let pending = self
-                    .pending
-                    .take()
-                    .context("unexpected terminal restart result")?;
-                let Operation::RestartTerminal(location) = pending.kind else {
-                    bail!("terminal restart result targets another request");
-                };
-                ensure!(
-                    id.as_deref() == Some(&pending.id),
-                    "terminal restart result targets another request"
-                );
-                let is_active = location == self.selected;
-                let pane_id = location.pane_id.clone();
-                if self
-                    .deferred_view_publish
-                    .take()
-                    .is_some_and(|deferred| deferred.finish_plugin_focus)
-                {
-                    self.finish_plugin_focus(false);
-                }
-                self.shared.evict_panes(std::slice::from_ref(&pane_id));
-                let terminal_id = reply.terminal_id;
-                if is_active {
-                    if let Some(route) = reply.route_token
-                        && route.terminal_id == terminal_id
-                    {
-                        self.route = route;
-                        self.resize_base_revision = self.route.view_revision;
-                    }
-                    self.applied = None;
-                    self.parser = Decoder::new(self.grid.rows, self.grid.cols);
-                }
-                let active_revision = self.route.view_revision;
-                self.shared
-                    .publish_view_releasing(self.view_change.take(), move |state| {
-                        let ui = Arc::make_mut(&mut state.ui);
-                        ui.changing = false;
-                        if is_active {
-                            ui.terminal_id = Some(terminal_id);
-                            state.revision = active_revision;
-                        }
-                        ui.message.clear();
-                        Arc::make_mut(&mut state.pane_images).remove(&pane_id);
-                    });
-                if is_active {
-                    let _ = self
-                        .link
-                        .send(Body::RedrawView(corvid_protocol::wire::RedrawView {
-                            view_revision: Some(self.route.view_revision),
-                        }))
-                        .await;
-                }
+                self.receive_terminal_restarted(id.as_deref(), reply)
+                    .await?;
             }
-            Body::Detach(_) => {
-                if self.pending.as_ref().is_some_and(|pending| {
-                    id.as_deref() == Some(&pending.id) && matches!(pending.kind, Operation::Close)
-                }) {
-                    self.shared.update_ui(|ui| {
-                        ui.closed_view = true;
-                        ui.inventory = None;
-                        ui.inventory_ready = false;
-                        ui.selected = None;
-                    });
-                    return Ok(Some("View closed.".into()));
-                }
-                return Ok(Some("Detached from Corvid.".into()));
-            }
+            Body::Detach(_) => return Ok(Some(self.receive_detach(id.as_deref()))),
             _ => bail!("unexpected interactive daemon reply"),
         }
         Ok(None)
+    }
+
+    fn receive_tab_reorder_reply(&mut self, body: Body) -> Result<()> {
+        self.pending_tab_reorders.pop_front();
+        match body {
+            Body::TabReordered(_) => Ok(()),
+            Body::Error(error) => {
+                let message =
+                    crate::error_format::format_protocol_fault(&ProtocolFault::from_wire(&error));
+                self.shared.update_ui(move |ui| ui.message = message);
+                Ok(())
+            }
+            _ => bail!("unexpected tab reorder reply"),
+        }
+    }
+
+    fn receive_history_reply(&mut self, body: Body) -> Result<()> {
+        let pending = self.history.take().expect("matching history request");
+        // A quick down/up gesture or explicit shortcut can follow an in-flight read.
+        self.next_history = Instant::now() + corvid_protocol::TERMINAL_HISTORY_INTERVAL;
+        let result = match body {
+            Body::TerminalHistory(history) if self.is_compatible_revision(pending.revision) => {
+                validate_history(&history)?;
+                Ok(history)
+            }
+            Body::TerminalHistory(_) => {
+                Err("The terminal view changed. Open history again.".into())
+            }
+            Body::Error(error) => Err(crate::error_format::format_protocol_fault(
+                &ProtocolFault::from_wire(&error),
+            )),
+            _ => bail!("unexpected terminal history reply"),
+        };
+        let _ = pending.reply.send(result);
+        Ok(())
+    }
+
+    fn receive_clipboard(&mut self, clipboard: corvid_protocol::wire::ClipboardWrite) {
+        if clipboard.route_token.as_ref() == Some(&self.route) && self.pending.is_none() {
+            self.flush_deferred_view_publish();
+            self.shared.publish_clipboard(clipboard.text);
+        }
+    }
+
+    fn receive_notification(&mut self, notification: corvid_protocol::wire::TerminalNotification) {
+        if notification.route_token.as_ref() == Some(&self.route) && self.pending.is_none() {
+            self.flush_deferred_view_publish();
+            self.shared.publish_notification(notification);
+        }
+    }
+
+    fn receive_dnd_request(&mut self, request: corvid_protocol::wire::TerminalDndRequest) {
+        if self.pending.is_none() {
+            self.flush_deferred_view_publish();
+            self.shared.publish_dnd_request(request);
+        }
+    }
+
+    fn receive_view_renamed(&mut self, id: Option<&str>) -> Result<()> {
+        let pending = self.pending.take().context("unexpected rename result")?;
+        ensure!(
+            id == Some(&pending.id) && matches!(pending.kind, Operation::Rename),
+            "rename result targets another request"
+        );
+        self.shared
+            .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
+        Ok(())
+    }
+
+    async fn receive_view_changed(
+        &mut self,
+        id: Option<&str>,
+        view: corvid_protocol::wire::ViewChanged,
+    ) -> Result<()> {
+        let route = view.route_token.context("view update has no route")?;
+        let selection = view.selection.context("view update has no selection")?;
+        validate_selection(&selection)?;
+        ensure!(
+            view.view_revision == route.view_revision
+                && valid_route(&route)
+                && route.writer_lease_generation > 0
+                && self.route.client_id == route.client_id
+                && self.route.connection_generation == route.connection_generation
+                && (route == self.route
+                    || self.route.view_revision.checked_add(1) == Some(route.view_revision)),
+            "invalid daemon view update"
+        );
+        let switched_pane =
+            selection != self.selected || route.terminal_id != self.route.terminal_id;
+        let matches_pending_resize = |pending: &Pending| {
+            id == Some(&pending.id)
+                || (!switched_pane
+                    && id.is_none()
+                    && matches!(pending.kind, Operation::Resize { .. }))
+        };
+        let pending_kind = self
+            .pending
+            .as_ref()
+            .filter(|pending| matches_pending_resize(pending))
+            .map(|pending| matches!(pending.kind, Operation::Resize { .. }));
+        let pending_resize_cell_size = self.pending.as_ref().and_then(|pending| {
+            matches_pending_resize(pending)
+                .then_some(match pending.kind {
+                    Operation::Resize {
+                        requested_cell_size,
+                    } => Some(requested_cell_size),
+                    _ => None,
+                })
+                .flatten()
+        });
+        let pending = pending_kind.is_some();
+        let was_resize = pending_kind == Some(true);
+        if pending {
+            self.pending = None;
+        }
+        if route != self.route {
+            self.apply_new_route(
+                route,
+                selection,
+                view.viewport.context("view update has no viewport")?,
+                switched_pane,
+                pending,
+                was_resize,
+                pending_resize_cell_size,
+            )
+            .await?;
+        } else if pending {
+            self.finish_same_route_pending(was_resize).await?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_new_route(
+        &mut self,
+        route: RouteToken,
+        selection: ViewSelection,
+        viewport: corvid_protocol::wire::Viewport,
+        switched_pane: bool,
+        pending: bool,
+        was_resize: bool,
+        pending_resize_cell_size: Option<bool>,
+    ) -> Result<()> {
+        let grid = Grid::read(viewport)?;
+        if pending_resize_cell_size == Some(true) && grid.cell_width_px == 0 {
+            self.cell_size_supported = false;
+        }
+        self.grid = grid;
+        self.parser = Decoder::new(grid.rows, grid.cols);
+        self.route = route;
+        self.selected = selection;
+        self.applied = None;
+        let finish_plugin_focus = pending
+            || self
+                .deferred_view_publish
+                .take()
+                .is_some_and(|deferred| deferred.finish_plugin_focus);
+        if switched_pane {
+            self.resize_base_revision = self.route.view_revision;
+            self.clear_pending_resize_input();
+            if self.queued_change.take().is_some() {
+                self.shared.clear_pending_select_input();
+            }
+            self.deferred_view_publish = Some(DeferredViewPublish {
+                deadline: Instant::now() + VIEW_CHANGE_RENDER_WAIT,
+                finish_plugin_focus,
+            });
+        } else if was_resize {
+            self.publish_resize_revision();
+            if finish_plugin_focus && !self.has_user_view_change() {
+                self.finish_plugin_focus(true);
+            }
+            self.drain_queued_change().await?;
+        } else {
+            self.resize_base_revision = self.route.view_revision;
+            self.publish_view();
+            if finish_plugin_focus && !self.has_user_view_change() {
+                self.finish_plugin_focus(true);
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish_same_route_pending(&mut self, was_resize: bool) -> Result<()> {
+        if was_resize {
+            self.drain_queued_change().await?;
+            if self.pending.is_none() {
+                self.shared
+                    .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
+                self.finish_plugin_focus(true);
+                self.flush_pending_resize_input().await?;
+            }
+        } else if let Some(deferred) = &mut self.deferred_view_publish {
+            deferred.finish_plugin_focus = true;
+        } else {
+            self.shared
+                .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
+            self.finish_plugin_focus(true);
+            self.flush_pending_select_input().await?;
+        }
+        Ok(())
+    }
+
+    fn receive_error(&mut self, id: Option<String>, error: corvid_protocol::wire::RpcError) {
+        if id.is_some() && id == self.preview_tab_req {
+            self.preview_tab_req = None;
+            return;
+        }
+        let matched = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| id.as_deref() == Some(&pending.id));
+        if matched {
+            self.pending = None;
+        }
+        let fault = ProtocolFault::from_wire(&error);
+        let message = crate::error_format::format_protocol_fault(&fault);
+        if matched {
+            self.finish_plugin_focus(false);
+        }
+        if self.deferred_view_publish.is_some() {
+            self.flush_deferred_view_publish();
+        }
+        if matched {
+            self.clear_pending_resize_input();
+            self.queued_change = None;
+            self.shared.clear_pending_select_input();
+        }
+        let release = matched.then(|| self.view_change.take()).flatten();
+        self.shared.update_ui_releasing(release, move |ui| {
+            if matched {
+                ui.changing = false;
+            }
+            ui.message = message;
+        });
+    }
+
+    fn receive_terminal_exited(&mut self, exit: corvid_protocol::wire::TerminalExited) -> String {
+        self.shared.update_ui(move |ui| {
+            ui.closed_view = true;
+            ui.selected = None;
+            ui.terminal_id = None;
+            ui.inventory = None;
+            ui.inventory_ready = false;
+        });
+        format!("Shell exited ({}).", exit.exit_code)
+    }
+
+    fn receive_clients_disconnected(
+        &mut self,
+        id: Option<&str>,
+        reply: corvid_protocol::wire::WorkspaceClientsDisconnected,
+    ) -> Result<()> {
+        let pending = self
+            .pending
+            .take()
+            .context("unexpected disconnect result")?;
+        ensure!(
+            id == Some(&pending.id) && matches!(pending.kind, Operation::DisconnectOthers),
+            "disconnect result targets another request"
+        );
+        self.shared
+            .update_ui_releasing(self.view_change.take(), move |ui| {
+                ui.changing = false;
+                ui.message = match reply.client_count {
+                    0 => "No other clients in this session.".into(),
+                    1 => "Disconnected one other client.".into(),
+                    count => format!("Disconnected {count} other clients."),
+                };
+            });
+        Ok(())
+    }
+
+    async fn receive_terminal_restarted(
+        &mut self,
+        id: Option<&str>,
+        reply: corvid_protocol::wire::TerminalRestarted,
+    ) -> Result<()> {
+        let pending = self
+            .pending
+            .take()
+            .context("unexpected terminal restart result")?;
+        let Operation::RestartTerminal(location) = pending.kind else {
+            bail!("terminal restart result targets another request");
+        };
+        ensure!(
+            id == Some(&pending.id),
+            "terminal restart result targets another request"
+        );
+        let is_active = location == self.selected;
+        let pane_id = location.pane_id.clone();
+        if self
+            .deferred_view_publish
+            .take()
+            .is_some_and(|deferred| deferred.finish_plugin_focus)
+        {
+            self.finish_plugin_focus(false);
+        }
+        self.shared.evict_panes(std::slice::from_ref(&pane_id));
+        let terminal_id = reply.terminal_id;
+        if is_active {
+            if let Some(route) = reply.route_token
+                && route.terminal_id == terminal_id
+            {
+                self.route = route;
+                self.resize_base_revision = self.route.view_revision;
+            }
+            self.applied = None;
+            self.parser = Decoder::new(self.grid.rows, self.grid.cols);
+        }
+        let active_revision = self.route.view_revision;
+        self.shared
+            .publish_view_releasing(self.view_change.take(), move |state| {
+                let ui = Arc::make_mut(&mut state.ui);
+                ui.changing = false;
+                if is_active {
+                    ui.terminal_id = Some(terminal_id);
+                    state.revision = active_revision;
+                }
+                ui.message.clear();
+                Arc::make_mut(&mut state.pane_images).remove(&pane_id);
+            });
+        if is_active {
+            let _ = self
+                .link
+                .send(Body::RedrawView(corvid_protocol::wire::RedrawView {
+                    view_revision: Some(self.route.view_revision),
+                }))
+                .await;
+        }
+        Ok(())
+    }
+
+    fn receive_detach(&mut self, id: Option<&str>) -> String {
+        if self.pending.as_ref().is_some_and(|pending| {
+            id == Some(&pending.id) && matches!(pending.kind, Operation::Close)
+        }) {
+            self.shared.update_ui(|ui| {
+                ui.closed_view = true;
+                ui.inventory = None;
+                ui.inventory_ready = false;
+                ui.selected = None;
+            });
+            "View closed.".into()
+        } else {
+            "Detached from Corvid.".into()
+        }
     }
 
     async fn render(&mut self, frame: RenderFrame) -> Result<()> {

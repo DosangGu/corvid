@@ -19,111 +19,20 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let key = &event.keystroke;
-        let leader = key.modifiers == gpui::Modifiers::control() && key.key == "]";
+        let is_leader = key.modifiers == gpui::Modifiers::control() && key.key == "]";
         if self.navigation.is_none() && !self.leader {
-            if leader {
-                cx.stop_propagation();
-                if !event.is_held {
-                    if self
-                        .terminal
-                        .as_ref()
-                        .is_some_and(|terminal| terminal.read(cx).has_marked_text())
-                    {
-                        shortcuts::complete_ime_composition(window, cx);
-                    }
-                    self.set_leader(true, cx);
-                    cx.notify();
-                }
+            if is_leader {
+                self.activate_leader(event.is_held, window, cx);
             }
             return;
         }
-        if !self.leader
-            && let Some(Overlay::Commands { input, .. }) = &self.navigation
-        {
-            if input.read(cx).is_composing() {
-                return;
-            }
-            let no_cmd_mods =
-                !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform;
-            match shortcuts::key(key) {
-                "escape" if no_cmd_mods => {
-                    cx.stop_propagation();
-                    self.dismiss_overlay(window, cx);
-                }
-                "up" if no_cmd_mods => {
-                    cx.stop_propagation();
-                    let (query_text, recent_count) =
-                        if let Some(Overlay::Commands { query, .. }) = &self.navigation {
-                            let items = self.commands(query, cx);
-                            let recent_count = items
-                                .iter()
-                                .take_while(|entry| entry.matched.recent)
-                                .count();
-                            (query.clone(), recent_count)
-                        } else {
-                            (String::new(), 0)
-                        };
-                    if let Some(Overlay::Commands { index, scroll, .. }) = &mut self.navigation {
-                        *index = index.saturating_sub(1);
-                        if *index == 0 {
-                            scroll.scroll_to_top_of_item(0);
-                        } else {
-                            scroll.scroll_to_item(super::palette::command_row_dom_index(
-                                *index,
-                                &query_text,
-                                recent_count,
-                            ));
-                        }
-                    }
-                    cx.notify();
-                }
-                "down" if no_cmd_mods => {
-                    cx.stop_propagation();
-                    let (query_text, len, recent_count) =
-                        if let Some(Overlay::Commands { query, .. }) = &self.navigation {
-                            let items = self.commands(query, cx);
-                            let recent_count = items
-                                .iter()
-                                .take_while(|entry| entry.matched.recent)
-                                .count();
-                            (query.clone(), items.len(), recent_count)
-                        } else {
-                            (String::new(), 0, 0)
-                        };
-                    if let Some(Overlay::Commands { index, scroll, .. }) = &mut self.navigation {
-                        *index = (*index + 1).min(len.saturating_sub(1));
-                        if *index == 0 {
-                            scroll.scroll_to_top_of_item(0);
-                        } else {
-                            scroll.scroll_to_item(super::palette::command_row_dom_index(
-                                *index,
-                                &query_text,
-                                recent_count,
-                            ));
-                        }
-                    }
-                    cx.notify();
-                }
-                "enter" if no_cmd_mods => {
-                    cx.stop_propagation();
-                    if !event.is_held {
-                        self.run_selected_command(window, cx);
-                    }
-                }
-                _ => return,
-            }
+        if !self.leader && matches!(self.navigation, Some(Overlay::Commands { .. })) {
+            self.command_palette_key(event, window, cx);
             return;
         }
         cx.stop_propagation();
         let name = shortcuts::key(key);
-        if event.is_held
-            && !matches!(name, "left" | "right" | "up" | "down" | "backspace")
-            && !matches!(
-                (&self.navigation, name),
-                (Some(Overlay::Tabs { .. }), "h" | "l" | "[" | "]")
-                    | (Some(Overlay::Panes { .. }), "h" | "j" | "k" | "l")
-            )
-        {
+        if event.is_held && !self.allows_held_navigation_key(name) {
             return;
         }
         if name == "escape" {
@@ -131,28 +40,7 @@ impl WorkspaceView {
             return;
         }
         if self.leader {
-            self.set_leader(false, cx);
-            if leader {
-                if let (Some(session), Some(view)) = (&self.session, &self.selected) {
-                    for _ in 0..2 {
-                        session.send(&view.pane_id, vec![corvid_core::KEY_LEADER], false);
-                    }
-                }
-            } else if let Some(direction) = direction(name) {
-                if let Some((view, _)) = self.navigation_target()
-                    && let Some(target) = self.neighbor(&view, direction)
-                {
-                    self.select(target, false, window, cx);
-                }
-            } else if let Some(command) = leader_command_for_key(key) {
-                self.run_command(
-                    Command::Workspace(command),
-                    CommandSource::Direct,
-                    window,
-                    cx,
-                );
-            }
-            cx.notify();
+            self.handle_leader_key(key, name, is_leader, window, cx);
             return;
         }
         let Some(overlay) = self.navigation.take() else {
@@ -165,10 +53,7 @@ impl WorkspaceView {
             return;
         }
         match overlay {
-            Overlay::Commands { .. } => {
-                self.navigation = Some(overlay);
-                return;
-            }
+            Overlay::Commands { .. } => self.navigation = Some(overlay),
             Overlay::Tabs {
                 workspace_id,
                 tab_id,
@@ -184,15 +69,135 @@ impl WorkspaceView {
                     window,
                     cx,
                 );
+                cx.notify();
             }
             Overlay::Panes {
                 target,
                 scroll,
                 revealed_index,
-            } => {
-                self.pane_mode_key(name, target, scroll, revealed_index, window, cx);
-                return;
+            } => self.pane_mode_key(name, target, scroll, revealed_index, window, cx),
+        }
+    }
+
+    fn activate_leader(&mut self, is_held: bool, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if is_held {
+            return;
+        }
+        if self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.read(cx).has_marked_text())
+        {
+            shortcuts::complete_ime_composition(window, cx);
+        }
+        self.set_leader(true, cx);
+        cx.notify();
+    }
+
+    fn command_palette_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Overlay::Commands { input, .. }) = &self.navigation else {
+            return;
+        };
+        if input.read(cx).is_composing() {
+            return;
+        }
+        let key = &event.keystroke;
+        if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+            return;
+        }
+        match shortcuts::key(key) {
+            "escape" => {
+                cx.stop_propagation();
+                self.dismiss_overlay(window, cx);
             }
+            "up" => {
+                cx.stop_propagation();
+                self.move_command_palette_selection(-1, cx);
+            }
+            "down" => {
+                cx.stop_propagation();
+                self.move_command_palette_selection(1, cx);
+            }
+            "enter" => {
+                cx.stop_propagation();
+                if !event.is_held {
+                    self.run_selected_command(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn move_command_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let (query_text, len, recent_count) =
+            if let Some(Overlay::Commands { query, .. }) = &self.navigation {
+                let items = self.commands(query, cx);
+                let recent_count = items
+                    .iter()
+                    .take_while(|entry| entry.matched.recent)
+                    .count();
+                (query.clone(), items.len(), recent_count)
+            } else {
+                (String::new(), 0, 0)
+            };
+        if let Some(Overlay::Commands { index, scroll, .. }) = &mut self.navigation {
+            let max_index = len.saturating_sub(1);
+            *index = if delta < 0 {
+                index.saturating_sub(delta.unsigned_abs())
+            } else {
+                index.saturating_add(delta as usize).min(max_index)
+            };
+            if *index == 0 {
+                scroll.scroll_to_top_of_item(0);
+            } else {
+                scroll.scroll_to_item(super::palette::command_row_dom_index(
+                    *index,
+                    &query_text,
+                    recent_count,
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    fn allows_held_navigation_key(&self, name: &str) -> bool {
+        allows_held_overlay_key(self.navigation.as_ref(), name)
+    }
+
+    fn handle_leader_key(
+        &mut self,
+        key: &gpui::Keystroke,
+        name: &str,
+        is_leader: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_leader(false, cx);
+        if is_leader {
+            if let (Some(session), Some(view)) = (&self.session, &self.selected) {
+                for _ in 0..2 {
+                    session.send(&view.pane_id, vec![corvid_core::KEY_LEADER], false);
+                }
+            }
+        } else if let Some(direction) = direction(name) {
+            if let Some((view, _)) = self.navigation_target()
+                && let Some(target) = self.neighbor(&view, direction)
+            {
+                self.select(target, false, window, cx);
+            }
+        } else if let Some(command) = leader_command_for_key(key) {
+            self.run_command(
+                Command::Workspace(command),
+                CommandSource::Direct,
+                window,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -651,5 +656,58 @@ impl EntityInputHandler for WorkspaceView {
                 self.navigation,
                 Some(Overlay::Tabs { .. } | Overlay::Panes { .. })
             )
+    }
+}
+
+fn allows_held_overlay_key(overlay: Option<&Overlay>, name: &str) -> bool {
+    matches!(name, "left" | "right" | "up" | "down" | "backspace")
+        || matches!(
+            (overlay, name),
+            (Some(Overlay::Tabs { .. }), "h" | "l" | "[" | "]")
+                | (Some(Overlay::Panes { .. }), "h" | "j" | "k" | "l")
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_held_overlay_key_matches_overlay_mode_and_direction() {
+        let tabs = Overlay::Tabs {
+            workspace_id: "ws-1".into(),
+            tab_id: "tab-1".into(),
+            scroll: ScrollHandle::new(),
+            revealed_index: Cell::new(None),
+        };
+        let panes = Overlay::Panes {
+            target: ViewSelection {
+                workspace_id: "ws-1".into(),
+                tab_id: "tab-1".into(),
+                pane_id: "pane-1".into(),
+            },
+            scroll: ScrollHandle::new(),
+            revealed_index: Cell::new(None),
+        };
+
+        for arrow in ["left", "right", "up", "down", "backspace"] {
+            assert!(allows_held_overlay_key(None, arrow));
+            assert!(allows_held_overlay_key(Some(&tabs), arrow));
+            assert!(allows_held_overlay_key(Some(&panes), arrow));
+        }
+        assert!(allows_held_overlay_key(Some(&tabs), "h"));
+        assert!(allows_held_overlay_key(Some(&tabs), "l"));
+        assert!(allows_held_overlay_key(Some(&tabs), "["));
+        assert!(allows_held_overlay_key(Some(&tabs), "]"));
+        assert!(!allows_held_overlay_key(Some(&tabs), "j"));
+        assert!(!allows_held_overlay_key(Some(&tabs), "k"));
+
+        assert!(allows_held_overlay_key(Some(&panes), "h"));
+        assert!(allows_held_overlay_key(Some(&panes), "j"));
+        assert!(allows_held_overlay_key(Some(&panes), "k"));
+        assert!(allows_held_overlay_key(Some(&panes), "l"));
+        assert!(!allows_held_overlay_key(Some(&panes), "["));
+        assert!(!allows_held_overlay_key(None, "h"));
+        assert!(!allows_held_overlay_key(None, "enter"));
     }
 }
