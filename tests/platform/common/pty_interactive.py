@@ -371,13 +371,13 @@ def verify_tabs(command, directory):
         second.expect(re.escape(b"[1 Pane 1"))
         second.resize(100, 30)
         second.expect(b"RESIZED=100x29")
-        # Pane writers resize their selected pane; hidden panes retain their size
-        # until selected, so another writer's viewport cannot be changed.
-        assert second_log.read_text().strip().endswith("80x23")
+        # Unleased hidden tabs in the same workspace pre-resize to match the
+        # active writer's viewport so switching tabs shows full-width output
+        # immediately; panes leased by another writer remain untouched.
+        wait_for_child_size(second_log, "100x29")
         second.output.clear()
         second.send(b"\x1d2")
-        assert second.expect(rb"PID=(\d+) TICK=\d+ SIZE=\d+x\d+")[1] == second_pid
-        wait_for_child_size(second_log, "100x29")
+        second.expect(rb"PID=" + re.escape(second_pid) + rb" TICK=\d+ SIZE=100x29")
         second.expect(re.escape(b"[2 Second"))
         second.send(b"\x1dd")
         second.wait(0)

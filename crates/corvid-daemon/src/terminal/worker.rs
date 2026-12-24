@@ -33,6 +33,8 @@ use corvid_vt::input::{Kind, WriteFailure};
 const TICK: Duration = Duration::from_millis(8);
 const IDLE_BACKOFF_MAX_LEASED: Duration = Duration::from_millis(32);
 const IDLE_BACKOFF_MAX_UNLEASED: Duration = Duration::from_millis(125);
+const DEFAULT_RESTORE_COLS: u16 = 112;
+const DEFAULT_RESTORE_ROWS: u16 = 26;
 pub(super) const MAX_ANSI: usize = RENDER_LIMIT - 16 * 1024 - 5;
 
 pub(super) const PHASE_INIT: u8 = 0;
@@ -314,6 +316,7 @@ impl Worker {
         let mode = self.input_mode();
         match &command {
             Command::Restore(..)
+            | Command::SyncIdleViewport { .. }
             | Command::Attach(..)
             | Command::Transfer(..)
             | Command::Thaw(..)
@@ -327,7 +330,7 @@ impl Worker {
             _ => {}
         }
         match command {
-            Command::Restore(launch, reply) => {
+            Command::Restore(launch, preferred_viewport, reply) => {
                 if !reply.is_closed() {
                     let result = if self.terminal.is_some() || self.lease.is_some() {
                         Err(ProtocolFault::new(
@@ -336,36 +339,72 @@ impl Worker {
                         ))
                     } else {
                         let cold_seed = load_cold_seed(&self.scope);
-                        Running::spawn(
-                            launch,
-                            Viewport::new(112, 26).expect("valid restore size"),
-                            &self.scope,
-                            cold_seed,
-                        )
-                        .map(|terminal| {
-                            let id = terminal.id;
-                            self.terminal = Some(terminal);
-                            self.live.store(true, Ordering::Release);
-                            self.bump_screen_version();
-                            id
-                        })
-                        .map_err(|error| {
-                            let detail: String = error
-                                .to_string()
-                                .chars()
-                                .filter(|ch| !ch.is_control())
-                                .take(256)
-                                .collect();
-                            let msg = if detail.is_empty() {
-                                "could not start the saved command; check its installation on the daemon host"
-                                    .to_owned()
-                            } else {
-                                format!("could not start the saved command: {detail}")
-                            };
-                            ProtocolFault::new("TerminalStartFailed", &msg)
-                        })
+                        let initial_viewport = preferred_viewport
+                            .map(|(viewport, keymap)| {
+                                self.scope.content(viewport, self.scope.location, keymap)
+                            })
+                            .or_else(|| cold_seed.as_ref().and_then(|seed| seed.viewport))
+                            .unwrap_or_else(|| {
+                                Viewport::new(DEFAULT_RESTORE_COLS, DEFAULT_RESTORE_ROWS)
+                                    .expect("valid restore size")
+                            });
+                        Running::spawn(launch, initial_viewport, &self.scope, cold_seed)
+                            .map(|mut terminal| {
+                                if let Some((viewport, _)) = preferred_viewport
+                                    && (viewport.cell_width_px > 0 || viewport.cell_height_px > 0)
+                                {
+                                    let _ = terminal.resize_with_cell_size(
+                                        initial_viewport,
+                                        viewport.cell_width_px,
+                                        viewport.cell_height_px,
+                                    );
+                                }
+                                let id = terminal.id;
+                                self.terminal = Some(terminal);
+                                self.live.store(true, Ordering::Release);
+                                self.bump_screen_version();
+                                id
+                            })
+                            .map_err(|error| {
+                                let detail: String = error
+                                    .to_string()
+                                    .chars()
+                                    .filter(|ch| !ch.is_control())
+                                    .take(256)
+                                    .collect();
+                                let msg = if detail.is_empty() {
+                                    "could not start the saved command; check its installation on the daemon host"
+                                        .to_owned()
+                                } else {
+                                    format!("could not start the saved command: {detail}")
+                                };
+                                ProtocolFault::new("TerminalStartFailed", &msg)
+                            })
                     };
                     let _ = reply.send(result);
+                }
+            }
+            Command::SyncIdleViewport {
+                viewport,
+                location,
+                keymap,
+            } => {
+                if self.lease.is_some() {
+                    return;
+                }
+                if let Some(terminal) = self.terminal.as_mut().filter(|t| t.is_viewable()) {
+                    let content = self.scope.content(viewport, location, keymap);
+                    if matches!(
+                        terminal.sync_idle_viewport(
+                            content,
+                            viewport.cell_width_px,
+                            viewport.cell_height_px,
+                        ),
+                        Ok(true)
+                    ) {
+                        terminal.dirty = true;
+                        self.bump_screen_version();
+                    }
                 }
             }
             Command::Attach(spec, reply) if !reply.is_closed() => {
@@ -822,7 +861,6 @@ impl Worker {
             return Err(input_busy());
         }
         terminal
-            .session
             .resize_active_with_cell_size(
                 self.scope
                     .content(spec.viewport, spec.location, spec.keymap),
@@ -1286,7 +1324,6 @@ impl Worker {
                     ..lease.viewport
                 };
                 terminal
-                    .session
                     .resize_active_with_cell_size(
                         self.scope
                             .content(next_viewport, lease.location, lease.keymap),
@@ -1579,6 +1616,9 @@ pub(super) struct Running {
     pub(super) session: Backend,
     shell: bool,
     pub(super) dirty: bool,
+    viewport: Option<Viewport>,
+    cell_width_px: u32,
+    cell_height_px: u32,
     kitty_graphics_policy: corvid_vt::KittyGraphicsPolicy,
     reported_title: String,
     reported_program_status: Option<corvid_protocol::wire::ProgramStatus>,
@@ -1685,6 +1725,9 @@ impl Running {
             session,
             shell,
             dirty: true,
+            viewport: Some(viewport),
+            cell_width_px: 0,
+            cell_height_px: 0,
             kitty_graphics_policy: corvid_vt::KittyGraphicsPolicy::disabled(),
             reported_title: String::new(),
             reported_program_status: None,
@@ -1728,7 +1771,9 @@ impl Running {
     }
 
     pub(super) fn resize(&mut self, viewport: Viewport) -> Result<()> {
-        self.session.resize(viewport)
+        self.session.resize(viewport)?;
+        self.viewport = Some(viewport);
+        Ok(())
     }
 
     fn resize_with_cell_size(
@@ -1738,7 +1783,41 @@ impl Running {
         cell_height_px: u32,
     ) -> Result<()> {
         self.session
-            .resize_with_cell_size(viewport, cell_width_px, cell_height_px)
+            .resize_with_cell_size(viewport, cell_width_px, cell_height_px)?;
+        self.viewport = Some(viewport);
+        self.cell_width_px = cell_width_px;
+        self.cell_height_px = cell_height_px;
+        Ok(())
+    }
+
+    fn resize_active_with_cell_size(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<()> {
+        self.session
+            .resize_active_with_cell_size(viewport, cell_width_px, cell_height_px)?;
+        self.viewport = Some(viewport);
+        self.cell_width_px = cell_width_px;
+        self.cell_height_px = cell_height_px;
+        Ok(())
+    }
+
+    fn sync_idle_viewport(
+        &mut self,
+        viewport: Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<bool> {
+        if self.viewport == Some(viewport)
+            && self.cell_width_px == cell_width_px
+            && self.cell_height_px == cell_height_px
+        {
+            return Ok(false);
+        }
+        self.resize_with_cell_size(viewport, cell_width_px, cell_height_px)?;
+        Ok(true)
     }
 
     fn recover(saved: RetainedTerminal, scope: &LaunchScope) -> Result<Self> {
@@ -1767,6 +1846,9 @@ impl Running {
             session,
             shell: saved.shell,
             dirty: true,
+            viewport: None,
+            cell_width_px: 0,
+            cell_height_px: 0,
             kitty_graphics_policy: corvid_vt::KittyGraphicsPolicy::disabled(),
             reported_title: String::new(),
             reported_program_status: None,

@@ -2,7 +2,7 @@ use corvid_core::layout::{Axis, CloseTarget};
 use corvid_core::shortcuts::dubeolsik_key;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Keymap {
     pub(crate) workspace_ui: bool,
     pub(crate) naming: bool,
