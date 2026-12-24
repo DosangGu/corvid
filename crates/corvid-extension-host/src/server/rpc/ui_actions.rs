@@ -17,7 +17,7 @@ use crate::server::{
 };
 
 use super::workspace::resolve_effective_host;
-use super::{RpcContext, fault_body, parse_focus_target, parse_optional_uuid};
+use super::{RpcContext, err_body, fault_body, parse_focus_target, parse_optional_uuid};
 
 pub(super) fn focus_desktop_target(
     ctx: &RpcContext<'_>,
@@ -38,26 +38,30 @@ pub(super) fn focus_desktop_target(
         Ok(target) => target,
         Err(body) => return Some(*body),
     };
-    let inner = ctx.handle.inner.lock().unwrap();
-    if let Err(fault) = inner.registry.authorize_target(
-        ctx.plugin_id,
-        PluginPermission::ActionFocus,
-        Some(parsed.host_id),
-        None,
-    ) {
-        return Some(Body::Error(fault.into_wire()));
-    }
-    let _ = inner
-        .events_tx
-        .try_send(ExtensionHostEvent::FocusRequested {
-            plugin_id: ctx.plugin_id.to_owned(),
-            host_id: parsed.host_id,
-            remote_epoch: parsed.remote_epoch,
-            terminal_id: parsed.terminal_id,
-            pane_id: parsed.pane_id,
-            peer_pid: ctx.peer_pid,
-        });
-    Some(Body::Pong(Pong {}))
+    let pid = ctx.plugin_id.to_owned();
+    let peer_pid = ctx.peer_pid;
+    let err = ctx.handle.with_state(move |inner| {
+        if let Err(fault) = inner.registry.authorize_target(
+            &pid,
+            PluginPermission::ActionFocus,
+            Some(parsed.host_id),
+            None,
+        ) {
+            return Some(Body::Error(fault.into_wire()));
+        }
+        let _ = inner
+            .events_tx
+            .try_send(ExtensionHostEvent::FocusRequested {
+                plugin_id: pid,
+                host_id: parsed.host_id,
+                remote_epoch: parsed.remote_epoch,
+                terminal_id: parsed.terminal_id,
+                pane_id: parsed.pane_id,
+                peer_pid,
+            });
+        None
+    });
+    err.or(Some(Body::Pong(Pong {})))
 }
 
 pub(super) fn register_plugin_commands(
@@ -76,53 +80,55 @@ pub(super) fn register_plugin_commands(
             "invalid plugin commands payload",
         ));
     }
-    let mut inner = ctx.handle.inner.lock().unwrap();
-    if !inner
-        .registry
-        .has_permission(ctx.plugin_id, PluginPermission::UiCommands)
-    {
-        return Some(fault_body(
-            "PermissionDenied",
-            "plugin lacks ui.commands permission",
-        ));
-    }
-    let is_current_peer = inner
-        .peers
-        .get(ctx.plugin_id)
-        .is_some_and(|peer| peer.generation == ctx.generation);
-    if !is_current_peer {
-        return Some(fault_body(
-            "Unauthorized",
-            "plugin session is no longer active",
-        ));
-    }
-    let plugin_name = inner
-        .registry
-        .plugins()
-        .iter()
-        .find(|p| p.manifest.id == ctx.plugin_id)
-        .map(|p| p.manifest.name.clone())
-        .unwrap_or_else(|| ctx.plugin_id.to_owned());
-    let entries: Vec<CommandEntryState> = req
-        .commands
-        .into_iter()
-        .map(|cmd| CommandEntryState {
-            plugin_id: ctx.plugin_id.to_owned(),
-            plugin_name: plugin_name.clone(),
-            action_id: cmd.action_id.unwrap_or_else(|| cmd.id.clone()),
-            command_id: cmd.id,
-            title: cmd.title,
-        })
-        .collect();
-    inner
-        .dynamic_commands
-        .insert(ctx.plugin_id.to_owned(), (ctx.generation, entries));
-    let _ = inner
-        .events_tx
-        .try_send(ExtensionHostEvent::CommandsUpdated {
-            plugin_id: ctx.plugin_id.to_owned(),
-        });
-    Some(Body::Pong(Pong {}))
+    let pid = ctx.plugin_id.to_owned();
+    let generation = ctx.generation;
+    let err = ctx.handle.with_state(move |inner| {
+        if !inner
+            .registry
+            .has_permission(&pid, PluginPermission::UiCommands)
+        {
+            return Some(err_body(
+                "PermissionDenied",
+                "plugin lacks ui.commands permission",
+            ));
+        }
+        let is_current_peer = inner
+            .peers
+            .get(&pid)
+            .is_some_and(|peer| peer.generation == generation);
+        if !is_current_peer {
+            return Some(err_body(
+                "Unauthorized",
+                "plugin session is no longer active",
+            ));
+        }
+        let plugin_name = inner
+            .registry
+            .plugins()
+            .iter()
+            .find(|p| p.manifest.id == pid)
+            .map(|p| p.manifest.name.clone())
+            .unwrap_or_else(|| pid.clone());
+        let entries: Vec<CommandEntryState> = req
+            .commands
+            .into_iter()
+            .map(|cmd| CommandEntryState {
+                plugin_id: pid.clone(),
+                plugin_name: plugin_name.clone(),
+                action_id: cmd.action_id.unwrap_or_else(|| cmd.id.clone()),
+                command_id: cmd.id,
+                title: cmd.title,
+            })
+            .collect();
+        inner
+            .dynamic_commands
+            .insert(pid.clone(), (generation, entries));
+        let _ = inner
+            .events_tx
+            .try_send(ExtensionHostEvent::CommandsUpdated { plugin_id: pid });
+        None
+    });
+    err.map(|b| *b).or(Some(Body::Pong(Pong {})))
 }
 
 pub(super) fn launch_plugin_pane(ctx: &RpcContext<'_>, req: LaunchPluginPane) -> Option<Body> {
@@ -151,34 +157,37 @@ pub(super) fn launch_plugin_pane(ctx: &RpcContext<'_>, req: LaunchPluginPane) ->
             Ok(host) => host,
             Err(fault) => return Some(Body::Error(fault.into_wire())),
         };
-    let inner = ctx.handle.inner.lock().unwrap();
-    if let Err(fault) = inner.registry.authorize_target(
-        ctx.plugin_id,
-        PluginPermission::ActionLaunchPane,
-        effective_host,
-        workspace_uuid,
-    ) {
-        return Some(Body::Error(fault.into_wire()));
-    }
-    let target = match WirePluginLaunchTarget::try_from(req.target) {
-        Ok(WirePluginLaunchTarget::SplitHorizontal) => PluginLaunchTarget::SplitHorizontal,
-        Ok(WirePluginLaunchTarget::SplitVertical) => PluginLaunchTarget::SplitVertical,
-        Ok(WirePluginLaunchTarget::NewTab | WirePluginLaunchTarget::Unspecified) | Err(_) => {
-            PluginLaunchTarget::NewTab
+    let pid = ctx.plugin_id.to_owned();
+    let err = ctx.handle.with_state(move |inner| {
+        if let Err(fault) = inner.registry.authorize_target(
+            &pid,
+            PluginPermission::ActionLaunchPane,
+            effective_host,
+            workspace_uuid,
+        ) {
+            return Some(Body::Error(fault.into_wire()));
         }
-    };
-    let state = PluginPaneLaunchState {
-        plugin_id: req.plugin_id,
-        label: req.label,
-        argv: req.argv,
-        target,
-        host_id: effective_host.map(|id| id.to_string()),
-        workspace_id: req.workspace_id,
-    };
-    let _ = inner
-        .events_tx
-        .try_send(ExtensionHostEvent::PaneLaunchRequested(state));
-    Some(Body::Pong(Pong {}))
+        let target = match WirePluginLaunchTarget::try_from(req.target) {
+            Ok(WirePluginLaunchTarget::SplitHorizontal) => PluginLaunchTarget::SplitHorizontal,
+            Ok(WirePluginLaunchTarget::SplitVertical) => PluginLaunchTarget::SplitVertical,
+            Ok(WirePluginLaunchTarget::NewTab | WirePluginLaunchTarget::Unspecified) | Err(_) => {
+                PluginLaunchTarget::NewTab
+            }
+        };
+        let state = PluginPaneLaunchState {
+            plugin_id: req.plugin_id,
+            label: req.label,
+            argv: req.argv,
+            target,
+            host_id: effective_host.map(|id| id.to_string()),
+            workspace_id: req.workspace_id,
+        };
+        let _ = inner
+            .events_tx
+            .try_send(ExtensionHostEvent::PaneLaunchRequested(state));
+        None
+    });
+    err.or(Some(Body::Pong(Pong {})))
 }
 
 pub(super) fn request_session_restore(
@@ -224,27 +233,30 @@ pub(super) fn request_session_restore(
             Ok(host) => host,
             Err(fault) => return Some(Body::Error(fault.into_wire())),
         };
-    let inner = ctx.handle.inner.lock().unwrap();
-    if let Err(fault) = inner.registry.authorize_target(
-        ctx.plugin_id,
-        PluginPermission::ActionRestoreSession,
-        effective_host,
-        workspace_uuid,
-    ) {
-        return Some(Body::Error(fault.into_wire()));
-    }
-    let _ = inner
-        .events_tx
-        .try_send(ExtensionHostEvent::SessionRestoreRequested(
-            SessionRestoreRequest {
-                plugin_id: req.plugin_id,
-                workspace_id: req.workspace_id,
-                pane_id: req.pane_id,
-                mode: req.mode,
-                host_id: effective_host.map(|id| id.to_string()),
-            },
-        ));
-    Some(Body::Pong(Pong {}))
+    let pid = ctx.plugin_id.to_owned();
+    let err = ctx.handle.with_state(move |inner| {
+        if let Err(fault) = inner.registry.authorize_target(
+            &pid,
+            PluginPermission::ActionRestoreSession,
+            effective_host,
+            workspace_uuid,
+        ) {
+            return Some(Body::Error(fault.into_wire()));
+        }
+        let _ = inner
+            .events_tx
+            .try_send(ExtensionHostEvent::SessionRestoreRequested(
+                SessionRestoreRequest {
+                    plugin_id: req.plugin_id,
+                    workspace_id: req.workspace_id,
+                    pane_id: req.pane_id,
+                    mode: req.mode,
+                    host_id: effective_host.map(|id| id.to_string()),
+                },
+            ));
+        None
+    });
+    err.or(Some(Body::Pong(Pong {})))
 }
 
 fn valid_notification_token(value: &str) -> bool {
@@ -316,61 +328,61 @@ pub(super) fn send_plugin_notification(
         None => None,
     };
 
-    let mut inner = ctx.handle.inner.lock().unwrap();
-    if !inner
-        .registry
-        .has_permission(ctx.plugin_id, PluginPermission::UiNotifications)
-    {
-        return Some(fault_body(
-            "PermissionDenied",
-            "plugin lacks ui.notifications permission",
-        ));
-    }
-    if let Some(focus) = focus_target.as_ref()
-        && let Err(fault) = inner.registry.authorize_target(
-            ctx.plugin_id,
-            PluginPermission::ActionFocus,
-            Some(focus.host_id),
-            None,
-        )
-    {
-        return Some(Body::Error(fault.into_wire()));
-    }
-    let now = Instant::now();
-    inner.notification_rates.retain(|_, times| {
-        while times
-            .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) >= RATE_LIMIT_WINDOW)
+    let pid = ctx.plugin_id.to_owned();
+    let err = ctx.handle.with_state(move |inner| {
+        if !inner
+            .registry
+            .has_permission(&pid, PluginPermission::UiNotifications)
         {
-            times.pop_front();
+            return Some(err_body(
+                "PermissionDenied",
+                "plugin lacks ui.notifications permission",
+            ));
         }
-        !times.is_empty()
+        if let Some(focus) = focus_target.as_ref()
+            && let Err(fault) = inner.registry.authorize_target(
+                &pid,
+                PluginPermission::ActionFocus,
+                Some(focus.host_id),
+                None,
+            )
+        {
+            return Some(Box::new(Body::Error(fault.into_wire())));
+        }
+        let now = Instant::now();
+        inner.notification_rates.retain(|_, times| {
+            while times
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= RATE_LIMIT_WINDOW)
+            {
+                times.pop_front();
+            }
+            !times.is_empty()
+        });
+        let history = inner.notification_rates.entry(pid).or_default();
+        if history.len() >= RATE_LIMIT_MAX {
+            return Some(err_body(
+                "RateLimited",
+                "plugin notification rate limit exceeded",
+            ));
+        }
+        history.push_back(now);
+        let _ = inner
+            .events_tx
+            .try_send(ExtensionHostEvent::NotificationRequested(
+                PluginNotificationRequest {
+                    plugin_id: req.plugin_id,
+                    notification_id: req.notification_id,
+                    title: req.title,
+                    body: req.body,
+                    sound: req.sound,
+                    focus_target,
+                    action_id: req.action_id,
+                },
+            ));
+        None
     });
-    let history = inner
-        .notification_rates
-        .entry(ctx.plugin_id.to_owned())
-        .or_default();
-    if history.len() >= RATE_LIMIT_MAX {
-        return Some(fault_body(
-            "RateLimited",
-            "plugin notification rate limit exceeded",
-        ));
-    }
-    history.push_back(now);
-    let _ = inner
-        .events_tx
-        .try_send(ExtensionHostEvent::NotificationRequested(
-            PluginNotificationRequest {
-                plugin_id: req.plugin_id,
-                notification_id: req.notification_id,
-                title: req.title,
-                body: req.body,
-                sound: req.sound,
-                focus_target,
-                action_id: req.action_id,
-            },
-        ));
-    Some(Body::Pong(Pong {}))
+    err.map(|b| *b).or(Some(Body::Pong(Pong {})))
 }
 
 pub(super) fn dismiss_plugin_notification(
@@ -389,23 +401,26 @@ pub(super) fn dismiss_plugin_notification(
             "invalid plugin notification dismissal request",
         ));
     }
-    let inner = ctx.handle.inner.lock().unwrap();
-    if !inner
-        .registry
-        .has_permission(ctx.plugin_id, PluginPermission::UiNotifications)
-    {
-        return Some(fault_body(
-            "PermissionDenied",
-            "plugin lacks ui.notifications permission",
-        ));
-    }
-    let _ = inner
-        .events_tx
-        .try_send(ExtensionHostEvent::NotificationDismissRequested(
-            PluginNotificationDismissRequest {
-                plugin_id: req.plugin_id,
-                notification_id: req.notification_id,
-            },
-        ));
-    Some(Body::Pong(Pong {}))
+    let pid = ctx.plugin_id.to_owned();
+    let err = ctx.handle.with_state(move |inner| {
+        if !inner
+            .registry
+            .has_permission(&pid, PluginPermission::UiNotifications)
+        {
+            return Some(err_body(
+                "PermissionDenied",
+                "plugin lacks ui.notifications permission",
+            ));
+        }
+        let _ = inner
+            .events_tx
+            .try_send(ExtensionHostEvent::NotificationDismissRequested(
+                PluginNotificationDismissRequest {
+                    plugin_id: req.plugin_id,
+                    notification_id: req.notification_id,
+                },
+            ));
+        None
+    });
+    err.map(|b| *b).or(Some(Body::Pong(Pong {})))
 }

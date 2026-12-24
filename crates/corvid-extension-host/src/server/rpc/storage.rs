@@ -22,17 +22,19 @@ fn authorize_storage(
     if req_plugin_id != ctx.plugin_id {
         return Err(err_body("InvalidArgument", "plugin_id mismatch"));
     }
-    let inner = ctx.handle.inner.lock().unwrap();
-    if !inner
-        .registry
-        .has_permission(ctx.plugin_id, PluginPermission::StoragePrivate)
-    {
+    let pid = ctx.plugin_id.to_owned();
+    let allowed = ctx.handle.with_state(move |inner| {
+        inner
+            .registry
+            .has_permission(&pid, PluginPermission::StoragePrivate)
+    });
+    if !allowed {
         return Err(err_body(
             "PermissionDenied",
             "plugin lacks storage.private permission",
         ));
     }
-    Ok(Arc::clone(&inner.storage))
+    Ok(Arc::clone(&ctx.handle.storage))
 }
 
 pub(super) fn storage_get(ctx: &RpcContext<'_>, req: PluginStorageGet) -> Option<Body> {
@@ -92,24 +94,29 @@ pub(super) fn http_request(ctx: &RpcContext<'_>, req: PluginHttpRequest) -> Opti
     if req.plugin_id != ctx.plugin_id {
         return Some(fault_body("InvalidArgument", "plugin_id mismatch"));
     }
-    let allowed_domains = {
-        let inner = ctx.handle.inner.lock().unwrap();
+    let pid = ctx.plugin_id.to_owned();
+    let allowed_domains = ctx.handle.with_state(move |inner| {
         if !inner
             .registry
-            .has_permission(ctx.plugin_id, PluginPermission::NetHttp)
+            .has_permission(&pid, PluginPermission::NetHttp)
         {
-            return Some(fault_body(
-                "PermissionDenied",
-                "plugin lacks net.http permission",
-            ));
+            return None;
         }
-        inner
-            .registry
-            .plugins()
-            .iter()
-            .find(|p| p.manifest.id == ctx.plugin_id)
-            .map(|p| p.manifest.sandbox.allow_http_domains.clone())
-            .unwrap_or_default()
+        Some(
+            inner
+                .registry
+                .plugins()
+                .iter()
+                .find(|p| p.manifest.id == pid)
+                .map(|p| p.manifest.sandbox.allow_http_domains.clone())
+                .unwrap_or_default(),
+        )
+    });
+    let Some(allowed_domains) = allowed_domains else {
+        return Some(fault_body(
+            "PermissionDenied",
+            "plugin lacks net.http permission",
+        ));
     };
     ctx.spawn_bg("corvid-http-proxy", move || {
         execute_http_proxy(&req, &allowed_domains).map(Body::PluginHttpResponse)

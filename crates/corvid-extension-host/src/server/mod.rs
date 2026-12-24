@@ -3,8 +3,8 @@ pub mod storage;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::Result;
@@ -237,7 +237,6 @@ impl ExtensionHostMediator for UnavailableMediator {
 pub(super) struct ServerInner {
     pub(super) host_id: Uuid,
     pub(super) registry: ExtensionRegistry,
-    pub(super) storage: Arc<PluginStorageStore>,
     pub(super) mediator: Arc<dyn ExtensionHostMediator>,
     pub(super) hub: Option<(HubHandle, Arc<dyn HubActionHandler>)>,
     pub(super) plugin_tokens: HashMap<String, String>,
@@ -265,15 +264,18 @@ impl ServerInner {
 
 #[derive(Clone)]
 pub struct ExtensionServerHandle {
-    pub(super) inner: Arc<Mutex<ServerInner>>,
+    pub(super) storage: Arc<PluginStorageStore>,
+    events_version: corvid_async::watch::Sender<u64>,
+    pub(super) cmd_tx: async_channel::Sender<actor::ActorOp>,
 }
 
 impl ExtensionServerHandle {
     pub fn subscribe_events(&self) -> corvid_async::watch::Receiver<u64> {
-        self.inner.lock().unwrap().events_version.subscribe()
+        self.events_version.subscribe()
     }
 }
 
+mod actor;
 mod peer;
 mod rpc;
 mod service_bus;
@@ -333,28 +335,30 @@ impl ExtensionServer {
         );
         let (events_tx, events_rx) = async_channel::bounded(EVENT_QUEUE_LIMIT);
         let (events_version, _) = corvid_async::watch::channel(0u64);
+        let cmd_tx = actor::spawn_server_actor(ServerInner {
+            host_id,
+            registry,
+            mediator: Arc::new(UnavailableMediator),
+            hub: None,
+            plugin_tokens: HashMap::new(),
+            require_auth_token: true,
+            inflight_bg_rpcs_global: 0,
+            inflight_bg_rpcs_by_plugin: HashMap::new(),
+            peers: HashMap::new(),
+            dynamic_commands: HashMap::new(),
+            pending_actions: HashMap::new(),
+            notification_rates: HashMap::new(),
+            service_providers: HashMap::new(),
+            service_subscriptions: HashMap::new(),
+            pending_service_calls: HashMap::new(),
+            service_event_seq: 0,
+            events_version: events_version.clone(),
+            events_tx,
+        });
         let handle = ExtensionServerHandle {
-            inner: Arc::new(Mutex::new(ServerInner {
-                host_id,
-                registry,
-                storage,
-                mediator: Arc::new(UnavailableMediator),
-                hub: None,
-                plugin_tokens: HashMap::new(),
-                require_auth_token: true,
-                inflight_bg_rpcs_global: 0,
-                inflight_bg_rpcs_by_plugin: HashMap::new(),
-                peers: HashMap::new(),
-                dynamic_commands: HashMap::new(),
-                pending_actions: HashMap::new(),
-                notification_rates: HashMap::new(),
-                service_providers: HashMap::new(),
-                service_subscriptions: HashMap::new(),
-                pending_service_calls: HashMap::new(),
-                service_event_seq: 0,
-                events_version,
-                events_tx,
-            })),
+            storage,
+            events_version,
+            cmd_tx,
         };
         let server = Self {
             runtime_dir: runtime_dir.to_path_buf(),

@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use compio::time::timeout;
@@ -11,9 +11,8 @@ use uuid::Uuid;
 
 use crate::permissions::PluginPermission;
 
-use super::{
-    ExtensionServerHandle, OutboundCommand, PluginNotificationFocus, ReplyCommand, ServerInner,
-};
+use super::actor::ActorOp;
+use super::{ExtensionServerHandle, OutboundCommand, PluginNotificationFocus, ReplyCommand};
 
 mod hub;
 mod services;
@@ -182,20 +181,22 @@ const MAX_INFLIGHT_BACKGROUND_RPCS: usize = 16;
 const MAX_INFLIGHT_BACKGROUND_RPCS_PER_PLUGIN: usize = 4;
 
 struct InflightGuard {
-    inner: Arc<Mutex<ServerInner>>,
+    cmd_tx: async_channel::Sender<ActorOp>,
     plugin_id: String,
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.inflight_bg_rpcs_global = inner.inflight_bg_rpcs_global.saturating_sub(1);
-        if let Some(count) = inner.inflight_bg_rpcs_by_plugin.get_mut(&self.plugin_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                inner.inflight_bg_rpcs_by_plugin.remove(&self.plugin_id);
+        let plugin_id = std::mem::take(&mut self.plugin_id);
+        let _ = self.cmd_tx.try_send(Box::new(move |inner| {
+            inner.inflight_bg_rpcs_global = inner.inflight_bg_rpcs_global.saturating_sub(1);
+            if let Some(count) = inner.inflight_bg_rpcs_by_plugin.get_mut(&plugin_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    inner.inflight_bg_rpcs_by_plugin.remove(&plugin_id);
+                }
             }
-        }
+        }));
     }
 }
 
@@ -207,29 +208,33 @@ fn spawn_async_rpc(
     thread_name: &str,
     op: impl FnOnce() -> std::result::Result<Body, ProtocolFault> + Send + 'static,
 ) -> Option<Body> {
-    {
-        let mut inner = handle.inner.lock().unwrap();
+    let pid_owned = plugin_id.to_owned();
+    let acquired = handle.with_state(move |inner| {
         let per_plugin = inner
             .inflight_bg_rpcs_by_plugin
-            .get(plugin_id)
+            .get(&pid_owned)
             .copied()
             .unwrap_or(0);
         if inner.inflight_bg_rpcs_global >= MAX_INFLIGHT_BACKGROUND_RPCS
             || per_plugin >= MAX_INFLIGHT_BACKGROUND_RPCS_PER_PLUGIN
         {
-            return Some(fault_body(
-                "ResourceExhausted",
-                "too many concurrent background plugin RPCs",
-            ));
+            return false;
         }
         inner.inflight_bg_rpcs_global += 1;
         *inner
             .inflight_bg_rpcs_by_plugin
-            .entry(plugin_id.to_owned())
+            .entry(pid_owned)
             .or_insert(0) += 1;
+        true
+    });
+    if !acquired {
+        return Some(fault_body(
+            "ResourceExhausted",
+            "too many concurrent background plugin RPCs",
+        ));
     }
     let guard = InflightGuard {
-        inner: Arc::clone(&handle.inner),
+        cmd_tx: handle.cmd_tx.clone(),
         plugin_id: plugin_id.to_owned(),
     };
     let tx = reply_tx.clone();

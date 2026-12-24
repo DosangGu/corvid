@@ -20,10 +20,7 @@ pub(super) fn resolve_effective_host(
 ) -> Result<Option<Uuid>, ProtocolFault> {
     let known_host = match workspace_id {
         Some(ws) => {
-            let mediator = {
-                let inner = handle.inner.lock().unwrap();
-                Arc::clone(&inner.mediator)
-            };
+            let mediator = handle.with_state(|inner| Arc::clone(&inner.mediator));
             mediator.workspace_host(ws)
         }
         None => None,
@@ -64,10 +61,7 @@ fn resolve_workspace_mediator(
         .map(Uuid::parse_str)
         .transpose()
         .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid host_id"))?;
-    let mediator = {
-        let inner = handle.inner.lock().unwrap();
-        Arc::clone(&inner.mediator)
-    };
+    let mediator = handle.with_state(|inner| Arc::clone(&inner.mediator));
     let known_host = mediator.workspace_host(workspace_id);
     if let (Some(requested), Some(known)) = (requested_host, known_host)
         && requested != known
@@ -78,10 +72,12 @@ fn resolve_workspace_mediator(
         ));
     }
     let effective_host = requested_host.or(known_host);
-    let inner = handle.inner.lock().unwrap();
-    inner
-        .registry
-        .authorize_target(plugin_id, permission, effective_host, Some(workspace_uuid))?;
+    let pid = plugin_id.to_owned();
+    handle.with_state(move |inner| {
+        inner
+            .registry
+            .authorize_target(&pid, permission, effective_host, Some(workspace_uuid))
+    })?;
     Ok(mediator)
 }
 
