@@ -14,12 +14,14 @@ use corvid_protocol::{
 
 use uuid::Uuid;
 
+use super::INPUT_CHUNK;
+#[cfg(not(unix))]
+use super::RESIZE_INTERVAL;
 use super::kitty_keyboard::KeyTranslator;
 use super::tty_ui::{
     PendingResize, TerminalNotificationMode, TuiTerminalModes, clipboard_write_enabled,
     format_tty_notification, wrap_synchronized_frame,
 };
-use super::{INPUT_CHUNK, RESIZE_INTERVAL};
 use crate::attach::keys::Decoder;
 use crate::attach::tty::Tty;
 use crate::transport::endpoint::TuiConnection;
@@ -164,40 +166,104 @@ impl Interactive {
 
     pub(super) async fn run(&mut self, tty: &Tty) -> Result<u32> {
         let mut buffer = [0; INPUT_CHUNK];
-        let mut next_resize = Instant::now();
-        loop {
-            let input_deadline = self.keys.deadline();
-            let resized = async {
-                {
+        self.resize().await?;
+        #[cfg(unix)]
+        {
+            let mut resize_recheck = false;
+            let mut sigwinch_failed = false;
+            let mut sigwinch = std::pin::pin!(wait_sigwinch());
+            loop {
+                let input_deadline = self.keys.deadline();
+                let resize_deadline = self.pending_resize.as_ref().map(|resize| resize.deadline);
+                let fallback_resize = async {
+                    if sigwinch_failed {
+                        compio::time::sleep(Duration::from_millis(50)).await;
+                    } else {
+                        pending::<()>().await;
+                    }
+                };
+                corvid_async::select! {
+                    item = self.connection.next_frame() => {
+                        let frame = item?.context("daemon closed the attached connection")?;
+                        if let Some(status) = self.receive(tty, frame).await? {
+                            return Ok(status);
+                        }
+                    }
+                    count = tty.read(&mut buffer) => {
+                        let count = count?;
+                        if count == 0 {
+                            return self.detach().await;
+                        }
+                        if self.restoring {
+                            continue;
+                        }
+                        let events = self.keys.feed(&buffer[..count], self.pending_resize.is_none())?;
+                        self.forward(tty, events).await?;
+                    }
+                    ok = &mut sigwinch, if !sigwinch_failed => {
+                        if ok {
+                            sigwinch.set(wait_sigwinch());
+                            if self.pending_resize.is_some() || self.keys.capturing_paste() {
+                                resize_recheck = true;
+                            } else {
+                                self.resize().await?;
+                            }
+                        } else {
+                            sigwinch_failed = true;
+                        }
+                    }
+                    _ = fallback_resize => {
+                        self.resize().await?;
+                    }
+                    _ = wait_until(resize_deadline) => {
+                        self.resize().await?;
+                    }
+                    _ = wait_until(input_deadline) => {
+                        let events = self.keys.expire()?;
+                        self.forward(tty, events).await?;
+                    }
+                }
+                if resize_recheck && self.pending_resize.is_none() && !self.keys.capturing_paste() {
+                    resize_recheck = false;
+                    self.resize().await?;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut next_resize = Instant::now() + RESIZE_INTERVAL;
+            loop {
+                let input_deadline = self.keys.deadline();
+                let resized = async {
                     sleep_until(next_resize).await;
                     let now = Instant::now();
                     let offset = now.saturating_duration_since(next_resize).as_nanos()
                         % RESIZE_INTERVAL.as_nanos();
                     next_resize = now + RESIZE_INTERVAL - Duration::from_nanos(offset as u64);
-                }
-            };
-            corvid_async::select! {
-                item = self.connection.next_frame() => {
-                    let frame = item?.context("daemon closed the attached connection")?;
-                    if let Some(status) = self.receive(tty, frame).await? {
-                        return Ok(status);
+                };
+                corvid_async::select! {
+                    item = self.connection.next_frame() => {
+                        let frame = item?.context("daemon closed the attached connection")?;
+                        if let Some(status) = self.receive(tty, frame).await? {
+                            return Ok(status);
+                        }
                     }
-                }
-                count = tty.read(&mut buffer) => {
-                    let count = count?;
-                    if count == 0 {
-                        return self.detach().await;
+                    count = tty.read(&mut buffer) => {
+                        let count = count?;
+                        if count == 0 {
+                            return self.detach().await;
+                        }
+                        if self.restoring {
+                            continue;
+                        }
+                        let events = self.keys.feed(&buffer[..count], self.pending_resize.is_none())?;
+                        self.forward(tty, events).await?;
                     }
-                    if self.restoring {
-                        continue;
+                    _ = resized => self.resize().await?,
+                    _ = wait_until(input_deadline) => {
+                        let events = self.keys.expire()?;
+                        self.forward(tty, events).await?;
                     }
-                    let events = self.keys.feed(&buffer[..count], self.pending_resize.is_none())?;
-                    self.forward(tty, events).await?;
-                }
-                _ = resized => self.resize().await?,
-                _ = wait_until(input_deadline) => {
-                    let events = self.keys.expire()?;
-                    self.forward(tty, events).await?;
                 }
             }
         }
@@ -523,6 +589,13 @@ pub(super) fn peer_disconnected(error: &std::io::Error) -> bool {
             | ErrorKind::ConnectionAborted
             | ErrorKind::NotConnected
     )
+}
+
+#[cfg(unix)]
+async fn wait_sigwinch() -> bool {
+    compio::signal::unix::signal(nix::libc::SIGWINCH)
+        .await
+        .is_ok()
 }
 
 pub(super) async fn wait_until(deadline: Option<Instant>) {
