@@ -61,5 +61,5 @@ pub use supervisor::{
     BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL,
     ExecutableFingerprint, FINGERPRINT_HASH_LIMIT_BYTES, PluginFingerprint, PluginSupervisor,
     ReconcileMode, StoreFingerprint, executable_fingerprint, reconcile_registry_update,
-    retire_and_shutdown, run_reconcile_loop, store_fingerprint,
+    retire_and_shutdown, run_reconcile_loop, run_watch_reconcile_loop, store_fingerprint,
 };

@@ -13,6 +13,8 @@ use crate::manifest::{
 use crate::server::ExtensionServerHandle;
 
 pub mod fingerprint;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fs_watch;
 pub mod policy;
 pub mod reconcile;
 
@@ -26,7 +28,7 @@ pub use policy::{
 };
 pub use reconcile::{
     BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL, ReconcileMode,
-    reconcile_registry_update, retire_and_shutdown, run_reconcile_loop,
+    reconcile_registry_update, retire_and_shutdown, run_reconcile_loop, run_watch_reconcile_loop,
 };
 
 use policy::{SpawnedMeta, build_sandbox_policy, effective_dependency_plan};
@@ -67,6 +69,18 @@ impl PluginSupervisor {
 
     pub fn set_extension_handle(&mut self, handle: ExtensionServerHandle) {
         self.extension_handle = Some(handle);
+    }
+
+    pub fn has_children(&self) -> bool {
+        !self.children.is_empty()
+    }
+
+    pub fn next_retry_deadline(&self) -> Option<Instant> {
+        self.crash_states
+            .values()
+            .filter(|state| state.consecutive_crashes < MAX_CONSECUTIVE_CRASHES)
+            .map(|state| state.next_retry_at)
+            .min()
     }
 
     pub fn with_crash_backoff(mut self, base: Duration) -> Self {

@@ -5,8 +5,8 @@ use corvid_agent_deck_ui::deck_core::model::{
 };
 use corvid_agent_deck_ui::deck_core::provider::run_display_name as provider;
 use corvid_agent_deck_ui::deck_core::status::{
-    StatusColor, card_title, connection_text, observation_age, placement_label,
-    sanitize_display_text, short_id, status,
+    StatusColor, card_title, connection_text, observation_age, observation_age_next_refresh,
+    placement_label, sanitize_display_text, short_id, status,
 };
 use corvid_agent_deck_ui::deck_core::{
     actions::{Actions, FocusAction},
@@ -80,6 +80,7 @@ impl DeckView {
                     .ready()
                 {
                     view.window.hide(window);
+                    view.session.signal.notify();
                     false
                 } else {
                     true
@@ -161,6 +162,7 @@ impl DeckView {
     fn submit(&mut self, snapshot: &Arc<Snapshot>, action: crate::runtime::catalog::DeckAction) {
         self.actions
             .send(|id| self.session.catalog.submit(id, snapshot.clone(), action));
+        self.session.signal.notify();
     }
 
     fn set_page(&mut self, page: u32) {
@@ -179,6 +181,43 @@ impl DeckView {
     fn focus_run(&mut self, snapshot: Arc<Snapshot>, key: DeckRunKey, require_card: bool) {
         self.actions
             .send(|id| self.session.catalog.focus(id, snapshot, key, require_card));
+        self.session.signal.notify();
+    }
+
+    pub(crate) fn next_refresh_delay(&self) -> Option<std::time::Duration> {
+        if !self.window.is_visible() {
+            return None;
+        }
+        let mut best: Option<std::time::Duration> = None;
+        let mut consider = |delay: std::time::Duration| {
+            best = Some(best.map_or(delay, |prev| prev.min(delay)));
+        };
+        if let Some(expiry) = self.actions.next_expiry() {
+            consider(expiry.saturating_duration_since(std::time::Instant::now()));
+        }
+        let now = now_ms();
+        for host in self.catalog_view.hosts.values() {
+            for page in &host.pages {
+                for slot in &page.data.slots {
+                    if let Some(observed) =
+                        slot.run.as_ref().and_then(|run| run.last_observed_unix_ms)
+                        && let Some(delay) = observation_age_next_refresh(observed, now)
+                    {
+                        consider(delay);
+                    }
+                }
+                for run in &page.data.overflow {
+                    if let Some(observed) = run.last_observed_unix_ms
+                        && let Some(delay) = observation_age_next_refresh(observed, now)
+                    {
+                        consider(delay);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        consider(std::time::Duration::from_secs(5));
+        best
     }
 
     pub(crate) fn refresh(

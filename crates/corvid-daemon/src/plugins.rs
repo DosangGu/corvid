@@ -10,7 +10,7 @@ use corvid_extension_host::{
     ExtensionHostEvent, ExtensionHostMediator, ExtensionRegistry, ExtensionServer,
     ExtensionServerHandle, PluginKind, PluginPaneLaunchState, PluginPermission, PluginScope,
     PluginSupervisor, PluginTrust, ReconcileMode, default_plugin_dirs, primary_user_plugins_dir,
-    retire_and_shutdown, run_reconcile_loop, store_fingerprint,
+    retire_and_shutdown, run_watch_reconcile_loop, store_fingerprint,
 };
 use corvid_hub::{HubHandle, HubServer, UnavailableActions, extract_host_snapshot_from_entities};
 use corvid_protocol::wire::{
@@ -423,7 +423,7 @@ impl DaemonPlugins {
 
             let (reconcile_stop_tx, reconcile_stop_rx) = async_channel::bounded::<()>(1);
             let reconcile_ext_dir = ext_runtime_dir.clone();
-            let reconcile_task = compio::runtime::spawn(run_reconcile_loop(
+            let reconcile_task = compio::runtime::spawn(run_watch_reconcile_loop(
                 reconcile_stop_rx,
                 Arc::clone(&supervisor),
                 ext_handle.clone(),
