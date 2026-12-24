@@ -46,13 +46,11 @@ async fn wait_fs_change(watcher: Option<&mut super::fs_watch::StoreWatcher>) -> 
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn wait_sigchld(enabled: bool) -> bool {
-    if !enabled {
-        return std::future::pending::<bool>().await;
+async fn wait_sigchld(watcher: Option<&mut corvid_async::signal::UnixSignalStream>) {
+    match watcher {
+        Some(watcher) => watcher.recv().await,
+        None => std::future::pending::<()>().await,
     }
-    compio::signal::unix::signal(nix::libc::SIGCHLD)
-        .await
-        .is_ok()
 }
 
 fn supervisor_schedule(supervisor: &Mutex<PluginSupervisor>) -> (bool, Option<Instant>) {
@@ -261,19 +259,11 @@ pub async fn run_watch_reconcile_loop(
         let mut watcher =
             super::fs_watch::StoreWatcher::new(&bundled_dirs, &user_dirs, state_dir.as_deref())
                 .ok();
-        let mut sigchld_failed = false;
-        let mut sigchld = std::pin::pin!(wait_sigchld(false));
-        let mut sigchld_armed = false;
+        let mut sigchld =
+            corvid_async::signal::subscribe(corvid_async::signal::UnixSignal::Chld).ok();
         loop {
             let (has_children, next_retry) = supervisor_schedule(&supervisor);
-            let watch_children = has_children && !sigchld_failed;
-            if watch_children && !sigchld_armed {
-                sigchld.set(wait_sigchld(true));
-                sigchld_armed = true;
-            } else if !watch_children && sigchld_armed {
-                sigchld.set(wait_sigchld(false));
-                sigchld_armed = false;
-            }
+            let watch_children = has_children && sigchld.is_some();
             let delay = if watcher.is_none() {
                 let retry_delay = next_retry.map(|d| d.saturating_duration_since(Instant::now()));
                 Some(retry_delay.map_or(interval, |d| d.min(interval)))
@@ -283,6 +273,11 @@ pub async fn run_watch_reconcile_loop(
             let wake = {
                 let stop = stop_rx.recv();
                 let fs_change = wait_fs_change(watcher.as_mut());
+                let child_exit = wait_sigchld(if watch_children {
+                    sigchld.as_mut()
+                } else {
+                    None
+                });
                 let server_change = server_events.changed();
                 let timer = wait_optional(delay);
                 corvid_async::select! {
@@ -294,15 +289,7 @@ pub async fn run_watch_reconcile_loop(
                         }
                         WatchWake::FsChange
                     }
-                    ok = &mut sigchld, if watch_children => {
-                        sigchld_armed = false;
-                        if ok {
-                            WatchWake::ChildExit
-                        } else {
-                            sigchld_failed = true;
-                            continue;
-                        }
-                    }
+                    () = child_exit => WatchWake::ChildExit,
                     changed = server_change => {
                         if changed.is_err() {
                             WatchWake::Stop

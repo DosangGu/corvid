@@ -125,8 +125,8 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         let watchdog_plugins = std::sync::Arc::clone(&windows.0.plugin_shutdown);
         if let Err(err) = corvid_async::task::worker("corvid-desktop-signal", move |runtime| {
             let received = runtime.block_on(async {
-                let term = compio::signal::unix::signal(libc::SIGTERM);
-                let int = compio::signal::unix::signal(libc::SIGINT);
+                let term = corvid_async::signal::signal(corvid_async::signal::UnixSignal::Term);
+                let int = corvid_async::signal::signal(corvid_async::signal::UnixSignal::Int);
                 corvid_async::select! {
                     res = term => res.is_ok(),
                     res = int => res.is_ok(),

@@ -80,8 +80,8 @@ pub fn run_foreground_with_options(
         let signal = async {
             #[cfg(unix)]
             corvid_async::select! {
-                result = compio::signal::unix::signal(nix::libc::SIGTERM) => result,
-                result = compio::signal::ctrl_c() => result,
+                result = corvid_async::signal::signal(corvid_async::signal::UnixSignal::Term) => result,
+                result = corvid_async::signal::ctrl_c() => result,
             }
             #[cfg(windows)]
             compio::signal::ctrl_c().await

@@ -36,7 +36,7 @@ plugin-runtime = [
 [dependencies]
 anyhow.workspace = true
 async-channel = { workspace = true, optional = true }
-compio = { workspace = true, features = ["signal"], optional = true }
+compio = { workspace = true, optional = true }
 corvid-async = { workspace = true, optional = true }
 corvid-hub = { workspace = true, optional = true }
 corvid-protocol.workspace = true
