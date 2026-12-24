@@ -180,8 +180,8 @@ impl Worker {
                 self.set_phase(PHASE_TICK_SLEEP);
                 let outcome = self.wakeup.wait(extra_fd, timeout);
                 if outcome.fd_ready {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if let Some(terminal) = self.terminal.as_mut() {
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         terminal.session.drain_event();
                     }
                     self.needs_poll = true;
