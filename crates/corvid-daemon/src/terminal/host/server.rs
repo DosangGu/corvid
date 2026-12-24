@@ -141,6 +141,7 @@ fn load_cold_seed_from_env(
         max_uncompressed_bytes,
         kitty_policy,
         banner_label,
+        viewport: None,
     })
 }
 
@@ -1105,6 +1106,7 @@ mod tests {
             max_uncompressed_bytes: 16 * 1024 * 1024,
             kitty_policy: corvid_vt::KittyGraphicsPolicy::disabled(),
             banner_label: "2026-12-18 09:00 UTC".to_owned(),
+            viewport: None,
         };
         let host_dir2 = root.path().join("host-2");
         let _dir2 = crate::runtime::platform::StateDirectory::create_all(&host_dir2).unwrap();

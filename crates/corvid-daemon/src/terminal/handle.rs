@@ -140,7 +140,16 @@ pub(crate) struct Render {
 }
 
 pub(super) enum Command {
-    Restore(Launch, oneshot::Sender<Reply<Uuid>>),
+    Restore(
+        Launch,
+        Option<(TuiViewport, Keymap)>,
+        oneshot::Sender<Reply<Uuid>>,
+    ),
+    SyncIdleViewport {
+        viewport: TuiViewport,
+        location: Location,
+        keymap: Keymap,
+    },
     Transfer(
         InputRoute,
         AttachSpec,
@@ -197,12 +206,29 @@ pub(crate) fn worker_phase_name(code: u8) -> &'static str {
 }
 
 impl TerminalHandle {
-    pub(crate) async fn restore(&self, launch: Launch) -> Reply<Uuid> {
+    pub(crate) async fn restore(
+        &self,
+        launch: Launch,
+        preferred_viewport: Option<(TuiViewport, Keymap)>,
+    ) -> Reply<Uuid> {
         let (send, receive) = oneshot::channel();
         self.commands
-            .try_send(Command::Restore(launch, send))
+            .try_send(Command::Restore(launch, preferred_viewport, send))
             .map_err(|_| overloaded())?;
         timeout_reply(receive).await
+    }
+
+    pub(crate) fn sync_idle_viewport(
+        &self,
+        viewport: TuiViewport,
+        location: Location,
+        keymap: Keymap,
+    ) {
+        let _ = self.commands.try_send(Command::SyncIdleViewport {
+            viewport,
+            location,
+            keymap,
+        });
     }
 
     pub(crate) fn start(scope: LaunchScope) -> (Self, Task) {
@@ -219,7 +245,7 @@ impl TerminalHandle {
         Ok((handle, worker))
     }
 
-    pub(super) fn try_preview_snapshot(&self) -> Option<PreviewSnapshotReply> {
+    pub(crate) fn try_preview_snapshot(&self) -> Option<PreviewSnapshotReply> {
         let (send, reply) = oneshot::channel();
         self.commands
             .try_send(Command::PreviewSnapshot(send))

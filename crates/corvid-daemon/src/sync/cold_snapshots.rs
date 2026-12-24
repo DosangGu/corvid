@@ -5,6 +5,7 @@ use std::sync::{Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, ensure};
+use corvid_core::Viewport;
 use corvid_vt::{KittyGraphicsPolicy, TerminalScreen};
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -173,6 +174,7 @@ pub(crate) struct ColdSnapshotSeed {
     pub(crate) max_uncompressed_bytes: u64,
     pub(crate) kitty_policy: KittyGraphicsPolicy,
     pub(crate) banner_label: String,
+    pub(crate) viewport: Option<Viewport>,
 }
 
 #[derive(Clone)]
@@ -438,6 +440,7 @@ impl ColdSnapshotManager {
             max_uncompressed_bytes: max_uncompressed_bytes(header.includes_kitty_images),
             kitty_policy,
             banner_label: format_utc_timestamp(header.saved_unix_secs),
+            viewport: Viewport::new(header.cols, header.rows).ok(),
         })
     }
 
@@ -1395,6 +1398,141 @@ mod tests {
                 .unwrap();
 
             assert!(!state.join("snapshots").exists());
+        }
+
+        #[compio::test]
+        async fn restore_uses_workspace_viewport_or_cold_snapshot_viewport() {
+            let (root, state) = test_state_dir();
+            let work_dir = root.path().join("work");
+            std::fs::create_dir_all(&work_dir).unwrap();
+            let sleep_script = root.path().join("sleep.sh");
+            std::fs::write(&sleep_script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+            std::fs::set_permissions(&sleep_script, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+
+            let saved_size = Viewport::new(90, 55).unwrap();
+            let workspace_size = Viewport::new(84, 64).unwrap();
+            let pane_snap;
+            let pane_ws;
+            let loc = {
+                let directory = StateDirectory::create_all(&state).unwrap();
+                let lock = directory.lock_storage().unwrap();
+                let (_view, metadata, store_task) = metadata::start(directory, lock).unwrap();
+                let mut layout = Layout::empty_terminal();
+                pane_snap = layout.primary().unwrap();
+                pane_ws = layout
+                    .add_tab(pane_snap.workspace, "ws-tab".into())
+                    .unwrap();
+                metadata.update(Arc::new(layout));
+                let saved_resume = crate::sync::metadata::SavedProgramResume {
+                    argv: vec![sleep_script.to_str().unwrap().to_owned()],
+                    cwd: Some(work_dir.to_str().unwrap().to_owned()),
+                    cwd_required: true,
+                    owner_uid: Some(nix::unistd::geteuid().as_raw()),
+                    reported_unix_secs: 1_795_543_200,
+                };
+                metadata.observe_program_resume(pane_snap, Some(saved_resume.clone()));
+                metadata.observe_program_resume(pane_ws, Some(saved_resume));
+
+                let manager = Arc::new(
+                    ColdSnapshotManager::load(
+                        &state,
+                        "host-1".into(),
+                        ColdSnapshotBootOverride::ForceOn,
+                    )
+                    .unwrap(),
+                );
+                let workspaces =
+                    Workspaces::new_with_cold_snapshots(metadata, Some(Arc::clone(&manager)));
+
+                let mut target = shell_target(&work_dir, Some(pane_snap), "sleep 30");
+                target.viewport.outer = saved_size;
+                let active = workspaces
+                    .attach(Uuid::new_v4(), target, None)
+                    .await
+                    .expect("attach pane_snap");
+                workspaces
+                    .flush_cold_snapshots(Duration::from_secs(10))
+                    .await;
+                drop(active);
+                workspaces.shutdown().await.unwrap();
+                drop(workspaces);
+                timeout(Duration::from_secs(5), store_task.finish())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                (pane_snap, pane_ws)
+            };
+
+            let directory = StateDirectory::open(&state).unwrap();
+            let lock = directory.lock_storage().unwrap();
+            let (_view, metadata, store_task) = metadata::start(directory, lock).unwrap();
+            let manager = Arc::new(
+                ColdSnapshotManager::load(
+                    &state,
+                    "host-1".into(),
+                    ColdSnapshotBootOverride::ForceOn,
+                )
+                .unwrap(),
+            );
+            let workspaces = Workspaces::new_with_cold_snapshots(metadata, Some(manager));
+
+            // Case 1: without a client, restore uses the cold snapshot's saved viewport (90x55).
+            workspaces
+                .restore_workspace(
+                    &corvid_protocol::wire::RestoreWorkspace {
+                        workspace_id: loc.0.workspace.to_string(),
+                        pane_id: Some(loc.0.pane.to_string()),
+                        mode: corvid_protocol::wire::SessionRestoreMode::Resume as i32,
+                    },
+                    "restore-cold-size",
+                )
+                .await
+                .expect("restore pane_snap");
+            wait_for_viewport(&workspaces, loc.0.pane, saved_size).await;
+
+            // Case 2: with an attached client viewport (84x64), restore uses workspace viewport.
+            let mut target = shell_target(&work_dir, Some(loc.0), "sleep 30");
+            target.launch = None;
+            target.viewport.outer = workspace_size;
+            let active = workspaces
+                .attach(Uuid::new_v4(), target, None)
+                .await
+                .expect("attach at workspace_size");
+            workspaces
+                .restore_workspace(
+                    &corvid_protocol::wire::RestoreWorkspace {
+                        workspace_id: loc.1.workspace.to_string(),
+                        pane_id: Some(loc.1.pane.to_string()),
+                        mode: corvid_protocol::wire::SessionRestoreMode::Resume as i32,
+                    },
+                    "restore-ws-size",
+                )
+                .await
+                .expect("restore pane_ws");
+            wait_for_viewport(&workspaces, loc.1.pane, workspace_size).await;
+
+            drop(active);
+            workspaces.shutdown().await.unwrap();
+            drop(workspaces);
+            timeout(Duration::from_secs(5), store_task.finish())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        async fn wait_for_viewport(workspaces: &Workspaces, pane_id: Uuid, expected: Viewport) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if workspaces.preview_viewport(pane_id).await == Some(expected) {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for pane {pane_id} viewport {expected:?}"
+                );
+                sleep(Duration::from_millis(20)).await;
+            }
         }
     }
 }

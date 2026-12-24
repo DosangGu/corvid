@@ -22,6 +22,17 @@ const AUTO_RESTORE_CRASH_WINDOW_SECS: u64 = 60;
 const AUTO_RESTORE_MAX_RAPID_ATTEMPTS: u32 = 2;
 const AUTO_RESTORE_REQUEST_ID: &str = "daemon-startup-auto-restore";
 
+type PreferredViewport = (crate::terminal::TuiViewport, crate::terminal::Keymap);
+
+struct PendingRestore {
+    location: Location,
+    terminal: TerminalHandle,
+    launch: Launch,
+    cwd_required: bool,
+    resume_info: Option<ProgramResumeInfo>,
+    preferred_viewport: Option<PreferredViewport>,
+}
+
 pub(super) struct Attempt {
     request: String,
     result: PaneRestoreResult,
@@ -115,6 +126,10 @@ impl Workspaces {
                                     result: result.clone(),
                                 },
                             );
+                            let preferred_viewport = registry
+                                .workspace_viewports
+                                .get(&location.workspace)
+                                .copied();
                             let workspaces = workspaces.clone();
                             let task = spawn(async move {
                                 workspaces
@@ -124,6 +139,7 @@ impl Workspaces {
                                         launch,
                                         cwd_required,
                                         resume_info,
+                                        preferred_viewport,
                                     )
                                     .await;
                             });
@@ -155,6 +171,7 @@ impl Workspaces {
         mut launch: Launch,
         cwd_required: bool,
         resume_info: Option<ProgramResumeInfo>,
+        preferred_viewport: Option<PreferredViewport>,
     ) {
         let directory_ok = {
             let cwd = launch.cwd.clone();
@@ -172,7 +189,7 @@ impl Workspaces {
                 // Non-required OS fallback CWD no longer exists; fall back to default shell dir.
                 launch.cwd = None;
             }
-            match terminal.restore(launch).await {
+            match terminal.restore(launch, preferred_viewport).await {
                 Ok(id) => {
                     let mut result =
                         pane_result_with_info(location, PaneRestoreStatus::Resumed, resume_info);
@@ -183,7 +200,8 @@ impl Workspaces {
             }
         };
         let succeeded = result.status() == PaneRestoreStatus::Resumed;
-        self.registry
+        let catch_up_viewport = self
+            .registry
             .request(move |registry| {
                 if let Some(slot) = registry.slots.get_mut(&location.pane) {
                     slot.reserved = false;
@@ -193,9 +211,21 @@ impl Workspaces {
                 }
                 if !succeeded {
                     registry.sweep();
+                    return None;
                 }
+                if registry.pane_claims.contains_key(&location.pane) {
+                    return None;
+                }
+                let latest = registry
+                    .workspace_viewports
+                    .get(&location.workspace)
+                    .copied()?;
+                (Some(latest) != preferred_viewport).then_some(latest)
             })
             .await;
+        if let Some((latest_viewport, latest_keymap)) = catch_up_viewport {
+            terminal.sync_idle_viewport(latest_viewport, location, latest_keymap);
+        }
     }
 
     /// Automatically restores eligible empty panes at daemon startup when
@@ -319,13 +349,7 @@ impl Workspaces {
                 .iter()
                 .map(|(location, _, resume_info)| (*location, resume_info.clone()))
                 .collect();
-            let batch: Vec<(
-                Location,
-                TerminalHandle,
-                Launch,
-                bool,
-                Option<ProgramResumeInfo>,
-            )> = self
+            let batch: Vec<PendingRestore> = self
                 .transaction(move |registry, workspaces| {
                     let mut batch = Vec::new();
                     for (location, resume_info) in chunk_locations {
@@ -348,6 +372,10 @@ impl Workspaces {
                             });
                         match prepared {
                             Ok((launch, cwd_required, terminal)) => {
+                                let preferred_viewport = registry
+                                    .workspace_viewports
+                                    .get(&location.workspace)
+                                    .copied();
                                 registry.restores.insert(
                                     location.pane,
                                     Attempt {
@@ -359,7 +387,14 @@ impl Workspaces {
                                         ),
                                     },
                                 );
-                                batch.push((location, terminal, launch, cwd_required, resume_info));
+                                batch.push(PendingRestore {
+                                    location,
+                                    terminal,
+                                    launch,
+                                    cwd_required,
+                                    resume_info,
+                                    preferred_viewport,
+                                });
                             }
                             Err(error) => {
                                 registry.restores.insert(
@@ -376,11 +411,16 @@ impl Workspaces {
                 })
                 .await;
 
-            join_all(batch.into_iter().map(
-                |(location, terminal, launch, cwd_required, resume_info)| {
-                    self.run_restore(location, terminal, launch, cwd_required, resume_info)
-                },
-            ))
+            join_all(batch.into_iter().map(|item| {
+                self.run_restore(
+                    item.location,
+                    item.terminal,
+                    item.launch,
+                    item.cwd_required,
+                    item.resume_info,
+                    item.preferred_viewport,
+                )
+            }))
             .await;
         }
     }

@@ -166,6 +166,7 @@ pub(crate) struct Registry {
     terminal_hosts: HashMap<Uuid, (Option<String>, bool)>,
     terminal_exits: HashMap<Uuid, TerminalExitStatus>,
     clients: HashMap<Uuid, Client>,
+    workspace_viewports: HashMap<Uuid, (TuiViewport, Keymap)>,
     generation: u64,
     pane_claims: HashMap<Uuid, Claim>,
     pending_exit_closes: HashMap<Uuid, (Uuid, Location)>,
@@ -295,6 +296,7 @@ impl Workspaces {
                 terminal_hosts: HashMap::new(),
                 terminal_exits: HashMap::new(),
                 clients: HashMap::new(),
+                workspace_viewports: HashMap::new(),
                 generation: 0,
                 pane_claims: HashMap::new(),
                 pending_exit_closes: HashMap::new(),
@@ -630,6 +632,7 @@ impl Workspaces {
             .await?;
         let (stale, changed) = outcome;
         if !changed {
+            self.sync_idle_viewports(&stale).await;
             return Ok(stale);
         }
         let _ = stale.terminal.retire_view(stale.route).await;
@@ -915,12 +918,60 @@ impl Workspaces {
     }
 
     pub(crate) async fn record_view(&self, active: &Active) {
-        let active = active.view();
+        let active_view = active.view();
         self.registry
             .request(move |registry| {
-                registry.record_view(&active);
+                registry.record_view(&active_view);
             })
-            .await
+            .await;
+        self.sync_idle_viewports(active).await;
+    }
+
+    pub(crate) async fn sync_idle_viewports(&self, active: &Active) {
+        let active_view = active.view();
+        let targets: Option<(Keymap, Vec<(Location, TerminalHandle)>)> = self
+            .registry
+            .request(move |registry| {
+                let keymap = registry.clients.get(&active_view.route.client_id)?.keymap;
+                let layout = registry.metadata.layout();
+                let mut idle = Vec::new();
+                for location in layout.locations() {
+                    if location.workspace != active_view.location.workspace
+                        || location.pane == active_view.location.pane
+                        || registry.pane_claims.contains_key(&location.pane)
+                    {
+                        continue;
+                    }
+                    let Some(slot) = registry.slots.get(&location.pane) else {
+                        continue;
+                    };
+                    if !slot.reserved && slot.terminal.has_live_terminal() {
+                        idle.push((location, slot.terminal.clone()));
+                    }
+                }
+                Some((keymap, idle))
+            })
+            .await;
+        let Some((keymap, idle)) = targets else {
+            return;
+        };
+        for (location, terminal) in idle {
+            terminal.sync_idle_viewport(active_view.viewport, location, keymap);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn preview_viewport(&self, pane_id: Uuid) -> Option<Viewport> {
+        let rx = self
+            .registry
+            .request(move |registry| {
+                registry
+                    .slots
+                    .get(&pane_id)
+                    .and_then(|slot| slot.terminal.try_preview_snapshot())
+            })
+            .await?;
+        rx.await.ok()?.ok().map(|(viewport, _)| viewport)
     }
 
     pub(crate) async fn preview_handles(
@@ -1826,6 +1877,11 @@ impl Registry {
             }
             if view.is_some() {
                 let layout = self.metadata.layout();
+                self.workspace_viewports.retain(|workspace, _| {
+                    layout.locations().any(|loc| loc.workspace == *workspace)
+                });
+                self.workspace_viewports
+                    .insert(active.location.workspace, (active.viewport, client.keymap));
                 client.tabs.retain(|_, location| layout.contains(*location));
                 client
                     .workspaces
@@ -2113,6 +2169,7 @@ mod observation_tests {
             terminal_hosts: HashMap::new(),
             terminal_exits: HashMap::new(),
             clients: HashMap::new(),
+            workspace_viewports: HashMap::new(),
             generation: 0,
             pane_claims: HashMap::new(),
             pending_exit_closes: HashMap::new(),
@@ -2216,6 +2273,7 @@ mod restart_tests {
             terminal_hosts: HashMap::new(),
             terminal_exits: HashMap::new(),
             clients: HashMap::new(),
+            workspace_viewports: HashMap::new(),
             generation: 0,
             pane_claims: HashMap::new(),
             pending_exit_closes: HashMap::new(),
@@ -2348,6 +2406,165 @@ mod restart_tests {
 
         drop(active);
         workspaces.release(client_id).await;
+        workspaces.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_preview_viewport(
+        workspaces: &super::Workspaces,
+        pane_id: Uuid,
+        expected: corvid_core::Viewport,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if workspaces.preview_viewport(pane_id).await == Some(expected) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for pane {pane_id} preview viewport {expected:?}"
+            );
+            crate::runtime::executor::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    fn sleep_attach_target(
+        location: corvid_core::layout::Location,
+        viewport: corvid_core::Viewport,
+    ) -> super::AttachTarget {
+        super::AttachTarget {
+            workspace: Some(location.workspace),
+            tab: Some(location.tab),
+            pane: Some(location.pane),
+            new_workspace: None,
+            workspace_directory: None,
+            new_tab: None,
+            fallback_directory: None,
+            keymap: crate::terminal::Keymap::default(),
+            viewport: super::TuiViewport {
+                outer: viewport,
+                status_bar: false,
+                cell_width_px: 0,
+                cell_height_px: 0,
+            },
+            launch: Some(crate::terminal::Launch {
+                argv: ["/bin/sleep", "30"].map(std::ffi::OsString::from).to_vec(),
+                if_empty: true,
+                ..Default::default()
+            }),
+            take_over: false,
+            resume_token: None,
+            expected_terminal: None,
+            terminal_id: None,
+            issue_resume_token: false,
+            offer_recovery: false,
+            terminal_colors: None,
+            palette_shortcut_hint: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[compio::test]
+    async fn attaching_with_new_viewport_pre_resizes_unleased_idle_tabs_only() {
+        use super::Workspaces;
+        use corvid_core::Viewport;
+
+        let mut layout = Layout::empty_terminal();
+        let tab1 = layout.primary().unwrap();
+        let tab2 = layout.add_tab(tab1.workspace, "tab-2".into()).unwrap();
+        let tab3 = layout.add_tab(tab1.workspace, "tab-3".into()).unwrap();
+        let workspaces = Workspaces::new(MetadataUpdates::in_memory(layout));
+        let landscape = Viewport::new(120, 30).unwrap();
+        let leased_size = Viewport::new(100, 28).unwrap();
+        let portrait = Viewport::new(80, 60).unwrap();
+
+        let client1 = Uuid::new_v4();
+        let active1 = workspaces
+            .attach(client1, sleep_attach_target(tab1, landscape), None)
+            .await
+            .expect("attach tab1 landscape");
+        let client2 = Uuid::new_v4();
+        let active2 = workspaces
+            .attach(client2, sleep_attach_target(tab2, landscape), None)
+            .await
+            .expect("attach tab2 landscape");
+        let client3 = Uuid::new_v4();
+        let active3 = workspaces
+            .attach(client3, sleep_attach_target(tab3, leased_size), None)
+            .await
+            .expect("attach tab3 leased");
+
+        // Detach client1 and client2 so tab1 and tab2 are idle; tab3 stays leased by client3.
+        drop(active1);
+        workspaces.release(client1).await;
+        drop(active2);
+        workspaces.release(client2).await;
+
+        let client1_portrait = Uuid::new_v4();
+        let active1_portrait = workspaces
+            .attach(client1_portrait, sleep_attach_target(tab1, portrait), None)
+            .await
+            .expect("attach tab1 portrait");
+
+        wait_for_preview_viewport(&workspaces, tab2.pane, portrait).await;
+        wait_for_preview_viewport(&workspaces, tab3.pane, leased_size).await;
+
+        drop(active1_portrait);
+        workspaces.release(client1_portrait).await;
+        drop(active3);
+        workspaces.release(client3).await;
+        workspaces.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[compio::test]
+    async fn resizing_active_view_pre_resizes_unleased_idle_tabs() {
+        use super::Workspaces;
+        use crate::terminal::Action;
+        use corvid_core::Viewport;
+
+        let mut layout = Layout::empty_terminal();
+        let tab1 = layout.primary().unwrap();
+        let tab2 = layout.add_tab(tab1.workspace, "tab-2".into()).unwrap();
+        let workspaces = Workspaces::new(MetadataUpdates::in_memory(layout));
+        let landscape = Viewport::new(120, 30).unwrap();
+        let portrait = Viewport::new(80, 60).unwrap();
+
+        let client1 = Uuid::new_v4();
+        let mut active1 = workspaces
+            .attach(client1, sleep_attach_target(tab1, landscape), None)
+            .await
+            .expect("attach tab1");
+        let client2 = Uuid::new_v4();
+        let active2 = workspaces
+            .attach(client2, sleep_attach_target(tab2, landscape), None)
+            .await
+            .expect("attach tab2");
+        drop(active2);
+        workspaces.release(client2).await;
+
+        active1
+            .terminal
+            .action(
+                client1,
+                None,
+                Action::Resize {
+                    connection_generation: active1.route.connection_generation,
+                    viewport: portrait,
+                    cell_width_px: 0,
+                    cell_height_px: 0,
+                },
+            )
+            .await
+            .expect("resize active tab");
+        active1.viewport.outer = portrait;
+        workspaces.record_view(&active1).await;
+
+        wait_for_preview_viewport(&workspaces, tab2.pane, portrait).await;
+
+        drop(active1);
+        workspaces.release(client1).await;
         workspaces.shutdown().await.unwrap();
     }
 }
