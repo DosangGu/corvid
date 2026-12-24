@@ -132,13 +132,37 @@ def handoff_with_launch_error(dock, app, *args):
     executable = app / "Contents/MacOS/corvid-desktop"
     held = app.parent / "held-desktop"
     log = app.parent / "interrupted-launch.log"
+    if log.exists():
+        log.unlink()
+    env = dict(os.environ, CORVID_RELAUNCH_NO_ALERT="1")
     try:
-        with log.open("wb") as errors:
-            previous_pid = run(dock, "handoff-with-launch-error", app, *args, stderr=errors)
+        result = subprocess.run(
+            [str(dock), "handoff-with-launch-error", f"--relaunch-stderr={log}", str(app), *(str(a) for a in args)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if result.returncode != 0:
+            relaunch_log = log.read_text(errors="replace") if log.exists() else "<missing>"
+            inspect = subprocess.run(
+                [str(dock), "inspect", str(app), str(args[0])],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            raise AssertionError(
+                f"dock-test handoff-with-launch-error failed (rc={result.returncode}):\n"
+                f"dock-test stderr:\n{result.stderr}\n"
+                f"relaunch stderr:\n{relaunch_log}\n"
+                f"inspect:\n{inspect.stdout}{inspect.stderr}"
+            )
+        previous_pid = result.stdout.strip()
         deadline = time.monotonic() + 10
-        while b"Retrying Desktop launch:" not in log.read_bytes():
+        while not log.exists() or b"Retrying Desktop launch:" not in log.read_bytes():
             if time.monotonic() >= deadline:
-                raise AssertionError(f"No launch retry after the failed open: {log.read_text()}")
+                relaunch_log = log.read_text(errors="replace") if log.exists() else "<missing>"
+                raise AssertionError(f"No launch retry after the failed open: {relaunch_log}")
             time.sleep(0.05)
         return previous_pid
     finally:
