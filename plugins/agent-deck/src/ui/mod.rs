@@ -475,6 +475,7 @@ fn pointer_can_hover_window(window: &Window) -> bool {
     cfg!(target_os = "macos") || window.is_window_hovered()
 }
 
+// Temporary GPUI 0.3.0 workaround; tracked for removal by the TODO in crates/corvid-desktop/src/platform/windows_hover.rs.
 fn clear_pointer_hover(window: &mut Window, cx: &mut gpui::App) {
     let viewport = gpui::Bounds::new(gpui::Point::default(), window.viewport_size());
     if !viewport.contains(&window.mouse_position()) {

@@ -19,6 +19,7 @@ const SUBCLASS_ID: usize = 1;
 const SNAP_DISTANCE: i32 = 12;
 const FLAG_PINNED: usize = 1 << 0;
 const FLAG_RESIZABLE: usize = 1 << 1;
+// Temporary GPUI 0.3.0 workaround; tracked for removal by the TODO in crates/corvid-desktop/src/platform/windows_hover.rs.
 const FLAG_POINTER_INSIDE: usize = 1 << 2;
 const FLAG_OFF_WINDOW_ALT: usize = 1 << 3;
 const OFF_WINDOW_COORD: i16 = -10_000;
