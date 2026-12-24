@@ -63,6 +63,16 @@ gh run rerun --repo DosangGu/corvid --job "$JOB_ID"
 
 Record the job link, runner label, and queue duration in [issue #399](https://github.com/DosangGu/corvid/issues/399).
 
+For persistent hosted capacity outages, setting the repository variable
+`MACOS_SELF_HOSTED_ENABLED=true` routes internal (non-fork) macOS jobs in
+**Checks / Release** and manual **Checks / Feature** dispatches to an on-demand
+ephemeral self-hosted runner labeled
+`["self-hosted", "macOS", "ARM64", "corvid-macos-ondemand"]` (including when
+rerunning a failed job). When unset or `false` (the default), and always on
+external fork PRs (`head.repo.fork == true` or
+`head.repo.full_name != github.repository`), macOS jobs continue using
+GitHub-hosted `macos-latest`.
+
 ## Release qualification
 
 **Checks / Release** runs automatically on all non-documentation PRs targeting

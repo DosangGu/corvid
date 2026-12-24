@@ -194,12 +194,14 @@ re-approving CI.
    and coding-style review before merging.
 
 > [!NOTE]
-> **Future self-hosted runners (design constraint, not currently deployed):** If
-> self-hosted runners (such as macOS machines) are introduced later, keep
-> untrusted external PRs off bare-metal self-hosted hosts—route external PRs to
-> GitHub-hosted runners, isolate self-hosted builds in a separate private
-> repository, or run each job inside a disposable ephemeral VM with isolated
-> networking.
+> **Self-hosted macOS runner isolation:** The optional on-demand ephemeral
+> self-hosted macOS runner (`corvid-macos-ondemand`) is enabled only when the
+> maintainer sets `MACOS_SELF_HOSTED_ENABLED=true` and is strictly restricted to
+> internal, non-fork branches and tags (`head.repo.fork == false` and
+> `head.repo.full_name == github.repository`). Untrusted external fork PRs always
+> route to GitHub-hosted `macos-latest`. If self-hosted execution is ever
+> expanded to external PRs, isolate each job inside a disposable ephemeral VM
+> with isolated networking (or a separate private repository).
 
 ### Prompt-Injection Defense for AI Agents
 
