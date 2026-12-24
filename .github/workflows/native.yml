@@ -510,7 +510,17 @@ jobs:
         include:
           - runner: macos-latest
             target: aarch64-apple-darwin
-    runs-on: ${{ matrix.runner }}
+    runs-on: >-
+      ${{
+        fromJSON(
+          (
+            vars.MACOS_SELF_HOSTED_ENABLED == 'true' &&
+            (github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && github.event.pull_request.head.repo.full_name == github.repository))
+          )
+          && '["self-hosted","macOS","ARM64","corvid-macos-ondemand"]'
+          || toJSON(matrix.runner)
+        )
+      }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
     steps:

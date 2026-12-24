@@ -223,7 +223,17 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             native: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{
+        fromJSON(
+          (
+            vars.MACOS_SELF_HOSTED_ENABLED == 'true' &&
+            (github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && github.event.pull_request.head.repo.full_name == github.repository))
+          )
+          && '["self-hosted","macOS","ARM64","corvid-macos-ondemand"]'
+          || toJSON(matrix.os)
+        )
+      }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
