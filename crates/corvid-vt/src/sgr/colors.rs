@@ -38,7 +38,7 @@ impl ColorSnapshot {
     }
 }
 
-/// Serializable representation of [`ColorStack`] across daemon handoffs.
+/// Serializable representation of `ColorStack` across daemon handoffs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColorStackHandoff {
     pub depth: u8,
