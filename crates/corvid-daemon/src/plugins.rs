@@ -228,7 +228,9 @@ pub(crate) struct DaemonPlugins {
     hub_stop: async_channel::Sender<()>,
     ext_stop: async_channel::Sender<()>,
     bridge: PluginBridge,
-    tasks: Vec<compio::runtime::JoinHandle<()>>,
+    runtime_task: compio::runtime::JoinHandle<()>,
+    hub_task: compio::runtime::JoinHandle<()>,
+    ext_task: compio::runtime::JoinHandle<()>,
 }
 
 impl DaemonPlugins {
@@ -529,18 +531,22 @@ impl DaemonPlugins {
             hub_stop,
             ext_stop,
             bridge,
-            tasks: vec![runtime_task, hub_task, ext_task],
+            runtime_task,
+            hub_task,
+            ext_task,
         })
     }
 
     pub(crate) async fn shutdown(self) {
         self.bridge.detach();
         self.stop_tx.close();
+        // Keep the extension and hub servers alive while runtime_task runs
+        // retire_and_shutdown so connected plugins receive RetirePlugin first.
+        let _ = crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, self.runtime_task).await;
         self.hub_stop.close();
         self.ext_stop.close();
-        for task in self.tasks {
-            let _ = crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, task).await;
-        }
+        let _ = crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, self.hub_task).await;
+        let _ = crate::runtime::executor::time::timeout(COMMAND_TIMEOUT, self.ext_task).await;
     }
 }
 
@@ -1545,6 +1551,141 @@ mod tests {
         ctl_stop_tx.close();
         let _ = ctl_task.await;
         plugins.shutdown().await;
+        workspaces.shutdown().await?;
+        drop(workspaces);
+        let _ = saver.finish().await;
+        Ok(())
+    }
+
+    #[compio::test]
+    async fn shutdown_delivers_retire_plugin_before_closing_extension_server() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let runtime_path = dir.path().join("runtime");
+        let state_path = dir.path().join("state");
+        let plugins_dir = dir.path().join("plugins");
+        let plugin_dir = plugins_dir.join("retire-test");
+        RuntimeDir::create_all(&runtime_path)?;
+        std::fs::create_dir_all(&plugin_dir)?;
+
+        let script = plugin_dir.join("run.sh");
+        let token_file = runtime_path
+            .join("plugin-data")
+            .join("community.retire-test")
+            .join("token");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"${}\" > \"$CORVID_PLUGIN_DATA_DIR/token\"\nsleep 30\n",
+                corvid_extension_host::ENV_PLUGIN_AUTH_TOKEN
+            ),
+        )?;
+        let mut perms = std::fs::metadata(&script)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms)?;
+
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "community.retire-test",
+                "name": "Retire Test",
+                "version": "0.1.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "scope": ["remote"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "run.sh" },
+                "permissions": ["ui.commands"]
+            }"#,
+        )?;
+
+        let state = RuntimeDir::create_all(&state_path)?;
+        let identity = Arc::new(Identity::load(&state)?);
+        let lock = state.lock_storage()?;
+        let (metadata, updates, saver) = metadata::start(state, lock)?;
+        let workspaces = Arc::new(Workspaces::new(updates));
+
+        let plugins = DaemonPlugins::start_with_dirs(
+            &runtime_path,
+            &state_path,
+            &identity,
+            metadata,
+            Arc::clone(&workspaces),
+            Vec::new(),
+            vec![plugins_dir.clone()],
+            Some(plugins_dir),
+            Duration::from_millis(80),
+        )
+        .await?;
+
+        let mut auth_token = None;
+        for _ in 0..80 {
+            if let Ok(token) = std::fs::read_to_string(&token_file)
+                && !token.is_empty()
+            {
+                auth_token = Some(token);
+                break;
+            }
+            crate::runtime::executor::time::sleep(Duration::from_millis(25)).await;
+        }
+        let auth_token = auth_token.expect("retire test plugin should write auth token");
+
+        use corvid_protocol::wire::RegisterPlugin;
+        use corvid_protocol::wire::envelope::Body;
+        use corvid_protocol::{
+            CompioFrameReader, CompioFrameWriter, EXTENSION_HOST_CAPABILITY, FrameRole, PeerRole,
+            check_hello_result, hello,
+        };
+        let ext_dir = runtime_path.join("ext");
+        let stream = corvid_extension_host::connect_extension(&ext_dir).await?;
+        let (read, write) = stream.split();
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly).await?;
+        let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly).await?;
+        let greeting = hello(
+            "hello-retire-test".into(),
+            Some("community.retire-test".into()),
+            vec![EXTENSION_HOST_CAPABILITY.into()],
+        );
+        writer.envelope(&greeting).await?;
+        let reply = reader.next_envelope().await?.expect("hello reply");
+        let session = check_hello_result(&greeting, &reply, PeerRole::Extension)?;
+        writer
+            .envelope(&session.envelope(
+                Some("reg-retire".into()),
+                Body::RegisterPlugin(RegisterPlugin {
+                    plugin_id: "community.retire-test".into(),
+                    plugin_version: "0.1.0".into(),
+                    requested_permissions: vec!["ui.commands".into()],
+                    auth_token: Some(auth_token),
+                }),
+            ))
+            .await?;
+        assert!(matches!(
+            reader.next_envelope().await?.and_then(|e| e.body),
+            Some(Body::PluginRegistered(_))
+        ));
+
+        let shutdown_task = compio::runtime::spawn(async move {
+            plugins.shutdown().await;
+        });
+        let saw_retire = crate::runtime::executor::time::timeout(Duration::from_secs(5), async {
+            while let Ok(Some(env)) = reader.next_envelope().await {
+                if matches!(env.body, Some(Body::RetirePlugin(_))) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await?;
+        assert!(
+            saw_retire,
+            "connected plugin should receive RetirePlugin before extension server closes"
+        );
+        drop(reader);
+        let _ = writer;
+
+        shutdown_task.await.unwrap();
         workspaces.shutdown().await?;
         drop(workspaces);
         let _ = saver.finish().await;
