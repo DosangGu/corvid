@@ -1,7 +1,6 @@
 pub(crate) mod signal;
 
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui::AppContext;
 
@@ -45,26 +44,46 @@ pub(crate) fn run(session: Session, preferences: shell::Window) {
         // leaves both running and keeps the desktop registration alive.
         cx.spawn(async move |cx| {
             let window = open_window.await.expect("could not open Corvid Agent Deck");
+            let mut next_delay = cx.update(|cx| {
+                window
+                    .read_with(cx, |view, _| view.next_refresh_delay())
+                    .ok()
+                    .flatten()
+            });
             loop {
-                let tick = cx.background_executor().timer(Duration::from_secs(1));
+                let tick = async {
+                    match next_delay {
+                        Some(delay) => cx.background_executor().timer(delay).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 corvid_async::select! {
                     result = updates.changed() => if result.is_err() { break },
                     _ = tick => {}
                 }
-                cx.update(|cx| {
-                    if session.signal.quitting()
-                        || window
-                            .update(cx, |view, window, cx| {
-                                view.refresh(session.signal.take_presentation(), window, cx);
-                            })
-                            .is_err()
-                    {
+                let updated = cx.update(|cx| {
+                    if session.signal.quitting() {
                         cx.quit();
+                        return None;
                     }
+                    window
+                        .update(cx, |view, window, cx| {
+                            view.refresh(session.signal.take_presentation(), window, cx);
+                            view.next_refresh_delay()
+                        })
+                        .ok()
+                        .flatten()
+                        .or_else(|| {
+                            if window.read_with(cx, |_, _| ()).is_err() {
+                                cx.quit();
+                            }
+                            None
+                        })
                 });
                 if session.signal.quitting() {
                     break;
                 }
+                next_delay = updated;
             }
         })
         .detach();
