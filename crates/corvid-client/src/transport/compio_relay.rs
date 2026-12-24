@@ -14,11 +14,16 @@ use corvid_protocol::{
 use super::{SocketRole, compio_connection::open};
 
 pub async fn compio_relay(runtime: &Path) -> Result<()> {
-    relay(runtime, SocketRole::Control, FrameRole::StructuredOnly).await
+    Box::pin(relay(
+        runtime,
+        SocketRole::Control,
+        FrameRole::StructuredOnly,
+    ))
+    .await
 }
 
 pub async fn compio_relay_tui(runtime: &Path) -> Result<()> {
-    relay(runtime, SocketRole::Client, FrameRole::TuiOutput).await
+    Box::pin(relay(runtime, SocketRole::Client, FrameRole::TuiOutput)).await
 }
 
 async fn relay(runtime: &Path, socket: SocketRole, output: FrameRole) -> Result<()> {

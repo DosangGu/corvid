@@ -762,10 +762,12 @@ impl Ghostty {
             return Ok(screen.clone());
         }
         let mut projection = self.projection.borrow_mut();
-        if projection.is_none() {
-            *projection = Some(Projection::new(self.viewport)?);
-        }
-        match projection.as_mut().unwrap().update(&self.terminal) {
+        let active_projection = match projection.as_mut() {
+            Some(existing) => existing,
+            None => projection.insert(Projection::new(self.viewport)?),
+        };
+        let update_result = active_projection.update(&self.terminal);
+        match update_result {
             Ok(screen) => Ok(self.surface.get_or_init(|| screen).clone()),
             Err(error) => {
                 projection.take();
@@ -779,14 +781,11 @@ impl Ghostty {
             return Ok(Vec::new());
         }
         let mut projection = self.projection.borrow_mut();
-        if projection.is_none() {
-            *projection = Some(Projection::new(self.viewport)?);
-        }
-        projection.as_mut().unwrap().image_placements(
-            &self.terminal,
-            self.cell_width_px,
-            self.cell_height_px,
-        )
+        let active_projection = match projection.as_mut() {
+            Some(existing) => existing,
+            None => projection.insert(Projection::new(self.viewport)?),
+        };
+        active_projection.image_placements(&self.terminal, self.cell_width_px, self.cell_height_px)
     }
 
     pub(super) fn encode_image_png(

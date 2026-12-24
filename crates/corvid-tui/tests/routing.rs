@@ -900,7 +900,13 @@ impl Tui {
     }
 
     async fn event(&mut self, output: &mut Vec<u8>) -> Option<Body> {
-        match self.reader.next_frame().await.unwrap().unwrap() {
+        let frame = self
+            .reader
+            .next_frame()
+            .await
+            .expect("reading frame from daemon")
+            .expect("daemon closed TUI stream unexpectedly (EOF)");
+        match frame {
             Frame::Render(render) => {
                 if render.header.preview.is_some() {
                     return None;

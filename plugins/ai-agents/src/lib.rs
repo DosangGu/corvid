@@ -3,7 +3,6 @@ pub mod providers;
 pub mod sessions;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -62,11 +61,10 @@ pub fn run_with_client(
     events: HostEventReceiver,
     providers_dir: Option<PathBuf>,
 ) -> Result<()> {
-    let engine = Arc::new(Mutex::new(AgentStateEngine::default()));
+    let mut engine = AgentStateEngine::default();
     match client.storage_get(sessions::SAVED_SESSIONS_STORAGE_KEY) {
         Ok(Some(bytes)) => {
-            let mut guard = engine.lock().expect("agent state engine lock");
-            guard.load_saved_sessions(&bytes);
+            engine.load_saved_sessions(&bytes);
         }
         Ok(None) => {}
         Err(err) => {
@@ -92,12 +90,9 @@ pub fn run_with_client(
     }
     if let Some(initial) = initial {
         let catalog = load_catalog(providers_dir.as_deref());
-        let dirty = {
-            let mut guard = engine.lock().expect("agent state engine lock");
-            guard.apply_hub_events_with_catalog(&initial, &catalog, now_unix_ms());
-            guard.clear_pending_notifications();
-            guard.take_saved_sessions_if_dirty()
-        };
+        engine.apply_hub_events_with_catalog(&initial, &catalog, now_unix_ms());
+        engine.clear_pending_notifications();
+        let dirty = engine.take_saved_sessions_if_dirty();
         persist_saved_sessions_if_dirty(&client, dirty);
     }
 
@@ -121,19 +116,15 @@ pub fn run_with_client(
             }
             HostEvent::ServiceCall(call) => {
                 let catalog = load_catalog(providers_dir.as_deref());
-                handle_service_call(&client, &engine, &catalog, &call)?;
+                handle_service_call(&client, &mut engine, &catalog, &call)?;
             }
             HostEvent::HubEvents(batch) => {
-                let (snapshot, dirty, notifications, dismissals) = {
-                    let catalog = load_catalog(providers_dir.as_deref());
-                    let now = now_unix_ms();
-                    let mut guard = engine.lock().expect("agent state engine lock");
-                    let changed = guard.apply_hub_events_with_catalog(&batch, &catalog, now);
-                    let (notifications, dismissals) = guard.take_notification_deltas(&catalog);
-                    let dirty = guard.take_saved_sessions_if_dirty();
-                    let snapshot = changed.then(|| guard.snapshot(&catalog, now));
-                    (snapshot, dirty, notifications, dismissals)
-                };
+                let catalog = load_catalog(providers_dir.as_deref());
+                let now = now_unix_ms();
+                let changed = engine.apply_hub_events_with_catalog(&batch, &catalog, now);
+                let (notifications, dismissals) = engine.take_notification_deltas(&catalog);
+                let dirty = engine.take_saved_sessions_if_dirty();
+                let snapshot = changed.then(|| engine.snapshot(&catalog, now));
                 persist_saved_sessions_if_dirty(&client, dirty);
                 dispatch_notifications(&client, notifications, dismissals);
                 if let Some(snapshot) = snapshot {
@@ -218,7 +209,7 @@ fn respond_json<T: Serialize + ?Sized>(
 
 fn handle_service_call(
     client: &HostClient,
-    engine: &Arc<Mutex<AgentStateEngine>>,
+    engine: &mut AgentStateEngine,
     catalog: &ProviderCatalog,
     call: &ServiceCall,
 ) -> Result<()> {
@@ -246,26 +237,19 @@ fn handle_service_call(
                 }
             }
             "get_snapshot" => {
-                let snap = engine
-                    .lock()
-                    .expect("agent state engine lock")
-                    .snapshot(catalog, now_unix_ms());
+                let snap = engine.snapshot(catalog, now_unix_ms());
                 respond_json(client, &call.call_id, &snap)
             }
             "pin_agent" | "unpin_agent" => {
                 let pinning = call.method == "pin_agent";
                 match serde_json::from_slice::<PinAgentRequest>(&call.payload_json) {
                     Ok(req) => {
-                        let (changed, snapshot) = {
-                            let mut guard = engine.lock().expect("agent state engine lock");
-                            let changed = if pinning {
-                                guard.pin(req.key)
-                            } else {
-                                guard.unpin(req.key)
-                            };
-                            let snapshot = changed.then(|| guard.snapshot(catalog, now_unix_ms()));
-                            (changed, snapshot)
+                        let changed = if pinning {
+                            engine.pin(req.key)
+                        } else {
+                            engine.unpin(req.key)
                         };
+                        let snapshot = changed.then(|| engine.snapshot(catalog, now_unix_ms()));
                         if let Some(snapshot) = snapshot {
                             let _ = client.publish_service_event_json(
                                 AI_AGENTS_SERVICE_ID,
@@ -292,12 +276,8 @@ fn handle_service_call(
             "acknowledge_attention" => {
                 match serde_json::from_slice::<AcknowledgeAttentionRequest>(&call.payload_json) {
                     Ok(req) => {
-                        let (changed, snapshot) = {
-                            let mut guard = engine.lock().expect("agent state engine lock");
-                            let changed = guard.acknowledge_attention(&req.key);
-                            let snapshot = changed.then(|| guard.snapshot(catalog, now_unix_ms()));
-                            (changed, snapshot)
-                        };
+                        let changed = engine.acknowledge_attention(&req.key);
+                        let snapshot = changed.then(|| engine.snapshot(catalog, now_unix_ms()));
                         if changed {
                             let _ = client.dismiss_notification(&req.key.attention_id);
                         }
@@ -327,10 +307,7 @@ fn handle_service_call(
             "claim_notifications" => {
                 match serde_json::from_slice::<ClaimNotificationsRequest>(&call.payload_json) {
                     Ok(req) => {
-                        let claimed = engine
-                            .lock()
-                            .expect("agent state engine lock")
-                            .claim_notifications(req.keys);
+                        let claimed = engine.claim_notifications(req.keys);
                         respond_json(
                             client,
                             &call.call_id,
@@ -379,10 +356,7 @@ fn handle_service_call(
         match call.method.as_str() {
             "list_resumable_providers" => respond_json(client, &call.call_id, &catalog.resumable()),
             "list_resumable_sessions" => {
-                let sessions = engine
-                    .lock()
-                    .expect("agent state engine lock")
-                    .resumable_sessions(catalog);
+                let sessions = engine.resumable_sessions(catalog);
                 respond_json(client, &call.call_id, &sessions)
             }
             "list_saved_sessions" => {
@@ -403,19 +377,14 @@ fn handle_service_call(
                         }
                     }
                 };
-                let sessions = engine
-                    .lock()
-                    .expect("agent state engine lock")
-                    .saved_sessions(host_id);
+                let sessions = engine.saved_sessions(host_id);
                 respond_json(client, &call.call_id, &sessions)
             }
             "resolve_pane_resume" => {
                 match serde_json::from_slice::<PaneTargetRequest>(&call.payload_json) {
                     Ok(req) => {
-                        let resolved = engine
-                            .lock()
-                            .expect("agent state engine lock")
-                            .resolve_pane_resume(req.host_id, req.pane_id, catalog);
+                        let resolved =
+                            engine.resolve_pane_resume(req.host_id, req.pane_id, catalog);
                         match resolved {
                             Ok(spec) => respond_json(client, &call.call_id, &spec),
                             Err((code, msg)) => {
@@ -437,12 +406,8 @@ fn handle_service_call(
             "forget_saved_session" => {
                 match serde_json::from_slice::<PaneTargetRequest>(&call.payload_json) {
                     Ok(req) => {
-                        let (removed, dirty) = {
-                            let mut guard = engine.lock().expect("agent state engine lock");
-                            let removed = guard.forget_saved_session(req.host_id, req.pane_id);
-                            let dirty = guard.take_saved_sessions_if_dirty();
-                            (removed, dirty)
-                        };
+                        let removed = engine.forget_saved_session(req.host_id, req.pane_id);
+                        let dirty = engine.take_saved_sessions_if_dirty();
                         persist_saved_sessions_if_dirty(client, dirty);
                         respond_json(
                             client,

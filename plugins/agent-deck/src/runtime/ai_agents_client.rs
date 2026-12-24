@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -30,11 +30,181 @@ struct AiAgentsBridgeState {
     pending_resolves: BTreeSet<String>,
 }
 
+enum BridgeStateOp {
+    #[cfg(test)]
+    IsConnected(async_channel::Sender<bool>),
+    #[cfg(test)]
+    Snapshot(async_channel::Sender<Option<AgentSnapshot>>),
+    Client(async_channel::Sender<Option<HostClient>>),
+    CacheSnapshot(AgentSnapshot, async_channel::Sender<()>),
+    LookupOrQueueResolve(String, async_channel::Sender<ResolveLookup>),
+    RemovePendingResolve(String),
+    BeginResolve(String, async_channel::Sender<Option<HostClient>>),
+    FinishResolve {
+        key: String,
+        resolved: Option<String>,
+    },
+    SetConnected {
+        client: HostClient,
+        initial_snapshot: Option<AgentSnapshot>,
+        reply: async_channel::Sender<()>,
+    },
+    ClearClient(async_channel::Sender<()>),
+}
+
+enum ResolveLookup {
+    Cached(Option<String>),
+    Queue,
+    Skip,
+}
+
+#[derive(Clone)]
+struct BridgeStateHandle {
+    tx: async_channel::Sender<BridgeStateOp>,
+}
+
+impl BridgeStateHandle {
+    fn spawn() -> Self {
+        let (tx, rx) = async_channel::unbounded::<BridgeStateOp>();
+        if let Err(err) = std::thread::Builder::new()
+            .name("corvid-agent-deck-bridge-state".into())
+            .spawn(move || run_state_actor(rx))
+        {
+            eprintln!("corvid-agent-deck: failed to start ai.agents.v1 state actor: {err}");
+        }
+        Self { tx }
+    }
+
+    fn call<R>(&self, build: impl FnOnce(async_channel::Sender<R>) -> BridgeStateOp) -> Option<R> {
+        let (reply_tx, reply_rx) = async_channel::bounded(1);
+        self.tx.try_send(build(reply_tx)).ok()?;
+        reply_rx.recv_blocking().ok()
+    }
+
+    #[cfg(test)]
+    fn is_connected(&self) -> bool {
+        self.call(BridgeStateOp::IsConnected).unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> Option<AgentSnapshot> {
+        self.call(BridgeStateOp::Snapshot).flatten()
+    }
+
+    fn client(&self) -> Option<HostClient> {
+        self.call(BridgeStateOp::Client).flatten()
+    }
+
+    fn cache_snapshot(&self, snapshot: AgentSnapshot) {
+        let _ = self.call(|reply| BridgeStateOp::CacheSnapshot(snapshot, reply));
+    }
+
+    fn lookup_or_queue_resolve(&self, key: String) -> ResolveLookup {
+        self.call(|reply| BridgeStateOp::LookupOrQueueResolve(key, reply))
+            .unwrap_or(ResolveLookup::Skip)
+    }
+
+    fn remove_pending_resolve(&self, key: String) {
+        let _ = self.tx.try_send(BridgeStateOp::RemovePendingResolve(key));
+    }
+
+    fn begin_resolve(&self, key: String) -> Option<HostClient> {
+        self.call(|reply| BridgeStateOp::BeginResolve(key, reply))
+            .flatten()
+    }
+
+    fn finish_resolve(&self, key: String, resolved: Option<String>) {
+        let _ = self
+            .tx
+            .try_send(BridgeStateOp::FinishResolve { key, resolved });
+    }
+
+    fn set_connected(&self, client: HostClient, initial_snapshot: Option<AgentSnapshot>) {
+        let _ = self.call(|reply| BridgeStateOp::SetConnected {
+            client,
+            initial_snapshot,
+            reply,
+        });
+    }
+
+    fn clear_client(&self) {
+        let _ = self.call(BridgeStateOp::ClearClient);
+    }
+}
+
+fn run_state_actor(rx: async_channel::Receiver<BridgeStateOp>) {
+    let mut state = AiAgentsBridgeState::default();
+    while let Ok(op) = rx.recv_blocking() {
+        match op {
+            #[cfg(test)]
+            BridgeStateOp::IsConnected(reply) => {
+                let _ = reply.try_send(state.client.is_some());
+            }
+            #[cfg(test)]
+            BridgeStateOp::Snapshot(reply) => {
+                let _ = reply.try_send(state.snapshot.clone());
+            }
+            BridgeStateOp::Client(reply) => {
+                let _ = reply.try_send(state.client.clone());
+            }
+            BridgeStateOp::CacheSnapshot(snapshot, reply) => {
+                cache_snapshot_providers(&mut state, &snapshot);
+                let _ = reply.try_send(());
+            }
+            BridgeStateOp::LookupOrQueueResolve(key, reply) => {
+                let outcome = if let Some(cached) = state.provider_names.get(&key) {
+                    ResolveLookup::Cached(cached.clone())
+                } else if state.client.is_some() && state.pending_resolves.insert(key) {
+                    ResolveLookup::Queue
+                } else {
+                    ResolveLookup::Skip
+                };
+                let _ = reply.try_send(outcome);
+            }
+            BridgeStateOp::RemovePendingResolve(key) => {
+                state.pending_resolves.remove(&key);
+            }
+            BridgeStateOp::BeginResolve(key, reply) => {
+                let client = if state.provider_names.contains_key(&key) {
+                    state.pending_resolves.remove(&key);
+                    None
+                } else {
+                    state.client.clone()
+                };
+                let _ = reply.try_send(client);
+            }
+            BridgeStateOp::FinishResolve { key, resolved } => {
+                state.pending_resolves.remove(&key);
+                if state.client.is_some() {
+                    state.provider_names.insert(key, resolved);
+                }
+            }
+            BridgeStateOp::SetConnected {
+                client,
+                initial_snapshot,
+                reply,
+            } => {
+                state.client = Some(client);
+                state.pending_resolves.clear();
+                state.provider_names.retain(|_, v| v.is_some());
+                if let Some(snapshot) = initial_snapshot.as_ref() {
+                    cache_snapshot_providers(&mut state, snapshot);
+                }
+                let _ = reply.try_send(());
+            }
+            BridgeStateOp::ClearClient(reply) => {
+                state.client = None;
+                let _ = reply.try_send(());
+            }
+        }
+    }
+}
+
 /// Live runtime bridge connecting `corvid-agent-deck` to `corvid.ai-agents` (`ai.agents.v1`)
 /// and the ExtensionHost over `corvid-plugin-sdk`.
 #[derive(Clone, Default)]
 pub(crate) struct AiAgentsBridge {
-    state: Arc<Mutex<AiAgentsBridgeState>>,
+    state: Option<BridgeStateHandle>,
     resolve_tx: Option<mpsc::SyncSender<String>>,
     snapshot_tx: Option<watch::Sender<Option<AgentSnapshot>>>,
 }
@@ -60,13 +230,13 @@ impl AiAgentsBridge {
         snapshot_tx: watch::Sender<Option<AgentSnapshot>>,
     ) -> Self {
         let (resolve_tx, resolve_rx) = mpsc::sync_channel::<String>(64);
+        let state = BridgeStateHandle::spawn();
         let bridge = Self {
-            state: Arc::new(Mutex::new(AiAgentsBridgeState::default())),
+            state: Some(state.clone()),
             resolve_tx: Some(resolve_tx),
             snapshot_tx: Some(snapshot_tx.clone()),
         };
-        let state = Arc::clone(&bridge.state);
-        let resolver_state = Arc::clone(&bridge.state);
+        let resolver_state = state.clone();
         let resolver_signal = signal.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("corvid-agent-deck-ai-agents".into())
@@ -88,27 +258,19 @@ impl AiAgentsBridge {
     #[cfg(test)]
     pub(crate) fn is_connected(&self) -> bool {
         self.state
-            .lock()
-            .expect("ai_agents bridge lock")
-            .client
-            .is_some()
+            .as_ref()
+            .is_some_and(BridgeStateHandle::is_connected)
     }
 
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Option<AgentSnapshot> {
-        self.state
-            .lock()
-            .expect("ai_agents bridge lock")
-            .snapshot
-            .clone()
+        self.state.as_ref().and_then(BridgeStateHandle::snapshot)
     }
 
     fn client(&self) -> Result<HostClient> {
         self.state
-            .lock()
-            .expect("ai_agents bridge lock")
-            .client
-            .clone()
+            .as_ref()
+            .and_then(BridgeStateHandle::client)
             .context("ExtensionHost connection is unavailable")
     }
 
@@ -144,9 +306,8 @@ impl AiAgentsBridge {
         let snapshot: AgentSnapshot =
             self.client()?
                 .call_service_json(AI_AGENTS_SERVICE_ID, "get_snapshot", &())?;
-        {
-            let mut guard = self.state.lock().expect("ai_agents bridge lock");
-            cache_snapshot_providers(&mut guard, &snapshot);
+        if let Some(state) = &self.state {
+            state.cache_snapshot(snapshot.clone());
         }
         if let Some(tx) = &self.snapshot_tx {
             tx.send_replace(Some(snapshot.clone()));
@@ -155,26 +316,21 @@ impl AiAgentsBridge {
     }
 
     pub(crate) fn provider_display_name(&self, provider_id: Option<&str>) -> Option<String> {
+        let state = self.state.as_ref()?;
         let key = provider_id
             .map(str::trim)
             .filter(|id| !id.is_empty())?
             .to_ascii_lowercase();
-        let should_queue = {
-            let mut guard = self.state.lock().expect("ai_agents bridge lock");
-            if let Some(cached) = guard.provider_names.get(&key) {
-                return cached.clone();
-            }
-            guard.client.is_some() && guard.pending_resolves.insert(key.clone())
+        let should_queue = match state.lookup_or_queue_resolve(key.clone()) {
+            ResolveLookup::Cached(cached) => return cached,
+            ResolveLookup::Queue => true,
+            ResolveLookup::Skip => false,
         };
         if should_queue
             && let Some(tx) = &self.resolve_tx
             && tx.try_send(key.clone()).is_err()
         {
-            self.state
-                .lock()
-                .expect("ai_agents bridge lock")
-                .pending_resolves
-                .remove(&key);
+            state.remove_pending_resolve(key);
         }
         None
     }
@@ -201,46 +357,25 @@ fn cache_snapshot_providers(state: &mut AiAgentsBridgeState, snapshot: &AgentSna
     state.snapshot = Some(snapshot.clone());
 }
 
-fn run_provider_resolver(
-    rx: mpsc::Receiver<String>,
-    state: Arc<Mutex<AiAgentsBridgeState>>,
-    signal: UiSignal,
-) {
+fn run_provider_resolver(rx: mpsc::Receiver<String>, state: BridgeStateHandle, signal: UiSignal) {
     while let Ok(provider_id) = rx.recv() {
         let key = provider_id.clone();
-        let client = {
-            let guard = state.lock().expect("ai_agents bridge lock");
-            if guard.provider_names.contains_key(&key) {
-                drop(guard);
-                state
-                    .lock()
-                    .expect("ai_agents bridge lock")
-                    .pending_resolves
-                    .remove(&key);
-                continue;
-            }
-            guard.client.clone()
+        let Some(client) = state.begin_resolve(key.clone()) else {
+            state.remove_pending_resolve(key);
+            continue;
         };
-        let resolved = client.and_then(|client| {
-            client
-                .call_service_json::<_, ResolvedProviderMetadata>(
-                    AI_AGENTS_SERVICE_ID,
-                    "resolve_provider",
-                    &ResolveProviderRequest {
-                        provider_id: Some(provider_id),
-                    },
-                )
-                .ok()
-                .map(|meta| meta.display_name.trim().to_owned())
-                .filter(|name| !name.is_empty())
-        });
-        {
-            let mut guard = state.lock().expect("ai_agents bridge lock");
-            guard.pending_resolves.remove(&key);
-            if guard.client.is_some() {
-                guard.provider_names.insert(key, resolved);
-            }
-        }
+        let resolved = client
+            .call_service_json::<_, ResolvedProviderMetadata>(
+                AI_AGENTS_SERVICE_ID,
+                "resolve_provider",
+                &ResolveProviderRequest {
+                    provider_id: Some(provider_id),
+                },
+            )
+            .ok()
+            .map(|meta| meta.display_name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        state.finish_resolve(key, resolved);
         signal.notify();
     }
 }
@@ -267,7 +402,7 @@ enum BridgeEventOutcome {
 
 fn run_bridge_loop(
     extension_runtime_dir: &Path,
-    state: Arc<Mutex<AiAgentsBridgeState>>,
+    state: BridgeStateHandle,
     signal: UiSignal,
     snapshot_tx: watch::Sender<Option<AgentSnapshot>>,
 ) {
@@ -277,15 +412,7 @@ fn run_bridge_loop(
         match connect_bridge_session(extension_runtime_dir) {
             Ok((client, events, initial_snapshot)) => {
                 backoff = Duration::from_millis(200);
-                {
-                    let mut guard = state.lock().expect("ai_agents bridge lock");
-                    guard.client = Some(client.clone());
-                    guard.pending_resolves.clear();
-                    guard.provider_names.retain(|_, v| v.is_some());
-                    if let Some(snapshot) = initial_snapshot.as_ref() {
-                        cache_snapshot_providers(&mut guard, snapshot);
-                    }
-                }
+                state.set_connected(client.clone(), initial_snapshot.clone());
                 if let Some(snapshot) = initial_snapshot {
                     snapshot_tx.send_replace(Some(snapshot));
                 }
@@ -294,10 +421,7 @@ fn run_bridge_loop(
                 while !signal.quitting() {
                     match next_bridge_event(&client, &events, &signal) {
                         Ok(BridgeEventOutcome::Updated(snapshot)) => {
-                            {
-                                let mut guard = state.lock().expect("ai_agents bridge lock");
-                                cache_snapshot_providers(&mut guard, &snapshot);
-                            }
+                            state.cache_snapshot(snapshot.clone());
                             snapshot_tx.send_replace(Some(snapshot));
                             signal.notify();
                         }
@@ -313,10 +437,7 @@ fn run_bridge_loop(
                         }
                     }
                 }
-                {
-                    let mut guard = state.lock().expect("ai_agents bridge lock");
-                    guard.client = None;
-                }
+                state.clear_client();
             }
             Err(err) => {
                 eprintln!(

@@ -56,7 +56,7 @@ impl ControlEndpoint {
         &self,
         expected_host: Option<&str>,
     ) -> Result<SynchronizedSnapshot> {
-        let (_, state) = connect(self, false, None, expected_host, || {}).await?;
+        let (_, state) = Box::pin(connect(self, false, None, expected_host, || {})).await?;
         Ok(state)
     }
 
@@ -85,7 +85,8 @@ async fn watch(
     expected_host: Option<&str>,
     syncing: impl FnOnce(),
 ) -> Result<SnapshotWatch> {
-    let (connection, cache) = connect(endpoint, true, controller, expected_host, syncing).await?;
+    let (connection, cache) =
+        Box::pin(connect(endpoint, true, controller, expected_host, syncing)).await?;
     let subscription = cache
         .subscription_id()
         .context("watch subscription missing")?

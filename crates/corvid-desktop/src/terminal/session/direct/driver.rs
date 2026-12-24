@@ -571,6 +571,541 @@ fn refresh_active_animation(
     Some(now + std::time::Duration::from_millis(delay_ms.clamp(16, 1000)))
 }
 
+async fn sleep_until(deadline: Option<std::time::Instant>) {
+    if let Some(deadline) = deadline {
+        let delay = deadline.saturating_duration_since(std::time::Instant::now());
+        corvid_async::time::sleep(delay).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn handle_ready_exits(
+    workspace: &mut DirectWorkspace,
+    shared: &Arc<Shared>,
+    sink: &DriverSink,
+    anim_epoch: std::time::Instant,
+    next_animation_due: &mut Option<std::time::Instant>,
+) -> bool {
+    let now = std::time::Instant::now();
+    let ready: Vec<(String, Option<corvid_protocol::wire::TerminalExitStatus>)> = workspace
+        .panes
+        .iter_mut()
+        .filter_map(|(pane_id, pane)| {
+            pane.take_ready_exit(now)
+                .map(|status| (pane_id.clone(), status))
+        })
+        .collect();
+    ready.into_iter().any(|(pane_id, exit_status)| {
+        handle_pty_exit(
+            workspace,
+            shared,
+            sink,
+            &pane_id,
+            exit_status,
+            anim_epoch,
+            next_animation_due,
+        )
+    })
+}
+
+fn handle_pty_event(
+    event: PtyEvent,
+    workspace: &mut DirectWorkspace,
+    sink: &DriverSink,
+    events_rx: &mut mpsc::Receiver<PtyEvent>,
+    deferred_event: &mut Option<PtyEvent>,
+    anim_epoch: std::time::Instant,
+    next_animation_due: &mut Option<std::time::Instant>,
+) -> bool {
+    let shared = &sink.0;
+    match event {
+        PtyEvent::Output(pane_id, mut bytes) => {
+            for _ in 0..32 {
+                match events_rx.try_recv() {
+                    Ok(PtyEvent::Output(next_id, next_bytes)) if next_id == pane_id => {
+                        bytes.extend_from_slice(&next_bytes);
+                    }
+                    Ok(other) => {
+                        *deferred_event = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            handle_pty_output(
+                workspace,
+                shared,
+                &pane_id,
+                &bytes,
+                anim_epoch,
+                next_animation_due,
+            );
+            false
+        }
+        PtyEvent::Eof(pane_id) => workspace
+            .panes
+            .get_mut(&pane_id)
+            .and_then(DirectPane::note_eof)
+            .is_some_and(|exit_status| {
+                handle_pty_exit(
+                    workspace,
+                    shared,
+                    sink,
+                    &pane_id,
+                    exit_status,
+                    anim_epoch,
+                    next_animation_due,
+                )
+            }),
+        PtyEvent::ChildExited(pane_id, status) => workspace
+            .panes
+            .get_mut(&pane_id)
+            .and_then(|pane| pane.note_child_exit(status))
+            .is_some_and(|exit_status| {
+                handle_pty_exit(
+                    workspace,
+                    shared,
+                    sink,
+                    &pane_id,
+                    exit_status,
+                    anim_epoch,
+                    next_animation_due,
+                )
+            }),
+    }
+}
+
+fn handle_pty_output(
+    workspace: &mut DirectWorkspace,
+    shared: &Arc<Shared>,
+    pane_id: &str,
+    bytes: &[u8],
+    anim_epoch: std::time::Instant,
+    next_animation_due: &mut Option<std::time::Instant>,
+) {
+    let is_active = pane_id == workspace.selected.pane_id;
+    let mut metadata_changed = false;
+    let mut screen_update = None;
+    let mut clipboard = None;
+    let mut notifications = Vec::new();
+    let mut dnd_requests = Vec::new();
+    let mut has_active_images = false;
+    if let Some(pane) = workspace.panes.get_mut(pane_id) {
+        pane.note_output();
+        let prev_title = pane.title.clone();
+        let prev_status = pane.screen.program_status();
+        let prev_dir = pane.screen.reported_directory();
+        let prev_ctx = pane.screen.execution_context();
+        let prev_vars = pane.screen.user_vars();
+
+        let replies = match pane.screen.process(bytes) {
+            Ok(replies) => replies,
+            Err(error) => {
+                eprintln!("corvid: direct pane {pane_id} process error: {error:#}");
+                Vec::new()
+            }
+        };
+        if !replies.is_empty() {
+            pane.write_bytes(replies);
+        }
+        clipboard = pane.screen.take_clipboard();
+        notifications = pane.screen.take_notifications();
+        dnd_requests = pane.screen.take_dnd_requests();
+        let title = corvid_core::layout::clean_title(pane.screen.title());
+        let title = title.trim();
+        if !title.is_empty() {
+            pane.title = title.to_owned();
+        }
+        metadata_changed = pane.title != prev_title
+            || pane.screen.program_status() != prev_status
+            || pane.screen.reported_directory() != prev_dir
+            || pane.screen.execution_context() != prev_ctx
+            || pane.screen.user_vars() != prev_vars;
+        if is_active {
+            has_active_images = pane
+                .screen
+                .image_placements()
+                .is_ok_and(|placements| !placements.is_empty());
+        } else if !pane.screen.is_render_held(std::time::Instant::now())
+            && let Ok(snap) = pane.screen.snapshot()
+        {
+            let placements = pane.screen.image_placements().unwrap_or_default();
+            cache_pane_images(shared, pane_id, pane, &placements);
+            let cell_size = (pane.grid.cell_width_px > 0 && pane.grid.cell_height_px > 0)
+                .then_some((pane.grid.cell_width_px, pane.grid.cell_height_px));
+            screen_update = Some((Arc::new(snap.into_screen()), placements, cell_size));
+        }
+    }
+    if is_active {
+        if let Some(text) = clipboard {
+            shared.publish_clipboard(text);
+        }
+        for notification in notifications {
+            shared.publish_notification(notification);
+        }
+        for mut req in dnd_requests {
+            req.pane_id = pane_id.to_owned();
+            shared.publish_dnd_request(req);
+        }
+        if metadata_changed {
+            shared.update_inventory(workspace.inventory(), Vec::new());
+        }
+        if has_active_images {
+            *next_animation_due = refresh_active_animation(workspace, anim_epoch);
+        }
+        if workspace
+            .active_pane_mut()
+            .is_some_and(|pane| !pane.screen.is_render_held(std::time::Instant::now()))
+        {
+            workspace.publish_active_screen(shared);
+        }
+    } else {
+        if metadata_changed {
+            shared.update_inventory(workspace.inventory(), Vec::new());
+        }
+        if let Some((screen, placements, cell_size)) = screen_update {
+            shared.publish_pane_preview_with_images(
+                pane_id.to_owned(),
+                screen,
+                placements,
+                cell_size,
+            );
+        }
+    }
+}
+
+fn handle_driver_action(
+    action: Action,
+    workspace: &mut DirectWorkspace,
+    shared: &Arc<Shared>,
+    sink: &DriverSink,
+    anim_epoch: std::time::Instant,
+    next_animation_due: &mut Option<std::time::Instant>,
+) -> bool {
+    let (action, mut reservation) = match action {
+        Action::Change {
+            action,
+            view_epoch,
+            reservation,
+        } => {
+            if view_epoch != shared.snapshot().view_epoch {
+                return false;
+            }
+            (*action, Some(reservation))
+        }
+        other => (other, None),
+    };
+    match action {
+        Action::Input {
+            view_epoch,
+            bytes,
+            paste,
+            ..
+        } => action_input(workspace, shared, view_epoch, bytes, paste),
+        Action::Create(target, _) => {
+            action_create(
+                workspace,
+                shared,
+                target,
+                reservation.take(),
+                anim_epoch,
+                next_animation_due,
+            );
+        }
+        Action::Select(selection, _) => {
+            action_select(
+                workspace,
+                shared,
+                selection,
+                reservation.take(),
+                anim_epoch,
+                next_animation_due,
+            );
+        }
+        Action::Rename(rename) => action_rename(workspace, shared, &rename.name),
+        Action::ReorderTab {
+            view_epoch,
+            command,
+        } => {
+            if view_epoch == shared.snapshot().view_epoch
+                && command.workspace_id == workspace.workspace_id
+                && workspace.reorder_tab(&command.tab_id, command.placement)
+            {
+                shared.update_inventory(workspace.inventory(), Vec::new());
+            }
+        }
+        Action::Close(close) => {
+            return action_close(
+                workspace,
+                shared,
+                sink,
+                close,
+                reservation.take(),
+                anim_epoch,
+                next_animation_due,
+            );
+        }
+        Action::ReadHistory(read) => action_read_history(workspace, read),
+        Action::FocusTerminal(request) => request.result.finish(),
+        Action::UpdateTerminalColors(colors) => {
+            action_update_colors(workspace, shared, colors);
+        }
+        Action::ResizePane {
+            view_epoch,
+            pane_id,
+            grid,
+        } => action_resize_pane(workspace, shared, view_epoch, pane_id, grid),
+        Action::Change { .. }
+        | Action::DisconnectOthers(_)
+        | Action::CommitNavigation
+        | Action::RestartTerminal(_)
+        | Action::UpgradeDaemon => {}
+    }
+    false
+}
+
+fn action_input(
+    workspace: &mut DirectWorkspace,
+    shared: &Arc<Shared>,
+    view_epoch: u64,
+    bytes: Vec<u8>,
+    paste: bool,
+) {
+    if view_epoch == shared.snapshot().view_epoch
+        && let Some(pane) = workspace.active_pane_mut()
+    {
+        let data = corvid_vt::input::format_paste(bytes, paste && pane.screen.bracketed_paste());
+        pane.write_bytes(data);
+    }
+}
+
+fn action_create(
+    workspace: &mut DirectWorkspace,
+    shared: &Arc<Shared>,
+    target: corvid_protocol::wire::create_view::Target,
+    reservation: Option<ViewChange>,
+    anim_epoch: std::time::Instant,
+    next_animation_due: &mut Option<std::time::Instant>,
+) {
+    if let Err(error) = workspace.create(target) {
+        shared.update_ui_releasing(reservation, move |ui| {
+            ui.message = crate::error_format::format_desktop_error(&error);
+        });
+    } else {
+        workspace.publish_view_releasing(shared, true, reservation);
+        *next_animation_due = refresh_active_animation(workspace, anim_epoch);
+    }
+}
+
+fn action_select(
+    workspace: &mut DirectWorkspace,
+    shared: &Arc<Shared>,
+    selection: ViewSelection,
+    reservation: Option<ViewChange>,
+    anim_epoch: std::time::Instant,
+    next_animation_due: &mut Option<std::time::Instant>,
+) {
+    let Some(tab) = workspace
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == selection.tab_id)
+    else {
+        shared.clear_pending_select_input();
+        return;
+    };
+    let pane_id = if tab.layout.contains(&selection.pane_id) {
+        selection.pane_id
+    } else {
+        tab.layout
+            .first_pane()
+            .unwrap_or(&workspace.selected.pane_id)
+            .to_owned()
+    };
+    let next_selected = ViewSelection {
+        workspace_id: workspace.workspace_id.clone(),
+        tab_id: selection.tab_id,
+        pane_id,
+    };
+    if next_selected != workspace.selected {
+        workspace.selected = next_selected;
+        if let Err(error) = workspace.resize_active(workspace.grid) {
+            eprintln!("corvid: direct pane resize failed: {error:#}");
+        }
+        workspace.publish_view_releasing(shared, true, reservation);
+        *next_animation_due = refresh_active_animation(workspace, anim_epoch);
+    } else {
+        drop(reservation);
+    }
+    let queued = shared.take_pending_select_input(&workspace.selected.pane_id);
+    if !queued.is_empty()
+        && let Some(pane) = workspace.active_pane_mut()
+    {
+        for (bytes, paste) in queued {
+            let data =
+                corvid_vt::input::format_paste(bytes, paste && pane.screen.bracketed_paste());
+            pane.write_bytes(data);
+        }
+    }
+}
+
+fn action_rename(workspace: &mut DirectWorkspace, shared: &Arc<Shared>, raw_name: &str) {
+    if let Some((index, tab)) = workspace
+        .tabs
+        .iter_mut()
+        .enumerate()
+        .find(|(_, tab)| tab.tab_id == workspace.selected.tab_id)
+    {
+        let cleaned = corvid_core::layout::clean_title(raw_name);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            tab.manual_name = None;
+            tab.label = format!("Shell {}", index + 1);
+        } else {
+            tab.label = trimmed.to_owned();
+            tab.manual_name = Some(trimmed.to_owned());
+        }
+        shared.update_inventory(workspace.inventory(), Vec::new());
+    }
+}
+
+fn action_close(
+    workspace: &mut DirectWorkspace,
+    shared: &Arc<Shared>,
+    sink: &DriverSink,
+    close: corvid_protocol::wire::CloseView,
+    reservation: Option<ViewChange>,
+    anim_epoch: std::time::Instant,
+    next_animation_due: &mut Option<std::time::Instant>,
+) -> bool {
+    let prev_selected = workspace.selected.clone();
+    let (done, removed) = if let Some(pane_id) = close.pane_id.as_deref() {
+        workspace.close_pane(pane_id, false)
+    } else if let Some(tab_id) = close.tab_id.as_deref() {
+        workspace.close_tab(tab_id)
+    } else {
+        (true, Vec::new())
+    };
+    if done {
+        workspace.shutdown();
+        return true;
+    }
+    if workspace.selected != prev_selected {
+        if let Err(error) = workspace.resize_active(workspace.grid) {
+            eprintln!("corvid: direct pane resize failed: {error:#}");
+        }
+        sink.evict_panes(&removed);
+        workspace.publish_view_releasing(shared, true, reservation);
+        *next_animation_due = refresh_active_animation(workspace, anim_epoch);
+    } else if !removed.is_empty() {
+        shared.update_inventory_releasing(workspace.inventory(), removed, reservation);
+    }
+    false
+}
+
+fn action_read_history(
+    workspace: &mut DirectWorkspace,
+    read: crate::terminal::session::HistoryRead,
+) {
+    let pane_id = workspace.selected.pane_id.clone();
+    let result = workspace.panes.get_mut(&pane_id).map_or_else(
+        || Ok(TerminalHistory::default()),
+        |pane| {
+            let shell_foreground = pane.screen.allows_shell_history();
+            if read.shell_only && !shell_foreground {
+                return Ok(TerminalHistory {
+                    shell_foreground: false,
+                    ..Default::default()
+                });
+            }
+            let mut history = pane.screen.history().map_err(|err| err.to_string())?;
+            history.shell_foreground = shell_foreground;
+            Ok(history)
+        },
+    );
+    let _ = read.reply.send(result);
+}
+
+fn action_update_colors(
+    workspace: &mut DirectWorkspace,
+    shared: &Arc<Shared>,
+    colors: corvid_protocol::wire::TerminalColors,
+) {
+    workspace.terminal_colors = Some(colors.clone());
+    for pane in workspace.panes.values_mut() {
+        if let Ok(replies) = pane.screen.set_colors(&colors)
+            && !replies.is_empty()
+        {
+            pane.write_bytes(replies);
+        }
+    }
+    workspace.publish_active_screen(shared);
+}
+
+fn action_resize_pane(
+    workspace: &mut DirectWorkspace,
+    shared: &Arc<Shared>,
+    view_epoch: u64,
+    pane_id: String,
+    grid: Grid,
+) {
+    if view_epoch == shared.snapshot().view_epoch
+        && pane_id != workspace.selected.pane_id
+        && let Some(pane) = workspace.panes.get_mut(&pane_id)
+        && let Ok(()) = pane.resize(grid)
+        && !pane.screen.is_render_held(std::time::Instant::now())
+        && let Ok(snap) = pane.screen.snapshot()
+    {
+        let placements = pane.screen.image_placements().unwrap_or_default();
+        cache_pane_images(shared, &pane_id, pane, &placements);
+        let cell_size = (pane.grid.cell_width_px > 0 && pane.grid.cell_height_px > 0)
+            .then_some((pane.grid.cell_width_px, pane.grid.cell_height_px));
+        shared.publish_pane_preview_with_images(
+            pane_id,
+            Arc::new(snap.into_screen()),
+            placements,
+            cell_size,
+        );
+    }
+}
+
+fn publish_if_unheld(workspace: &mut DirectWorkspace, shared: &Arc<Shared>) {
+    if workspace
+        .active_pane_mut()
+        .is_some_and(|pane| !pane.screen.is_render_held(std::time::Instant::now()))
+    {
+        workspace.publish_active_screen(shared);
+    }
+}
+
+fn next_deadlines(
+    workspace: &DirectWorkspace,
+    has_deferred: bool,
+) -> (
+    Option<std::time::Instant>,
+    Option<std::time::Instant>,
+    Option<std::time::Instant>,
+) {
+    let hold = workspace
+        .active_pane()
+        .and_then(|pane| pane.screen.render_hold_deadline());
+    let exit_drain = workspace
+        .panes
+        .values()
+        .filter_map(DirectPane::exit_drain_deadline)
+        .min();
+    let compress = (!has_deferred)
+        .then(|| {
+            workspace
+                .panes
+                .values()
+                .filter_map(|pane| pane.screen.next_compression_deadline())
+                .min()
+        })
+        .flatten();
+    (hold, exit_drain, compress)
+}
+
 async fn run(
     destination: Destination,
     target: AttachTarget,
@@ -588,56 +1123,8 @@ async fn run(
     let mut next_animation_due = refresh_active_animation(&mut workspace, anim_epoch);
 
     loop {
-        let anim_sleep = async {
-            if let Some(deadline) = next_animation_due {
-                let delay = deadline.saturating_duration_since(std::time::Instant::now());
-                corvid_async::time::sleep(delay).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        let hold_deadline = workspace
-            .active_pane()
-            .and_then(|pane| pane.screen.render_hold_deadline());
-        let hold_sleep = async {
-            if let Some(deadline) = hold_deadline {
-                let delay = deadline.saturating_duration_since(std::time::Instant::now());
-                corvid_async::time::sleep(delay).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        let exit_drain_deadline = workspace
-            .panes
-            .values()
-            .filter_map(DirectPane::exit_drain_deadline)
-            .min();
-        let exit_drain_sleep = async {
-            if let Some(deadline) = exit_drain_deadline {
-                let delay = deadline.saturating_duration_since(std::time::Instant::now());
-                corvid_async::time::sleep(delay).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        let compress_deadline = deferred_event
-            .is_none()
-            .then(|| {
-                workspace
-                    .panes
-                    .values()
-                    .filter_map(|pane| pane.screen.next_compression_deadline())
-                    .min()
-            })
-            .flatten();
-        let compress_sleep = async {
-            if let Some(deadline) = compress_deadline {
-                let delay = deadline.saturating_duration_since(std::time::Instant::now());
-                corvid_async::time::sleep(delay).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
+        let (hold_deadline, exit_drain_deadline, compress_deadline) =
+            next_deadlines(&workspace, deferred_event.is_some());
         let next_pty_event = async {
             if let Some(ev) = deferred_event.take() {
                 Some(ev)
@@ -646,420 +1133,37 @@ async fn run(
             }
         };
         corvid_async::select! {
-            _ = exit_drain_sleep => {
-                let now = std::time::Instant::now();
-                let ready: Vec<(String, Option<corvid_protocol::wire::TerminalExitStatus>)> = workspace
-                    .panes
-                    .iter_mut()
-                    .filter_map(|(pane_id, pane)| {
-                        pane.take_ready_exit(now).map(|status| (pane_id.clone(), status))
-                    })
-                    .collect();
-                for (pane_id, exit_status) in ready {
-                    if handle_pty_exit(
-                        &mut workspace,
-                        shared,
-                        sink,
-                        &pane_id,
-                        exit_status,
-                        anim_epoch,
-                        &mut next_animation_due,
-                    ) {
-                        return Ok("Direct terminal closed.".into());
-                    }
+            _ = sleep_until(exit_drain_deadline) => {
+                if handle_ready_exits(&mut workspace, shared, sink, anim_epoch, &mut next_animation_due) {
+                    return Ok("Direct terminal closed.".into());
                 }
             },
-            _ = anim_sleep => {
+            _ = sleep_until(next_animation_due) => {
                 next_animation_due = refresh_active_animation(&mut workspace, anim_epoch);
-                if workspace
-                    .active_pane_mut()
-                    .is_some_and(|pane| !pane.screen.is_render_held(std::time::Instant::now()))
-                {
-                    workspace.publish_active_screen(shared);
-                }
+                publish_if_unheld(&mut workspace, shared);
             },
-            _ = hold_sleep => {
-                if workspace
-                    .active_pane_mut()
-                    .is_some_and(|pane| !pane.screen.is_render_held(std::time::Instant::now()))
-                {
-                    workspace.publish_active_screen(shared);
-                }
-            },
-            _ = compress_sleep => {
+            _ = sleep_until(hold_deadline) => publish_if_unheld(&mut workspace, shared),
+            _ = sleep_until(compress_deadline) => {
                 let now = std::time::Instant::now();
                 for pane in workspace.panes.values_mut() {
                     pane.screen.compress_idle(now);
                 }
             },
             event = next_pty_event => match event {
-                Some(PtyEvent::Output(pane_id, mut bytes)) => {
-                    for _ in 0..32 {
-                        match events_rx.try_recv() {
-                            Ok(PtyEvent::Output(next_id, next_bytes)) if next_id == pane_id => {
-                                bytes.extend_from_slice(&next_bytes);
-                            }
-                            Ok(other) => {
-                                deferred_event = Some(other);
-                                break;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    let is_active = pane_id == workspace.selected.pane_id;
-                    let mut metadata_changed = false;
-                    let mut screen_update = None;
-                    let mut clipboard = None;
-                    let mut notifications = Vec::new();
-                    let mut dnd_requests = Vec::new();
-                    let mut has_active_images = false;
-                    if let Some(pane) = workspace.panes.get_mut(&pane_id) {
-                        pane.note_output();
-                        let prev_title = pane.title.clone();
-                        let prev_status = pane.screen.program_status();
-                        let prev_dir = pane.screen.reported_directory();
-                        let prev_ctx = pane.screen.execution_context();
-                        let prev_vars = pane.screen.user_vars();
-
-                        let replies = match pane.screen.process(&bytes) {
-                            Ok(replies) => replies,
-                            Err(error) => {
-                                eprintln!("corvid: direct pane {pane_id} process error: {error:#}");
-                                Vec::new()
-                            }
-                        };
-                        if !replies.is_empty() {
-                            pane.write_bytes(replies);
-                        }
-                        clipboard = pane.screen.take_clipboard();
-                        notifications = pane.screen.take_notifications();
-                        dnd_requests = pane.screen.take_dnd_requests();
-                        let title = corvid_core::layout::clean_title(pane.screen.title());
-                        let title = title.trim();
-                        if !title.is_empty() {
-                            pane.title = title.to_owned();
-                        }
-                        metadata_changed = pane.title != prev_title
-                            || pane.screen.program_status() != prev_status
-                            || pane.screen.reported_directory() != prev_dir
-                            || pane.screen.execution_context() != prev_ctx
-                            || pane.screen.user_vars() != prev_vars;
-                        if is_active {
-                            has_active_images = pane
-                                .screen
-                                .image_placements()
-                                .is_ok_and(|placements| !placements.is_empty());
-                        } else if !pane.screen.is_render_held(std::time::Instant::now())
-                            && let Ok(snap) = pane.screen.snapshot()
-                        {
-                            let placements = pane.screen.image_placements().unwrap_or_default();
-                            cache_pane_images(shared, &pane_id, pane, &placements);
-                            let cell_size =
-                                (pane.grid.cell_width_px > 0 && pane.grid.cell_height_px > 0)
-                                    .then_some((pane.grid.cell_width_px, pane.grid.cell_height_px));
-                            screen_update = Some((
-                                Arc::new(snap.into_screen()),
-                                placements,
-                                cell_size,
-                            ));
-                        }
-                    }
-                    if is_active {
-                        if let Some(text) = clipboard {
-                            shared.publish_clipboard(text);
-                        }
-                        for notification in notifications {
-                            shared.publish_notification(notification);
-                        }
-                        for mut req in dnd_requests {
-                            req.pane_id = pane_id.clone();
-                            shared.publish_dnd_request(req);
-                        }
-                        if metadata_changed {
-                            shared.update_inventory(workspace.inventory(), Vec::new());
-                        }
-                        if has_active_images {
-                            next_animation_due = refresh_active_animation(&mut workspace, anim_epoch);
-                        }
-                        if workspace
-                            .active_pane_mut()
-                            .is_some_and(|pane| !pane.screen.is_render_held(std::time::Instant::now()))
-                        {
-                            workspace.publish_active_screen(shared);
-                        }
-                    } else {
-                        if metadata_changed {
-                            shared.update_inventory(workspace.inventory(), Vec::new());
-                        }
-                        if let Some((screen, placements, cell_size)) = screen_update {
-                            shared.publish_pane_preview_with_images(
-                                pane_id,
-                                screen,
-                                placements,
-                                cell_size,
-                            );
-                        }
-                    }
-                }
-                Some(PtyEvent::Eof(pane_id)) => {
-                    if let Some(exit_status) = workspace
-                        .panes
-                        .get_mut(&pane_id)
-                        .and_then(DirectPane::note_eof)
-                        && handle_pty_exit(
-                            &mut workspace,
-                            shared,
-                            sink,
-                            &pane_id,
-                            exit_status,
-                            anim_epoch,
-                            &mut next_animation_due,
-                        )
-                    {
+                Some(event) => {
+                    if handle_pty_event(event, &mut workspace, sink, &mut events_rx, &mut deferred_event, anim_epoch, &mut next_animation_due) {
                         return Ok("Direct terminal closed.".into());
                     }
                 }
-                Some(PtyEvent::ChildExited(pane_id, status)) => {
-                    if let Some(exit_status) = workspace
-                        .panes
-                        .get_mut(&pane_id)
-                        .and_then(|pane| pane.note_child_exit(status))
-                        && handle_pty_exit(
-                            &mut workspace,
-                            shared,
-                            sink,
-                            &pane_id,
-                            exit_status,
-                            anim_epoch,
-                            &mut next_animation_due,
-                        )
-                    {
-                        return Ok("Direct terminal closed.".into());
-                    }
-                }
-                None => {
-                    workspace.shutdown();
-                    return Ok("Direct terminal closed.".into());
-                }
+                None => break,
             },
             action = actions.recv() => match action {
                 Some(action) => {
-                    let (action, mut reservation) = match action {
-                        Action::Change {
-                            action,
-                            view_epoch,
-                            reservation,
-                        } => {
-                            if view_epoch != shared.snapshot().view_epoch {
-                                continue;
-                            }
-                            (*action, Some(reservation))
-                        }
-                        other => (other, None),
-                    };
-                    match action {
-                        Action::Input {
-                            view_epoch,
-                            bytes,
-                            paste,
-                            ..
-                        } => {
-                            if view_epoch == shared.snapshot().view_epoch
-                                && let Some(pane) = workspace.active_pane_mut()
-                            {
-                                let data = corvid_vt::input::format_paste(
-                                    bytes,
-                                    paste && pane.screen.bracketed_paste(),
-                                );
-                                pane.write_bytes(data);
-                            }
-                        }
-                        Action::Create(target, _) => {
-                            if let Err(error) = workspace.create(target) {
-                                shared.update_ui_releasing(reservation.take(), move |ui| {
-                                    ui.message = crate::error_format::format_desktop_error(&error);
-                                });
-                            } else {
-                                workspace.publish_view_releasing(shared, true, reservation.take());
-                                next_animation_due =
-                                    refresh_active_animation(&mut workspace, anim_epoch);
-                            }
-                        }
-                        Action::Select(selection, _) => {
-                            if let Some(tab) = workspace.tabs.iter().find(|tab| tab.tab_id == selection.tab_id) {
-                                let pane_id = if tab.layout.contains(&selection.pane_id) {
-                                    selection.pane_id
-                                } else {
-                                    tab.layout.first_pane().unwrap_or(&workspace.selected.pane_id).to_owned()
-                                };
-                                let next_selected = ViewSelection {
-                                    workspace_id: workspace.workspace_id.clone(),
-                                    tab_id: selection.tab_id,
-                                    pane_id,
-                                };
-                                if next_selected != workspace.selected {
-                                    workspace.selected = next_selected;
-                                    if let Err(error) = workspace.resize_active(workspace.grid) {
-                                        eprintln!("corvid: direct pane resize failed: {error:#}");
-                                    }
-                                    workspace.publish_view_releasing(
-                                        shared,
-                                        true,
-                                        reservation.take(),
-                                    );
-                                    next_animation_due =
-                                        refresh_active_animation(&mut workspace, anim_epoch);
-                                } else {
-                                    drop(reservation.take());
-                                }
-                                let queued =
-                                    shared.take_pending_select_input(&workspace.selected.pane_id);
-                                if !queued.is_empty()
-                                    && let Some(pane) = workspace.active_pane_mut()
-                                {
-                                    for (bytes, paste) in queued {
-                                        let data = corvid_vt::input::format_paste(
-                                            bytes,
-                                            paste && pane.screen.bracketed_paste(),
-                                        );
-                                        pane.write_bytes(data);
-                                    }
-                                }
-                            } else {
-                                shared.clear_pending_select_input();
-                            }
-                        }
-                        Action::Rename(rename) => {
-                            if let Some((index, tab)) = workspace
-                                .tabs
-                                .iter_mut()
-                                .enumerate()
-                                .find(|(_, tab)| tab.tab_id == workspace.selected.tab_id)
-                            {
-                                let cleaned = corvid_core::layout::clean_title(&rename.name);
-                                let trimmed = cleaned.trim();
-                                if trimmed.is_empty() {
-                                    tab.manual_name = None;
-                                    tab.label = format!("Shell {}", index + 1);
-                                } else {
-                                    tab.label = trimmed.to_owned();
-                                    tab.manual_name = Some(trimmed.to_owned());
-                                }
-                                shared.update_inventory(workspace.inventory(), Vec::new());
-                            }
-                        }
-                        Action::ReorderTab {
-                            view_epoch,
-                            command,
-                        } => {
-                            if view_epoch == shared.snapshot().view_epoch
-                                && command.workspace_id == workspace.workspace_id
-                                && workspace.reorder_tab(&command.tab_id, command.placement)
-                            {
-                                shared.update_inventory(workspace.inventory(), Vec::new());
-                            }
-                        }
-                        Action::Close(close) => {
-                            let prev_selected = workspace.selected.clone();
-                            let (done, removed) = if let Some(pane_id) = close.pane_id.as_deref() {
-                                workspace.close_pane(pane_id, false)
-                            } else if let Some(tab_id) = close.tab_id.as_deref() {
-                                workspace.close_tab(tab_id)
-                            } else {
-                                (true, Vec::new())
-                            };
-                            if done {
-                                workspace.shutdown();
-                                return Ok("Direct terminal closed.".into());
-                            }
-                            if workspace.selected != prev_selected {
-                                if let Err(error) = workspace.resize_active(workspace.grid) {
-                                    eprintln!("corvid: direct pane resize failed: {error:#}");
-                                }
-                                sink.evict_panes(&removed);
-                                workspace.publish_view_releasing(shared, true, reservation.take());
-                                next_animation_due =
-                                    refresh_active_animation(&mut workspace, anim_epoch);
-                            } else if !removed.is_empty() {
-                                shared.update_inventory_releasing(
-                                    workspace.inventory(),
-                                    removed,
-                                    reservation.take(),
-                                );
-                            }
-                        }
-                        Action::ReadHistory(read) => {
-                            let pane_id = workspace.selected.pane_id.clone();
-                            let result = workspace.panes.get_mut(&pane_id).map_or_else(
-                                || Ok(TerminalHistory::default()),
-                                |pane| {
-                                    let shell_foreground = pane.screen.allows_shell_history();
-                                    if read.shell_only && !shell_foreground {
-                                        return Ok(TerminalHistory {
-                                            shell_foreground: false,
-                                            ..Default::default()
-                                        });
-                                    }
-                                    let mut history =
-                                        pane.screen.history().map_err(|err| err.to_string())?;
-                                    history.shell_foreground = shell_foreground;
-                                    Ok(history)
-                                },
-                            );
-                            let _ = read.reply.send(result);
-                        }
-                        Action::FocusTerminal(request) => {
-                            request.result.finish();
-                        }
-                        Action::UpdateTerminalColors(colors) => {
-                            workspace.terminal_colors = Some(colors.clone());
-                            for pane in workspace.panes.values_mut() {
-                                if let Ok(replies) = pane.screen.set_colors(&colors)
-                                    && !replies.is_empty()
-                                {
-                                    pane.write_bytes(replies);
-                                }
-                            }
-                            workspace.publish_active_screen(shared);
-                        }
-                        Action::ResizePane {
-                            view_epoch,
-                            pane_id,
-                            grid,
-                        } => {
-                            if view_epoch == shared.snapshot().view_epoch
-                                && pane_id != workspace.selected.pane_id
-                                && let Some(pane) = workspace.panes.get_mut(&pane_id)
-                                && let Ok(()) = pane.resize(grid)
-                                && !pane
-                                    .screen
-                                    .is_render_held(std::time::Instant::now())
-                                && let Ok(snap) = pane.screen.snapshot()
-                            {
-                                let placements = pane.screen.image_placements().unwrap_or_default();
-                                cache_pane_images(shared, &pane_id, pane, &placements);
-                                let cell_size = (pane.grid.cell_width_px > 0
-                                    && pane.grid.cell_height_px > 0)
-                                    .then_some((pane.grid.cell_width_px, pane.grid.cell_height_px));
-                                shared.publish_pane_preview_with_images(
-                                    pane_id,
-                                    Arc::new(snap.into_screen()),
-                                    placements,
-                                    cell_size,
-                                );
-                            }
-                        }
-                        Action::Change { .. }
-                        | Action::DisconnectOthers(_)
-                        | Action::CommitNavigation
-                        | Action::RestartTerminal(_)
-                        | Action::UpgradeDaemon => {}
+                    if handle_driver_action(action, &mut workspace, shared, sink, anim_epoch, &mut next_animation_due) {
+                        return Ok("Direct terminal closed.".into());
                     }
                 }
-                None => {
-                    workspace.shutdown();
-                    return Ok("Direct terminal closed.".into());
-                }
+                None => break,
             },
             Ok(()) = sizes.changed() => {
                 let (_, _, grid) = *sizes.borrow_and_update();
@@ -1070,6 +1174,8 @@ async fn run(
             }
         }
     }
+    workspace.shutdown();
+    Ok("Direct terminal closed.".into())
 }
 
 #[cfg(test)]

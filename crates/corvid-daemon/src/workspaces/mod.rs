@@ -320,6 +320,19 @@ impl Workspaces {
         &self.plugins
     }
 
+    pub(crate) async fn invoke_plugin_command(
+        &self,
+        plugin_id: String,
+        action_id: String,
+    ) -> std::result::Result<Option<corvid_extension_host::PluginPaneLaunchState>, String> {
+        let plugins = self.plugins.clone();
+        crate::runtime::executor::blocking(move || {
+            plugins.invoke_command(&plugin_id, &action_id, Duration::from_millis(3500))
+        })
+        .await
+        .map_err(|_| "Plugin host is unavailable.".to_owned())?
+    }
+
     pub(crate) fn enable_terminal_hosts(mut self, runtime: &Path) -> Result<Self> {
         self.host = Some(HostConfig::new(runtime)?);
         Ok(self)

@@ -37,7 +37,10 @@ impl WorkspaceView {
     }
 
     pub(super) fn connecting(&self, ui: Option<&Ui>) -> bool {
-        self.host_switch.is_some() || ui.is_some_and(|ui| !ui.connected && ui.changing)
+        is_connecting(
+            self.host_switch.is_some(),
+            ui.map(|ui| (ui.connected, ui.changing)),
+        )
     }
 
     pub(crate) fn connect_host(
@@ -266,7 +269,11 @@ impl WorkspaceView {
         self.lifetime.prune_direct();
         self.direct_sessions.retain(|destination, live| {
             let ui = live.session.ui();
-            let keep = !self.lifetime.direct_finished(destination) && (ui.connected || ui.changing);
+            let keep = is_direct_session_active(
+                self.lifetime.direct_finished(destination),
+                ui.connected,
+                ui.changing,
+            );
             if !keep {
                 live.session.drop_all_images(Some(window), cx);
             }
@@ -281,7 +288,7 @@ impl WorkspaceView {
             return None;
         }
         let ui = live.session.ui();
-        (ui.connected || ui.changing).then_some(live)
+        is_direct_session_active(false, ui.connected, ui.changing).then_some(live)
     }
 
     pub(super) fn has_live_direct_session(&self, destination: &Destination) -> bool {
@@ -779,5 +786,38 @@ impl WorkspaceView {
             });
         }
         true
+    }
+}
+
+fn is_connecting(has_host_switch: bool, ui_state: Option<(bool, bool)>) -> bool {
+    has_host_switch || matches!(ui_state, Some((false, true)))
+}
+
+fn is_direct_session_active(finished: bool, connected: bool, changing: bool) -> bool {
+    !finished && (connected || changing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_connecting_reflects_host_switch_and_transitioning_ui() {
+        assert!(is_connecting(true, None));
+        assert!(!is_connecting(false, None));
+        assert!(!is_connecting(false, Some((false, false))));
+        assert!(is_connecting(false, Some((false, true))));
+        assert!(!is_connecting(false, Some((true, true))));
+        assert!(!is_connecting(false, Some((true, false))));
+    }
+
+    #[test]
+    fn is_direct_session_active_requires_unfinished_and_connected_or_changing() {
+        assert!(is_direct_session_active(false, true, false));
+        assert!(is_direct_session_active(false, false, true));
+        assert!(is_direct_session_active(false, true, true));
+        assert!(!is_direct_session_active(false, false, false));
+        assert!(!is_direct_session_active(true, true, false));
+        assert!(!is_direct_session_active(true, false, true));
     }
 }

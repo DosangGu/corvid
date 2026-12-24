@@ -26,62 +26,72 @@ use super::{
 
 impl ExtensionServerHandle {
     pub fn set_mediator(&self, mediator: Arc<dyn ExtensionHostMediator>) {
-        self.inner.lock().unwrap().mediator = mediator;
+        self.send_state(move |inner| {
+            inner.mediator = mediator;
+        });
     }
 
     pub fn set_hub(&self, handle: HubHandle, actions: Arc<dyn HubActionHandler>) {
-        self.inner.lock().unwrap().hub = Some((handle, actions));
+        self.send_state(move |inner| {
+            inner.hub = Some((handle, actions));
+        });
     }
 
     pub fn set_require_auth_token(&self, required: bool) {
-        self.inner.lock().unwrap().require_auth_token = required;
+        self.send_state(move |inner| {
+            inner.require_auth_token = required;
+        });
     }
 
     pub fn issue_plugin_token(&self, plugin_id: &str) -> String {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        self.inner
-            .lock()
-            .unwrap()
-            .plugin_tokens
-            .insert(plugin_id.to_owned(), token.clone());
+        let pid = plugin_id.to_owned();
+        let tok = token.clone();
+        self.with_state(move |inner| {
+            inner.plugin_tokens.insert(pid, tok);
+        });
         token
     }
 
     pub fn revoke_plugin_token(&self, plugin_id: &str) {
-        self.inner.lock().unwrap().plugin_tokens.remove(plugin_id);
+        let pid = plugin_id.to_owned();
+        self.send_state(move |inner| {
+            inner.plugin_tokens.remove(&pid);
+        });
     }
 
     pub fn registry_clone(&self) -> ExtensionRegistry {
-        self.inner.lock().unwrap().registry.clone()
+        self.with_state(|inner| inner.registry.clone())
     }
 
     pub fn command_entries(&self) -> Vec<CommandEntryState> {
-        let inner = self.inner.lock().unwrap();
-        let mut entries = inner.registry.command_entries().to_vec();
-        let mut dynamic_plugins: Vec<(&String, &Vec<CommandEntryState>)> = inner
-            .dynamic_commands
-            .iter()
-            .filter(|(plugin_id, _)| {
-                inner
-                    .registry
-                    .has_permission(plugin_id, PluginPermission::UiCommands)
-            })
-            .map(|(plugin_id, (_, cmds))| (plugin_id, cmds))
-            .collect();
-        dynamic_plugins.sort_by_key(|(a, _)| *a);
-        for (_, cmds) in dynamic_plugins {
-            for cmd in cmds {
-                if let Some(existing) = entries
-                    .iter_mut()
-                    .find(|e| e.plugin_id == cmd.plugin_id && e.command_id == cmd.command_id)
-                {
-                    *existing = cmd.clone();
-                } else {
-                    entries.push(cmd.clone());
+        self.with_state(|inner| {
+            let mut entries = inner.registry.command_entries().to_vec();
+            let mut dynamic_plugins: Vec<(&String, &Vec<CommandEntryState>)> = inner
+                .dynamic_commands
+                .iter()
+                .filter(|(plugin_id, _)| {
+                    inner
+                        .registry
+                        .has_permission(plugin_id, PluginPermission::UiCommands)
+                })
+                .map(|(plugin_id, (_, cmds))| (plugin_id, cmds))
+                .collect();
+            dynamic_plugins.sort_by_key(|(a, _)| *a);
+            for (_, cmds) in dynamic_plugins {
+                for cmd in cmds {
+                    if let Some(existing) = entries
+                        .iter_mut()
+                        .find(|e| e.plugin_id == cmd.plugin_id && e.command_id == cmd.command_id)
+                    {
+                        *existing = cmd.clone();
+                    } else {
+                        entries.push(cmd.clone());
+                    }
                 }
             }
-        }
-        entries
+            entries
+        })
     }
 
     pub fn replace_registry(&self, registry: ExtensionRegistry) -> HashSet<String> {
@@ -91,8 +101,7 @@ impl ExtensionServerHandle {
             Vec<OutboundPair>,
             Vec<ReplyPair>,
             HashSet<String>,
-        ) = {
-            let mut inner = self.inner.lock().unwrap();
+        ) = self.with_state(move |inner| {
             let retired_ids: HashSet<String> = inner
                 .peers
                 .keys()
@@ -153,7 +162,7 @@ impl ExtensionServerHandle {
             for id in retired_ids {
                 if let Some(peer) = inner.peers.remove(&id) {
                     inner.plugin_tokens.remove(&id);
-                    let (out, reps) = cleanup_peer_services(&mut inner, &id, peer.generation);
+                    let (out, reps) = cleanup_peer_services(inner, &id, peer.generation);
                     outbound.extend(out);
                     replies.extend(reps);
                     retire_txs.push(peer.retire_tx);
@@ -165,7 +174,7 @@ impl ExtensionServerHandle {
             }
             inner.bump_events();
             (retire_txs, outbound, replies, retired_connected)
-        };
+        });
         for (tx, cmd) in service_outbound {
             let _ = tx.try_send(cmd);
         }
@@ -180,56 +189,46 @@ impl ExtensionServerHandle {
     }
 
     pub fn invoke_or_queue_action(&self, plugin_id: &str, action_id: String) -> Result<bool> {
-        let tx = {
-            let mut inner = self.inner.lock().unwrap();
+        let pid = plugin_id.to_owned();
+        let dispatch = self.with_state(move |inner| {
             anyhow::ensure!(
-                inner.registry.is_enabled(plugin_id),
-                "plugin '{plugin_id}' is not enabled"
+                inner.registry.is_enabled(&pid),
+                "plugin '{pid}' is not enabled"
             );
-            if let Some(peer) = inner
-                .peers
-                .get(plugin_id)
-                .filter(|peer| !peer.tx.is_closed())
-            {
-                Some(peer.tx.clone())
+            if let Some(peer) = inner.peers.get(&pid).filter(|peer| !peer.tx.is_closed()) {
+                Ok(Some((peer.tx.clone(), action_id)))
             } else {
-                let queue = inner
-                    .pending_actions
-                    .entry(plugin_id.to_owned())
-                    .or_default();
+                let queue = inner.pending_actions.entry(pid).or_default();
                 if queue.len() >= MAX_PENDING_ACTIONS_PER_PLUGIN {
                     queue.remove(0);
                 }
                 queue.push(action_id);
-                return Ok(false);
+                Ok(None)
             }
+        })?;
+        let Some((tx, action_id)) = dispatch else {
+            return Ok(false);
         };
-        if let Some(tx) = tx {
-            tx.try_send(OutboundCommand::InvokeAction { action_id })
-                .map_err(|_| {
-                    anyhow::anyhow!("plugin '{plugin_id}' command queue is full or closed")
-                })?;
-        }
+        tx.try_send(OutboundCommand::InvokeAction { action_id })
+            .map_err(|_| anyhow::anyhow!("plugin '{plugin_id}' command queue is full or closed"))?;
         Ok(true)
     }
 
     pub fn is_connected(&self, plugin_id: &str) -> bool {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .peers
-            .get(plugin_id)
-            .is_some_and(|peer| !peer.tx.is_closed())
+        let pid = plugin_id.to_owned();
+        self.with_state(move |inner| {
+            inner
+                .peers
+                .get(&pid)
+                .is_some_and(|peer| !peer.tx.is_closed())
+        })
     }
 
     pub fn retire_plugin(&self, plugin_id: &str) -> Result<()> {
-        let retire_tx = {
-            let inner = self.inner.lock().unwrap();
-            inner
-                .peers
-                .get(plugin_id)
-                .map(|peer| peer.retire_tx.clone())
-                .with_context(|| format!("plugin '{plugin_id}' is not connected"))?
-        };
+        let pid = plugin_id.to_owned();
+        let retire_tx = self
+            .with_state(move |inner| inner.peers.get(&pid).map(|peer| peer.retire_tx.clone()))
+            .with_context(|| format!("plugin '{plugin_id}' is not connected"))?;
         retire_tx
             .try_send(false)
             .map_err(|_| anyhow::anyhow!("plugin '{plugin_id}' retire queue is full or closed"))
@@ -241,15 +240,14 @@ impl ExtensionServerHandle {
             PeerSenderList,
             Vec<OutboundPair>,
             Vec<ReplyPair>,
-        ) = {
-            let mut inner = self.inner.lock().unwrap();
+        ) = self.with_state(|inner| {
             let drained: Vec<(String, PeerEntry)> = inner.peers.drain().collect();
             let mut outbound = Vec::new();
             let mut replies = Vec::new();
             let mut peers = Vec::with_capacity(drained.len());
             for (id, peer) in drained {
                 inner.plugin_tokens.remove(&id);
-                let (out, reps) = cleanup_peer_services(&mut inner, &id, peer.generation);
+                let (out, reps) = cleanup_peer_services(inner, &id, peer.generation);
                 outbound.extend(out);
                 replies.extend(reps);
                 let _ = inner
@@ -260,7 +258,7 @@ impl ExtensionServerHandle {
                 peers.push((id, peer.retire_tx));
             }
             (peers, outbound, replies)
-        };
+        });
         for (tx, cmd) in service_outbound {
             let _ = tx.try_send(cmd);
         }
@@ -297,65 +295,69 @@ impl ExtensionServerHandle {
 
         let call_id = Uuid::new_v4().to_string();
         let (reply_tx, reply_rx) = async_channel::bounded(1);
-        let (provider_tx, req) = {
-            let mut inner = self.inner.lock().unwrap();
-            let in_flight = inner
-                .pending_service_calls
-                .values()
-                .filter(|c| matches!(c.origin, ServiceCallOrigin::Host { .. }))
-                .count();
-            if in_flight >= MAX_PENDING_SERVICE_CALLS_PER_PEER {
-                return Err(ProtocolFault::new(
-                    "ResourceExhausted",
-                    "too many concurrent host service calls in flight",
-                ));
-            }
-            let Some((provider_id, provider_gen)) =
-                inner.service_providers.get(service_id).cloned()
-            else {
-                return Err(ProtocolFault::new(
-                    "ServiceUnavailable",
-                    &format!("service '{service_id}' has no active provider"),
-                ));
-            };
-            let Some(provider_tx) = inner
-                .peers
-                .get(&provider_id)
-                .filter(|p| p.generation == provider_gen && !p.tx.is_closed())
-                .map(|p| p.tx.clone())
-            else {
-                return Err(ProtocolFault::new(
-                    "ServiceUnavailable",
-                    &format!("provider for '{service_id}' is not connected"),
-                ));
-            };
-            inner.pending_service_calls.insert(
-                call_id.clone(),
-                PendingServiceCall {
-                    origin: ServiceCallOrigin::Host { reply_tx },
-                    provider_plugin_id: provider_id,
-                    provider_generation: provider_gen,
-                },
-            );
-            let req = ServiceCallRequest {
-                call_id: call_id.clone(),
-                caller_plugin_id: caller_plugin_id.to_owned(),
-                service_id: service_id.to_owned(),
-                method: method.to_owned(),
-                payload_json,
-            };
-            (provider_tx, req)
-        };
+        let call_id_for_actor = call_id.clone();
+        let caller_owned = caller_plugin_id.to_owned();
+        let service_owned = service_id.to_owned();
+        let method_owned = method.to_owned();
+        let (provider_tx, req) = self
+            .with_state_async(move |inner| {
+                let in_flight = inner
+                    .pending_service_calls
+                    .values()
+                    .filter(|c| matches!(c.origin, ServiceCallOrigin::Host { .. }))
+                    .count();
+                if in_flight >= MAX_PENDING_SERVICE_CALLS_PER_PEER {
+                    return Err(ProtocolFault::new(
+                        "ResourceExhausted",
+                        "too many concurrent host service calls in flight",
+                    ));
+                }
+                let Some((provider_id, provider_gen)) =
+                    inner.service_providers.get(&service_owned).cloned()
+                else {
+                    return Err(ProtocolFault::new(
+                        "ServiceUnavailable",
+                        &format!("service '{service_owned}' has no active provider"),
+                    ));
+                };
+                let Some(provider_tx) = inner
+                    .peers
+                    .get(&provider_id)
+                    .filter(|p| p.generation == provider_gen && !p.tx.is_closed())
+                    .map(|p| p.tx.clone())
+                else {
+                    return Err(ProtocolFault::new(
+                        "ServiceUnavailable",
+                        &format!("provider for '{service_owned}' is not connected"),
+                    ));
+                };
+                inner.pending_service_calls.insert(
+                    call_id_for_actor.clone(),
+                    PendingServiceCall {
+                        origin: ServiceCallOrigin::Host { reply_tx },
+                        provider_plugin_id: provider_id,
+                        provider_generation: provider_gen,
+                    },
+                );
+                let req = ServiceCallRequest {
+                    call_id: call_id_for_actor,
+                    caller_plugin_id: caller_owned,
+                    service_id: service_owned,
+                    method: method_owned,
+                    payload_json,
+                };
+                Ok((provider_tx, req))
+            })
+            .await?;
 
         if provider_tx
             .try_send(OutboundCommand::ServiceCall(req))
             .is_err()
         {
-            self.inner
-                .lock()
-                .unwrap()
-                .pending_service_calls
-                .remove(&call_id);
+            let cid = call_id;
+            self.send_state(move |inner| {
+                inner.pending_service_calls.remove(&cid);
+            });
             return Err(ProtocolFault::new(
                 "ResourceExhausted",
                 "service provider outbound queue is full",
@@ -399,15 +401,13 @@ impl ExtensionServerHandle {
                 ServiceResponse,
             ),
         }
-        let delivery = {
-            let mut inner = self.inner.lock().unwrap();
-            let Some(existing) = inner.pending_service_calls.get(&resp.call_id) else {
-                return;
-            };
-            if existing.provider_plugin_id != provider_plugin_id
+        let provider_id = provider_plugin_id.to_owned();
+        let delivery = self.with_state(move |inner| {
+            let existing = inner.pending_service_calls.get(&resp.call_id)?;
+            if existing.provider_plugin_id != provider_id
                 || existing.provider_generation != provider_generation
             {
-                return;
+                return None;
             }
             let call = inner
                 .pending_service_calls
@@ -437,7 +437,7 @@ impl ExtensionServerHandle {
                     Some(CompletedDelivery::Host(reply_tx, resp))
                 }
             }
-        };
+        });
         match delivery {
             Some(CompletedDelivery::Plugin(tx, cmd)) => {
                 let _ = tx.try_send(cmd);
@@ -457,11 +457,9 @@ impl ExtensionServerHandle {
                 ProtocolFault,
             ),
         }
-        let delivery = {
-            let mut inner = self.inner.lock().unwrap();
-            let Some(call) = inner.pending_service_calls.remove(call_id) else {
-                return;
-            };
+        let cid = call_id.to_owned();
+        let delivery = self.with_state(move |inner| {
+            let call = inner.pending_service_calls.remove(&cid)?;
             let fault = ProtocolFault::new("Timeout", "service call timed out");
             match call.origin {
                 ServiceCallOrigin::Plugin {
@@ -487,7 +485,7 @@ impl ExtensionServerHandle {
                     Some(ExpiredDelivery::Host(reply_tx, fault))
                 }
             }
-        };
+        });
         match delivery {
             Some(ExpiredDelivery::Plugin(tx, cmd)) => {
                 let _ = tx.try_send(cmd);

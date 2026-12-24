@@ -321,171 +321,239 @@ impl TuiConnection<'_> {
 
     async fn request(&mut self, request: Envelope) -> Result<bool> {
         let client = self.active.route.client_id;
+        let request_id = request.request_id.clone();
         let body = match self.session.validate_request(&request) {
             Ok(body) => body,
             Err(fault) => {
-                self.fault(request.request_id, fault).await?;
+                self.fault(request_id, fault).await?;
                 return Ok(false);
             }
         };
         match body {
             Body::Detach(_) => return Ok(true),
             Body::GracefulDetach(detach) => {
-                self.active.events.close();
-                let body = match self.active.terminal.retire_view(self.active.route).await {
-                    Ok(()) => Body::Detach(corvid_protocol::wire::Detach {}),
-                    Err(error) => Body::Error(error.into_wire()),
-                };
-                self.workspaces.release(client).await;
-                let body = if detach.keep_connection
-                    && self
-                        .session
-                        .capabilities
-                        .iter()
-                        .any(|cap| cap == corvid_protocol::PARK_TERMINAL_CAPABILITY)
-                    && matches!(body, Body::Detach(_))
-                    && let Some(permit) = PARKED_TERMINALS.try_acquire()
-                {
-                    self.parked = Some(permit);
-                    Body::Pong(Pong {})
-                } else {
-                    body
-                };
-                self.send(request.request_id, body).await?;
+                self.handle_graceful_detach(detach, request_id, client)
+                    .await?;
                 return Ok(true);
             }
-            Body::SelectView(view) => {
-                let destination = exact_destination(view, self.active.route.view_revision);
-                match destination {
-                    Ok(destination) => self.switch(destination, request.request_id, false).await?,
-                    Err(fault) => self.fault(request.request_id, fault).await?,
-                }
-            }
-            Body::CreateView(view) => {
-                match create_destination(view, self.active.route.view_revision).await {
-                    Ok(destination) => self.switch(destination, request.request_id, false).await?,
-                    Err(fault) => self.fault(request.request_id, fault).await?,
-                }
-            }
-            Body::RenameView(view) => {
-                let result = match require_view(
-                    view.expected_view_revision,
-                    self.active.route.view_revision,
-                ) {
-                    Ok(()) => {
-                        self.workspaces
-                            .rename_tab(&self.active, view.name.clone())
-                            .await
-                    }
-                    Err(fault) => Err(fault),
-                };
-                match result {
-                    Ok(()) => {
-                        self.send(
-                            request.request_id,
-                            Body::ViewRenamed(corvid_protocol::wire::ViewRenamed {}),
-                        )
-                        .await?
-                    }
-                    Err(fault) => self.fault(request.request_id, fault).await?,
-                }
-            }
-            Body::CloseView(view) => match close_target(view, self.active.route.view_revision) {
-                Ok(target) => return self.close(target, request.request_id, false).await,
-                Err(fault) => self.fault(request.request_id, fault).await?,
-            },
+            Body::SelectView(view) => self.handle_select_view(view, request_id).await?,
+            Body::CreateView(view) => self.handle_create_view(view, request_id).await?,
+            Body::RenameView(view) => self.handle_rename_view(view, request_id).await?,
+            Body::CloseView(view) => return self.handle_close_view(view, request_id).await,
             Body::RestartTerminal(restart) => {
-                let result = match require_view(
-                    restart.expected_view_revision,
-                    self.active.route.view_revision,
-                ) {
-                    Ok(()) => match restart
-                        .location
-                        .as_ref()
-                        .ok_or_else(|| invalid("missing restart location"))
-                        .and_then(parse_selection)
-                    {
-                        Ok(location) => self
-                            .workspaces
-                            .restart_terminal(self.active.route.client_id, location)
-                            .await
-                            .map(|(new_id, new_route)| (location, new_id, new_route)),
-                        Err(fault) => Err(fault),
-                    },
-                    Err(fault) => Err(fault),
-                };
-                match result {
-                    Ok((location, new_id, new_route)) => {
-                        if let Some(route) = new_route
-                            && self.active.location == location
-                        {
-                            self.active.route = route;
-                        }
-                        let route_token = wire_route(new_route.unwrap_or(self.active.route));
-                        self.send(
-                            request.request_id,
-                            Body::TerminalRestarted(corvid_protocol::wire::TerminalRestarted {
-                                terminal_id: new_id.to_string(),
-                                route_token: Some(route_token),
-                            }),
-                        )
-                        .await?;
-                    }
-                    Err(fault) => self.fault(request.request_id, fault).await?,
-                }
+                self.handle_restart_terminal(restart, request_id).await?;
             }
             Body::FocusViewTerminal(target) => {
-                return self
-                    .focus_own_terminal(target, request.request_id.clone())
-                    .await;
+                return self.focus_own_terminal(target, request_id).await;
             }
             Body::SetPreviewTab(preview) => {
-                self.set_preview_tab(preview, request.request_id.clone())
-                    .await?
+                self.set_preview_tab(preview, request_id).await?;
             }
             Body::ReadTerminalHistory(history) => {
-                let result = self.history(history).await;
-                match result {
-                    Ok(history) => {
-                        self.send(request.request_id, Body::TerminalHistory(history))
-                            .await?
-                    }
-                    Err(fault) => self.fault(request.request_id, fault).await?,
-                }
+                self.handle_read_history(history, request_id).await?;
             }
             Body::DisconnectWorkspaceClients(disconnect) => {
-                match require_view(
-                    disconnect.expected_view_revision,
-                    self.active.route.view_revision,
-                ) {
-                    Ok(()) => self.disconnect_others(request.request_id).await?,
-                    Err(fault) => self.fault(request.request_id, fault).await?,
+                self.handle_disconnect_clients(disconnect, request_id)
+                    .await?;
+            }
+            Body::MoveTab(command) => self.handle_move_tab(command, request_id).await?,
+            Body::ReorderTab(command) => self.handle_reorder_tab(command, request_id).await?,
+            Body::UpdateTerminalColors(update) => {
+                if let Err(fault) = self.update_terminal_colors(update).await {
+                    self.fault(request_id, fault).await?;
                 }
             }
-            Body::MoveTab(command) => match self.move_tab(command).await {
-                Ok(moved) => self.send(request.request_id, Body::TabMoved(moved)).await?,
-                Err(fault) => self.fault(request.request_id, fault).await?,
-            },
-            Body::ReorderTab(command) => match self.reorder_tab(command).await {
-                Ok(reordered) => {
-                    self.send(request.request_id, Body::TabReordered(reordered))
-                        .await?
-                }
-                Err(fault) => self.fault(request.request_id, fault).await?,
-            },
-            Body::UpdateTerminalColors(update) => match self.update_terminal_colors(update).await {
-                Ok(()) => {}
-                Err(fault) => self.fault(request.request_id, fault).await?,
-            },
             body => {
                 let action = command(client, body).unwrap_or_else(Action::Rejected);
                 self.active
                     .terminal
-                    .action(client, request.request_id, action)
+                    .action(client, request_id, action)
                     .await?;
             }
         }
         Ok(false)
+    }
+
+    async fn handle_graceful_detach(
+        &mut self,
+        detach: &corvid_protocol::wire::GracefulDetach,
+        request_id: Option<String>,
+        client: Uuid,
+    ) -> Result<()> {
+        self.active.events.close();
+        let body = match self.active.terminal.retire_view(self.active.route).await {
+            Ok(()) => Body::Detach(corvid_protocol::wire::Detach {}),
+            Err(error) => Body::Error(error.into_wire()),
+        };
+        self.workspaces.release(client).await;
+        let can_park = detach.keep_connection
+            && self
+                .session
+                .capabilities
+                .iter()
+                .any(|cap| cap == corvid_protocol::PARK_TERMINAL_CAPABILITY)
+            && matches!(body, Body::Detach(_));
+        let body = if can_park && let Some(permit) = PARKED_TERMINALS.try_acquire() {
+            self.parked = Some(permit);
+            Body::Pong(Pong {})
+        } else {
+            body
+        };
+        self.send(request_id, body).await
+    }
+
+    async fn handle_select_view(
+        &mut self,
+        view: &corvid_protocol::wire::SelectView,
+        request_id: Option<String>,
+    ) -> Result<()> {
+        match exact_destination(view, self.active.route.view_revision) {
+            Ok(destination) => self.switch(destination, request_id, false).await,
+            Err(fault) => self.fault(request_id, fault).await,
+        }
+    }
+
+    async fn handle_create_view(
+        &mut self,
+        view: &corvid_protocol::wire::CreateView,
+        request_id: Option<String>,
+    ) -> Result<()> {
+        match create_destination(view, self.active.route.view_revision).await {
+            Ok(destination) => self.switch(destination, request_id, false).await,
+            Err(fault) => self.fault(request_id, fault).await,
+        }
+    }
+
+    async fn handle_rename_view(
+        &mut self,
+        view: &corvid_protocol::wire::RenameView,
+        request_id: Option<String>,
+    ) -> Result<()> {
+        let result =
+            match require_view(view.expected_view_revision, self.active.route.view_revision) {
+                Ok(()) => {
+                    self.workspaces
+                        .rename_tab(&self.active, view.name.clone())
+                        .await
+                }
+                Err(fault) => Err(fault),
+            };
+        match result {
+            Ok(()) => {
+                self.send(
+                    request_id,
+                    Body::ViewRenamed(corvid_protocol::wire::ViewRenamed {}),
+                )
+                .await
+            }
+            Err(fault) => self.fault(request_id, fault).await,
+        }
+    }
+
+    async fn handle_close_view(
+        &mut self,
+        view: &corvid_protocol::wire::CloseView,
+        request_id: Option<String>,
+    ) -> Result<bool> {
+        match close_target(view, self.active.route.view_revision) {
+            Ok(target) => self.close(target, request_id, false).await,
+            Err(fault) => {
+                self.fault(request_id, fault).await?;
+                Ok(false)
+            }
+        }
+    }
+
+    async fn handle_restart_terminal(
+        &mut self,
+        restart: &corvid_protocol::wire::RestartTerminal,
+        request_id: Option<String>,
+    ) -> Result<()> {
+        let result = match require_view(
+            restart.expected_view_revision,
+            self.active.route.view_revision,
+        ) {
+            Ok(()) => match restart
+                .location
+                .as_ref()
+                .ok_or_else(|| invalid("missing restart location"))
+                .and_then(parse_selection)
+            {
+                Ok(location) => self
+                    .workspaces
+                    .restart_terminal(self.active.route.client_id, location)
+                    .await
+                    .map(|(new_id, new_route)| (location, new_id, new_route)),
+                Err(fault) => Err(fault),
+            },
+            Err(fault) => Err(fault),
+        };
+        match result {
+            Ok((location, new_id, new_route)) => {
+                if let Some(route) = new_route
+                    && self.active.location == location
+                {
+                    self.active.route = route;
+                }
+                let route_token = wire_route(new_route.unwrap_or(self.active.route));
+                self.send(
+                    request_id,
+                    Body::TerminalRestarted(corvid_protocol::wire::TerminalRestarted {
+                        terminal_id: new_id.to_string(),
+                        route_token: Some(route_token),
+                    }),
+                )
+                .await
+            }
+            Err(fault) => self.fault(request_id, fault).await,
+        }
+    }
+
+    async fn handle_read_history(
+        &mut self,
+        history: &corvid_protocol::wire::ReadTerminalHistory,
+        request_id: Option<String>,
+    ) -> Result<()> {
+        match self.history(history).await {
+            Ok(history) => self.send(request_id, Body::TerminalHistory(history)).await,
+            Err(fault) => self.fault(request_id, fault).await,
+        }
+    }
+
+    async fn handle_disconnect_clients(
+        &mut self,
+        disconnect: &corvid_protocol::wire::DisconnectWorkspaceClients,
+        request_id: Option<String>,
+    ) -> Result<()> {
+        match require_view(
+            disconnect.expected_view_revision,
+            self.active.route.view_revision,
+        ) {
+            Ok(()) => self.disconnect_others(request_id).await,
+            Err(fault) => self.fault(request_id, fault).await,
+        }
+    }
+
+    async fn handle_move_tab(
+        &mut self,
+        command: &MoveTab,
+        request_id: Option<String>,
+    ) -> Result<()> {
+        match self.move_tab(command).await {
+            Ok(moved) => self.send(request_id, Body::TabMoved(moved)).await,
+            Err(fault) => self.fault(request_id, fault).await,
+        }
+    }
+
+    async fn handle_reorder_tab(
+        &mut self,
+        command: &ReorderTab,
+        request_id: Option<String>,
+    ) -> Result<()> {
+        match self.reorder_tab(command).await {
+            Ok(reordered) => self.send(request_id, Body::TabReordered(reordered)).await,
+            Err(fault) => self.fault(request_id, fault).await,
+        }
     }
 
     async fn move_tab(&self, command: &MoveTab) -> Result<TabMoved, ProtocolFault> {
@@ -525,19 +593,8 @@ impl TuiConnection<'_> {
     async fn event(&mut self, event: Event) -> Result<bool> {
         match event {
             Event::RenameTab { route, tab, name } if route == self.active.route => {
-                let result = match tab {
-                    Some(tab_id) => {
-                        self.workspaces
-                            .rename_tab_at(&self.active, tab_id, name)
-                            .await
-                    }
-                    None => self.workspaces.rename_tab(&self.active, name).await,
-                };
-                if let Err(fault) = result {
-                    self.fault(None, fault).await?;
-                }
+                self.event_rename_tab(tab, name).await?;
             }
-            Event::RenameTab { .. } => {}
             Event::ClipboardWrite {
                 route,
                 text,
@@ -553,7 +610,6 @@ impl TuiConnection<'_> {
                 )
                 .await?;
             }
-            Event::ClipboardWrite { .. } => {}
             Event::TerminalNotification {
                 route,
                 mut notification,
@@ -565,60 +621,28 @@ impl TuiConnection<'_> {
                         .await?;
                 }
             }
-            Event::TerminalNotification { .. } => {}
             Event::TerminalDndRequest { route, request } if route == self.active.route => {
                 self.send(None, Body::TerminalDndRequest(request)).await?;
             }
-            Event::TerminalDndRequest { .. } => {}
             Event::TerminalImage { route, image } if route == self.active.route => {
                 self.send(None, Body::TerminalImage(image)).await?;
             }
-            Event::TerminalImage { .. } => {}
             Event::Render(render) if render.route == self.active.route => {
-                self.render(*render).await?
+                self.render(*render).await?;
             }
-            Event::Render(_) => {}
             Event::ViewChanged {
                 route,
                 viewport,
                 cell_width_px,
                 cell_height_px,
             } => {
-                self.active.route = route;
-                self.active.viewport.outer = viewport;
-                self.active.viewport.cell_width_px = cell_width_px;
-                self.active.viewport.cell_height_px = cell_height_px;
-                self.workspaces.record_view(&self.active).await;
-                self.view_changed(None, false).await?;
+                self.event_view_changed(route, viewport, cell_width_px, cell_height_px)
+                    .await?;
             }
             Event::Exited {
                 terminal_id,
                 status,
-            } => {
-                if terminal_id != self.active.route.terminal_id {
-                    return Ok(false);
-                }
-                match self
-                    .workspaces
-                    .close_exited(&self.active, terminal_id)
-                    .await
-                {
-                    Ok(Closed::Switched(switched)) => {
-                        self.active = switched.active;
-                        self.view_changed(None, switched.paste_discarded).await?;
-                        return Ok(false);
-                    }
-                    Ok(Closed::Detached | Closed::Unchanged) | Err(_) => {
-                        let exited = TerminalExited {
-                            terminal_id: terminal_id.to_string(),
-                            exit_code: status.exit_code(),
-                            signal: status.signal().map(str::to_owned),
-                        };
-                        self.send(None, Body::TerminalExited(exited)).await?;
-                        return Ok(true);
-                    }
-                }
-            }
+            } => return self.event_exited(terminal_id, status).await,
             Event::Error { request_id, fault } => self.fault(request_id, fault).await?,
             Event::Pong { request_id } => self.send(request_id, Body::Pong(Pong {})).await?,
             Event::Detached => {
@@ -627,52 +651,188 @@ impl TuiConnection<'_> {
                 return Ok(true);
             }
             Event::Tab(command) => self.switch(Destination::Tab(command), None, true).await?,
-            Event::Click(pane, mouse) => {
-                let destination = Location {
-                    pane,
-                    ..self.active.location
-                };
-                self.switch(Destination::Exact(destination), None, true)
+            Event::InvokePlugin {
+                route,
+                plugin_id,
+                action_id,
+                title,
+                allow_panes,
+            } if route == self.active.route => {
+                self.event_invoke_plugin(route, plugin_id, action_id, title, allow_panes)
                     .await?;
-                if self.active.location == destination {
-                    self.active
-                        .terminal
-                        .action(
-                            self.active.route.client_id,
-                            None,
-                            Action::MouseClick {
-                                route: self.active.route,
-                                mouse,
-                            },
-                        )
-                        .await?;
-                }
             }
-            Event::Close(target) => {
-                if self.close(target, None, true).await? {
-                    return Ok(true);
-                }
-            }
-            Event::Restart(location) => {
-                match self
-                    .workspaces
-                    .restart_terminal(self.active.route.client_id, location)
-                    .await
-                {
-                    Ok((_, new_route)) => {
-                        if let Some(route) = new_route
-                            && self.active.location == location
-                        {
-                            self.active.route = route;
-                            self.view_changed(None, false).await?;
-                        }
-                    }
-                    Err(fault) => self.fault(None, fault).await?,
-                }
-            }
+            Event::Click(pane, mouse) => self.event_click(pane, mouse).await?,
+            Event::Close(target) => return self.close(target, None, true).await,
+            Event::Restart(location) => self.event_restart(location).await?,
             Event::DisconnectOthers => self.disconnect_others(None).await?,
+            Event::RenameTab { .. }
+            | Event::ClipboardWrite { .. }
+            | Event::TerminalNotification { .. }
+            | Event::TerminalDndRequest { .. }
+            | Event::TerminalImage { .. }
+            | Event::Render(_)
+            | Event::InvokePlugin { .. } => {}
         }
         Ok(false)
+    }
+
+    async fn event_rename_tab(&mut self, tab: Option<Uuid>, name: String) -> Result<()> {
+        let result = match tab {
+            Some(tab_id) => {
+                self.workspaces
+                    .rename_tab_at(&self.active, tab_id, name)
+                    .await
+            }
+            None => self.workspaces.rename_tab(&self.active, name).await,
+        };
+        if let Err(fault) = result {
+            self.fault(None, fault).await?;
+        }
+        Ok(())
+    }
+
+    async fn event_view_changed(
+        &mut self,
+        route: corvid_core::InputRoute,
+        viewport: corvid_core::Viewport,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<()> {
+        self.active.route = route;
+        self.active.viewport.outer = viewport;
+        self.active.viewport.cell_width_px = cell_width_px;
+        self.active.viewport.cell_height_px = cell_height_px;
+        self.workspaces.record_view(&self.active).await;
+        self.view_changed(None, false).await
+    }
+
+    async fn event_exited(
+        &mut self,
+        terminal_id: Uuid,
+        status: portable_pty::ExitStatus,
+    ) -> Result<bool> {
+        if terminal_id != self.active.route.terminal_id {
+            return Ok(false);
+        }
+        match self
+            .workspaces
+            .close_exited(&self.active, terminal_id)
+            .await
+        {
+            Ok(Closed::Switched(switched)) => {
+                self.active = switched.active;
+                self.view_changed(None, switched.paste_discarded).await?;
+                Ok(false)
+            }
+            Ok(Closed::Detached | Closed::Unchanged) | Err(_) => {
+                let exited = TerminalExited {
+                    terminal_id: terminal_id.to_string(),
+                    exit_code: status.exit_code(),
+                    signal: status.signal().map(str::to_owned),
+                };
+                self.send(None, Body::TerminalExited(exited)).await?;
+                Ok(true)
+            }
+        }
+    }
+
+    async fn event_invoke_plugin(
+        &mut self,
+        route: corvid_core::InputRoute,
+        plugin_id: String,
+        action_id: String,
+        title: String,
+        allow_panes: bool,
+    ) -> Result<()> {
+        match self
+            .workspaces
+            .invoke_plugin_command(plugin_id.clone(), action_id)
+            .await
+        {
+            Ok(Some(req)) if !corvid_protocol::valid_launcher_argv(&req.argv) => {
+                let notice = format!("Plugin '{plugin_id}' provided an invalid launch command.");
+                self.active
+                    .terminal
+                    .finish_plugin_invoke(route, notice)
+                    .await?;
+            }
+            Ok(Some(req)) => {
+                let axis = match req.target {
+                    corvid_extension_host::PluginLaunchTarget::SplitHorizontal if allow_panes => {
+                        Some(corvid_core::layout::Axis::Horizontal)
+                    }
+                    corvid_extension_host::PluginLaunchTarget::SplitVertical if allow_panes => {
+                        Some(corvid_core::layout::Axis::Vertical)
+                    }
+                    _ => None,
+                };
+                let cmd = crate::terminal::TabCommand::Launch {
+                    launch: crate::terminal::Launch {
+                        argv: req.argv.into_iter().map(std::ffi::OsString::from).collect(),
+                        display_label: Some(req.label),
+                        use_shell_env: true,
+                        ..Default::default()
+                    },
+                    axis,
+                };
+                self.switch(Destination::Tab(cmd), None, true).await?;
+            }
+            Ok(None) => {
+                self.active
+                    .terminal
+                    .finish_plugin_invoke(route, format!("Ran {title}"))
+                    .await?;
+            }
+            Err(message) => {
+                self.active
+                    .terminal
+                    .finish_plugin_invoke(route, message)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn event_click(&mut self, pane: Uuid, mouse: crate::terminal::Mouse) -> Result<()> {
+        let destination = Location {
+            pane,
+            ..self.active.location
+        };
+        self.switch(Destination::Exact(destination), None, true)
+            .await?;
+        if self.active.location == destination {
+            self.active
+                .terminal
+                .action(
+                    self.active.route.client_id,
+                    None,
+                    Action::MouseClick {
+                        route: self.active.route,
+                        mouse,
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn event_restart(&mut self, location: Location) -> Result<()> {
+        match self
+            .workspaces
+            .restart_terminal(self.active.route.client_id, location)
+            .await
+        {
+            Ok((_, new_route)) => {
+                if let Some(route) = new_route
+                    && self.active.location == location
+                {
+                    self.active.route = route;
+                    self.view_changed(None, false).await?;
+                }
+            }
+            Err(fault) => self.fault(None, fault).await?,
+        }
+        Ok(())
     }
 
     async fn disconnect_others(&mut self, id: Option<String>) -> Result<()> {
