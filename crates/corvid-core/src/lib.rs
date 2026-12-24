@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::num::NonZeroU16;
 
 use thiserror::Error;
