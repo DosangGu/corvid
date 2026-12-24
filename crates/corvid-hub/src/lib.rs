@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 pub mod client;
 pub mod dto;
 pub mod extract;
