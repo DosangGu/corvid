@@ -117,77 +117,89 @@ pub(super) async fn serve_peer(
         Disabled,
         Unknown,
     }
-    let decision = {
-        let mut inner = handle.inner.lock().unwrap();
-        let manifest_perms = inner
-            .registry
-            .plugins()
-            .iter()
-            .find(|p| p.manifest.id == plugin_id)
-            .map(|p| p.manifest.permissions.clone());
-        match manifest_perms {
-            None => RegistrationDecision::Unknown,
-            Some(_) if !inner.registry.is_enabled(&plugin_id) => RegistrationDecision::Disabled,
-            Some(manifest_perms) => {
-                let expected_token = inner.plugin_tokens.get(&plugin_id).map(String::as_bytes);
-                let token_ok = match (inner.require_auth_token, expected_token) {
-                    (_, Some(expected)) => reg
-                        .auth_token
-                        .as_deref()
-                        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected)),
-                    (true, None) => false,
-                    (false, None) => true,
-                };
-                if !token_ok {
-                    RegistrationDecision::Unauthorized
-                } else {
-                    let granted: Vec<PluginPermission> = if reg.requested_permissions.is_empty() {
-                        manifest_perms.iter().copied().collect()
-                    } else {
-                        manifest_perms
-                            .iter()
-                            .copied()
-                            .filter(|perm| {
-                                reg.requested_permissions.iter().any(|r| r == perm.as_str())
-                            })
-                            .collect()
+    let reg_plugin_id = plugin_id.clone();
+    let reg_cmd_tx = cmd_tx.clone();
+    let reg_reply_tx = reply_tx.clone();
+    let requested_permissions = reg.requested_permissions.clone();
+    let auth_token = reg.auth_token.clone();
+    let decision = handle
+        .with_state_async(move |inner| {
+            let manifest_perms = inner
+                .registry
+                .plugins()
+                .iter()
+                .find(|p| p.manifest.id == reg_plugin_id)
+                .map(|p| p.manifest.permissions.clone());
+            match manifest_perms {
+                None => RegistrationDecision::Unknown,
+                Some(_) if !inner.registry.is_enabled(&reg_plugin_id) => {
+                    RegistrationDecision::Disabled
+                }
+                Some(manifest_perms) => {
+                    let expected_token = inner
+                        .plugin_tokens
+                        .get(&reg_plugin_id)
+                        .map(String::as_bytes);
+                    let token_ok = match (inner.require_auth_token, expected_token) {
+                        (_, Some(expected)) => auth_token.as_deref().is_some_and(|provided| {
+                            constant_time_eq(provided.as_bytes(), expected)
+                        }),
+                        (true, None) => false,
+                        (false, None) => true,
                     };
-                    let old_peer = inner.peers.insert(
-                        plugin_id.clone(),
-                        PeerEntry {
-                            generation,
-                            tx: cmd_tx.clone(),
-                            retire_tx,
-                            reply_tx: reply_tx.clone(),
-                        },
-                    );
-                    let (cleanup_outbound, cleanup_replies, replaced_peer_retire_tx) =
-                        if let Some(old) = old_peer {
-                            let (out, reps) =
-                                cleanup_peer_services(&mut inner, &plugin_id, old.generation);
-                            (out, reps, Some(old.retire_tx))
+                    if !token_ok {
+                        RegistrationDecision::Unauthorized
+                    } else {
+                        let granted: Vec<PluginPermission> = if requested_permissions.is_empty() {
+                            manifest_perms.iter().copied().collect()
                         } else {
-                            (Vec::new(), Vec::new(), None)
+                            manifest_perms
+                                .iter()
+                                .copied()
+                                .filter(|perm| {
+                                    requested_permissions.iter().any(|r| r == perm.as_str())
+                                })
+                                .collect()
                         };
-                    let pending_actions =
-                        inner.pending_actions.remove(&plugin_id).unwrap_or_default();
-                    let _ = inner
-                        .events_tx
-                        .try_send(ExtensionHostEvent::PluginConnected {
-                            plugin_id: plugin_id.clone(),
-                            granted_permissions: granted.clone(),
-                        });
-                    RegistrationDecision::Accepted {
-                        granted,
-                        pending_actions,
-                        cleanup_outbound,
-                        cleanup_replies,
-                        replaced_peer_retire_tx,
+                        let old_peer = inner.peers.insert(
+                            reg_plugin_id.clone(),
+                            PeerEntry {
+                                generation,
+                                tx: reg_cmd_tx,
+                                retire_tx,
+                                reply_tx: reg_reply_tx,
+                            },
+                        );
+                        let (cleanup_outbound, cleanup_replies, replaced_peer_retire_tx) =
+                            if let Some(old) = old_peer {
+                                let (out, reps) =
+                                    cleanup_peer_services(inner, &reg_plugin_id, old.generation);
+                                (out, reps, Some(old.retire_tx))
+                            } else {
+                                (Vec::new(), Vec::new(), None)
+                            };
+                        let pending_actions = inner
+                            .pending_actions
+                            .remove(&reg_plugin_id)
+                            .unwrap_or_default();
+                        let _ = inner
+                            .events_tx
+                            .try_send(ExtensionHostEvent::PluginConnected {
+                                plugin_id: reg_plugin_id,
+                                granted_permissions: granted.clone(),
+                            });
+                        RegistrationDecision::Accepted {
+                            granted,
+                            pending_actions,
+                            cleanup_outbound,
+                            cleanup_replies,
+                            replaced_peer_retire_tx,
+                        }
                     }
                 }
             }
-        }
-    };
+        })
+        .await;
     let (granted, pending_actions, cleanup_outbound, cleanup_replies, replaced_peer_retire_tx) =
         match decision {
             RegistrationDecision::Accepted {
@@ -438,24 +450,25 @@ pub(super) async fn serve_peer(
     }
     drop(writer);
 
-    let (disconnect_outbound, disconnect_replies) = {
-        let mut inner = handle.inner.lock().unwrap();
-        if inner
-            .peers
-            .get(&plugin_id)
-            .is_some_and(|peer| peer.generation == generation)
-        {
-            inner.peers.remove(&plugin_id);
-            let (outbound, replies) = cleanup_peer_services(&mut inner, &plugin_id, generation);
-            let _ = inner
-                .events_tx
-                .try_send(ExtensionHostEvent::PluginDisconnected { plugin_id });
-            inner.bump_events();
-            (outbound, replies)
-        } else {
-            (Vec::new(), Vec::new())
-        }
-    };
+    let (disconnect_outbound, disconnect_replies) = handle
+        .with_state_async(move |inner| {
+            if inner
+                .peers
+                .get(&plugin_id)
+                .is_some_and(|peer| peer.generation == generation)
+            {
+                inner.peers.remove(&plugin_id);
+                let (outbound, replies) = cleanup_peer_services(inner, &plugin_id, generation);
+                let _ = inner
+                    .events_tx
+                    .try_send(ExtensionHostEvent::PluginDisconnected { plugin_id });
+                inner.bump_events();
+                (outbound, replies)
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        })
+        .await;
     for (tx, cmd) in disconnect_outbound {
         let _ = tx.try_send(cmd);
     }

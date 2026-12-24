@@ -65,12 +65,8 @@ fn has_hub_perm(
     if !granted.contains(&permission) {
         return false;
     }
-    handle
-        .inner
-        .lock()
-        .unwrap()
-        .registry
-        .has_permission(plugin_id, permission)
+    let pid = plugin_id.to_owned();
+    handle.with_state(move |inner| inner.registry.has_permission(&pid, permission))
 }
 
 fn authorize_hub_scoped(
@@ -82,18 +78,20 @@ fn authorize_hub_scoped(
     if !granted.contains(&permission) {
         return None;
     }
-    let inner = handle.inner.lock().unwrap();
-    if !inner.registry.has_permission(plugin_id, permission) {
-        return None;
-    }
-    let allowed_hosts = inner
-        .registry
-        .effective_grant_scope(plugin_id)
-        .allowed_host_uuids();
-    inner
-        .hub
-        .as_ref()
-        .map(|(h, a)| (h.clone(), Arc::clone(a), allowed_hosts))
+    let pid = plugin_id.to_owned();
+    handle.with_state(move |inner| {
+        if !inner.registry.has_permission(&pid, permission) {
+            return None;
+        }
+        let allowed_hosts = inner
+            .registry
+            .effective_grant_scope(&pid)
+            .allowed_host_uuids();
+        inner
+            .hub
+            .as_ref()
+            .map(|(h, a)| (h.clone(), Arc::clone(a), allowed_hosts))
+    })
 }
 
 pub(super) fn list_hub_hosts(ctx: &RpcContext<'_>) -> Option<Body> {
@@ -261,10 +259,9 @@ pub(super) fn subscribe_hub_events(
     ctx: &mut RpcContext<'_>,
     sub: SubscribeHubEvents,
 ) -> Option<Body> {
-    let hub = {
-        let inner = ctx.handle.inner.lock().unwrap();
-        inner.hub.as_ref().map(|(h, _)| h.clone())
-    };
+    let hub = ctx
+        .handle
+        .with_state(|inner| inner.hub.as_ref().map(|(h, _)| h.clone()));
     let Some(hub) = hub else {
         return Some(fault_body(
             "UnsupportedCapability",
@@ -281,14 +278,13 @@ pub(super) fn subscribe_hub_events(
         ctx.granted,
         PluginPermission::ReadUserVars,
     );
-    let allowed_hosts = ctx
-        .handle
-        .inner
-        .lock()
-        .unwrap()
-        .registry
-        .effective_grant_scope(ctx.plugin_id)
-        .allowed_host_uuids();
+    let pid = ctx.plugin_id.to_owned();
+    let allowed_hosts = ctx.handle.with_state(move |inner| {
+        inner
+            .registry
+            .effective_grant_scope(&pid)
+            .allowed_host_uuids()
+    });
 
     if let Some((old_hub, old_id, old_task)) = ctx.hub_sub.take() {
         old_hub.unsubscribe(old_id.load(Ordering::Acquire));
