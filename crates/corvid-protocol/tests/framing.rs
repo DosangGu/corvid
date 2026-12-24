@@ -462,4 +462,79 @@ mod compio_framing {
             Ok(())
         })
     }
+
+    #[test]
+    fn maps_zero_byte_write_to_broken_pipe_on_windows_only() -> anyhow::Result<()> {
+        use compio::BufResult;
+        use compio::buf::IoBuf;
+        use std::io::ErrorKind;
+
+        struct ZeroWriter {
+            accept_remaining: usize,
+        }
+
+        impl AsyncWrite for ZeroWriter {
+            async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+                if self.accept_remaining > 0 {
+                    self.accept_remaining -= 1;
+                    return BufResult(Ok(buf.buf_len()), buf);
+                }
+                BufResult(Ok(0), buf)
+            }
+
+            async fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            async fn shutdown(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let expected = if cfg!(windows) {
+            ErrorKind::BrokenPipe
+        } else {
+            ErrorKind::WriteZero
+        };
+        Runtime::new()?.block_on(async {
+            let start_err = CompioFrameWriter::start(
+                ZeroWriter {
+                    accept_remaining: 0,
+                },
+                FrameRole::StructuredOnly,
+            )
+            .await
+            .err()
+            .expect("start should fail on zero-byte write");
+            assert!(matches!(start_err, FrameError::Io(ref err) if err.kind() == expected));
+
+            let mut writer = CompioFrameWriter::start(
+                ZeroWriter {
+                    accept_remaining: 1,
+                },
+                FrameRole::StructuredOnly,
+            )
+            .await?;
+            let frame_err = writer
+                .opaque_envelope(b"payload".to_vec())
+                .await
+                .expect_err("opaque_envelope should fail on zero-byte write");
+            assert!(matches!(frame_err, FrameError::Io(ref err) if err.kind() == expected));
+
+            let mut writer = CompioFrameWriter::start(
+                ZeroWriter {
+                    accept_remaining: 1,
+                },
+                FrameRole::StructuredOnly,
+            )
+            .await?;
+            let eos_err = writer
+                .end_of_stream()
+                .await
+                .expect_err("end_of_stream should fail on zero-byte write");
+            assert!(matches!(eos_err, FrameError::Io(ref err) if err.kind() == expected));
+            Ok::<_, FrameError>(())
+        })?;
+        Ok(())
+    }
 }
