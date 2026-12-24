@@ -651,6 +651,16 @@ impl TuiConnection<'_> {
                 return Ok(true);
             }
             Event::Tab(command) => self.switch(Destination::Tab(command), None, true).await?,
+            Event::InvokePlugin {
+                route,
+                plugin_id,
+                action_id,
+                title,
+                allow_panes,
+            } if route == self.active.route => {
+                self.event_invoke_plugin(route, plugin_id, action_id, title, allow_panes)
+                    .await?;
+            }
             Event::Click(pane, mouse) => self.event_click(pane, mouse).await?,
             Event::Close(target) => return self.close(target, None, true).await,
             Event::Restart(location) => self.event_restart(location).await?,
@@ -660,7 +670,8 @@ impl TuiConnection<'_> {
             | Event::TerminalNotification { .. }
             | Event::TerminalDndRequest { .. }
             | Event::TerminalImage { .. }
-            | Event::Render(_) => {}
+            | Event::Render(_)
+            | Event::InvokePlugin { .. } => {}
         }
         Ok(false)
     }
@@ -723,6 +734,63 @@ impl TuiConnection<'_> {
                 Ok(true)
             }
         }
+    }
+
+    async fn event_invoke_plugin(
+        &mut self,
+        route: corvid_core::InputRoute,
+        plugin_id: String,
+        action_id: String,
+        title: String,
+        allow_panes: bool,
+    ) -> Result<()> {
+        match self
+            .workspaces
+            .invoke_plugin_command(plugin_id.clone(), action_id)
+            .await
+        {
+            Ok(Some(req)) if !corvid_protocol::valid_launcher_argv(&req.argv) => {
+                let notice = format!("Plugin '{plugin_id}' provided an invalid launch command.");
+                self.active
+                    .terminal
+                    .finish_plugin_invoke(route, notice)
+                    .await?;
+            }
+            Ok(Some(req)) => {
+                let axis = match req.target {
+                    corvid_extension_host::PluginLaunchTarget::SplitHorizontal if allow_panes => {
+                        Some(corvid_core::layout::Axis::Horizontal)
+                    }
+                    corvid_extension_host::PluginLaunchTarget::SplitVertical if allow_panes => {
+                        Some(corvid_core::layout::Axis::Vertical)
+                    }
+                    _ => None,
+                };
+                let cmd = crate::terminal::TabCommand::Launch {
+                    launch: crate::terminal::Launch {
+                        argv: req.argv.into_iter().map(std::ffi::OsString::from).collect(),
+                        display_label: Some(req.label),
+                        use_shell_env: true,
+                        ..Default::default()
+                    },
+                    axis,
+                };
+                self.switch(Destination::Tab(cmd), None, true).await?;
+            }
+            Ok(None) => {
+                self.active
+                    .terminal
+                    .finish_plugin_invoke(route, format!("Ran {title}"))
+                    .await?;
+            }
+            Err(message) => {
+                self.active
+                    .terminal
+                    .finish_plugin_invoke(route, message)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn event_click(&mut self, pane: Uuid, mouse: crate::terminal::Mouse) -> Result<()> {
