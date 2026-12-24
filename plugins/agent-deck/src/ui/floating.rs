@@ -166,6 +166,7 @@ impl DeckView {
                     },
                     window,
                 ),
+                ElementId::from(("agent", index)),
                 index,
                 None,
                 cx,
@@ -277,7 +278,7 @@ pub(super) enum Tile<'a> {
 }
 
 impl<'a> Tile<'a> {
-    fn run(self) -> Option<&'a DeckRun> {
+    pub(super) fn run(self) -> Option<&'a DeckRun> {
         match self {
             Self::Slot(_, slot) => slot.run.as_ref(),
             Self::Queued(_, run) => Some(run),

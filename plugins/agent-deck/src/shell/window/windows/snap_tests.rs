@@ -268,9 +268,12 @@ fn hit_test_filter_blocks_resize_borders_only_when_not_resizable() {
 
 #[test]
 fn off_window_lparam_round_trips_signed_coordinates() {
-    let packed = pack_mouse_coords(OFF_WINDOW_COORD, OFF_WINDOW_COORD);
-    assert_eq!((packed & 0xFFFF) as i16, OFF_WINDOW_COORD);
-    assert_eq!(((packed >> 16) & 0xFFFF) as i16, OFF_WINDOW_COORD);
+    for coord in [OFF_WINDOW_COORD, OFF_WINDOW_COORD_ALT] {
+        let packed = pack_mouse_coords(coord, coord);
+        assert_eq!((packed & 0xFFFF) as i16, coord);
+        assert_eq!(((packed >> 16) & 0xFFFF) as i16, coord);
+    }
+    assert_ne!(off_window_lparam(false), off_window_lparam(true));
 }
 
 #[test]
@@ -353,12 +356,18 @@ fn mouse_leave_dispatches_off_window_move_once_after_pointer_entry() {
     unsafe { SendMessageW(window.0, WM_MOUSELEAVE, 0, 0) };
     assert_eq!(
         events,
-        vec![(WM_MOUSEMOVE, 0, OFF_WINDOW_LPARAM), (WM_MOUSELEAVE, 0, 0),]
+        vec![
+            (WM_MOUSEMOVE, 0, off_window_lparam(false)),
+            (WM_MOUSELEAVE, 0, 0),
+        ]
     );
 
     events.clear();
     unsafe { SendMessageW(window.0, WM_MOUSELEAVE, 0, 0) };
     assert_eq!(events, vec![(WM_MOUSELEAVE, 0, 0)]);
+
+    // Reinstalling flags after a leave must preserve FLAG_OFF_WINDOW_ALT.
+    install(window.0, false, true).unwrap();
 
     let inside_nc = pack_mouse_coords(10, 10);
     events.clear();
@@ -370,7 +379,7 @@ fn mouse_leave_dispatches_off_window_move_once_after_pointer_entry() {
     assert_eq!(
         events,
         vec![
-            (WM_MOUSEMOVE, 0, OFF_WINDOW_LPARAM),
+            (WM_MOUSEMOVE, 0, off_window_lparam(true)),
             (WM_NCMOUSELEAVE, 0, 0),
         ]
     );

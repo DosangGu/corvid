@@ -20,8 +20,9 @@ const SNAP_DISTANCE: i32 = 12;
 const FLAG_PINNED: usize = 1 << 0;
 const FLAG_RESIZABLE: usize = 1 << 1;
 const FLAG_POINTER_INSIDE: usize = 1 << 2;
+const FLAG_OFF_WINDOW_ALT: usize = 1 << 3;
 const OFF_WINDOW_COORD: i16 = -10_000;
-const OFF_WINDOW_LPARAM: LPARAM = pack_mouse_coords(OFF_WINDOW_COORD, OFF_WINDOW_COORD);
+const OFF_WINDOW_COORD_ALT: i16 = -10_001;
 
 const fn pack_mouse_coords(x: i16, y: i16) -> LPARAM {
     let low = x as u16 as u32;
@@ -29,16 +30,22 @@ const fn pack_mouse_coords(x: i16, y: i16) -> LPARAM {
     (low | high) as usize as LPARAM
 }
 
-fn subclass_flags(pinned: bool, resizable: bool, pointer_inside: bool) -> usize {
-    let mut flags = 0;
+const fn off_window_lparam(alt: bool) -> LPARAM {
+    let coord = if alt {
+        OFF_WINDOW_COORD_ALT
+    } else {
+        OFF_WINDOW_COORD
+    };
+    pack_mouse_coords(coord, coord)
+}
+
+fn subclass_flags(pinned: bool, resizable: bool, preserved: usize) -> usize {
+    let mut flags = preserved & (FLAG_POINTER_INSIDE | FLAG_OFF_WINDOW_ALT);
     if pinned {
         flags |= FLAG_PINNED;
     }
     if resizable {
         flags |= FLAG_RESIZABLE;
-    }
-    if pointer_inside {
-        flags |= FLAG_POINTER_INSIDE;
     }
     flags
 }
@@ -73,16 +80,19 @@ pub(super) fn install(hwnd: HWND, pinned: bool, resizable: bool) -> Result<()> {
     // configure runs on the window's owning thread. Reinstalling this pair
     // updates the flags without adding another callback or owning heap data.
     let mut existing = 0usize;
-    let pointer_inside =
-        unsafe { GetWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID, &mut existing) != 0 }
-            && (existing & FLAG_POINTER_INSIDE != 0);
+    let preserved =
+        if unsafe { GetWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID, &mut existing) } != 0 {
+            existing
+        } else {
+            0
+        };
     ensure!(
         unsafe {
             SetWindowSubclass(
                 hwnd,
                 Some(window_proc),
                 SUBCLASS_ID,
-                subclass_flags(pinned, resizable, pointer_inside),
+                subclass_flags(pinned, resizable, preserved),
             )
         } != 0,
         "installing Agent Deck edge snapping"
@@ -117,18 +127,17 @@ unsafe extern "system" fn window_proc(
         }
     } else if message == WM_MOUSELEAVE || message == WM_NCMOUSELEAVE {
         if pointer_inside {
+            let alt = data & FLAG_OFF_WINDOW_ALT != 0;
+            let next_data = (data & !FLAG_POINTER_INSIDE) ^ FLAG_OFF_WINDOW_ALT;
             unsafe {
                 // Clear FLAG_POINTER_INSIDE before forwarding so any re-entrant
                 // leave cannot synthesize another move. Forward the synthetic
                 // off-window move while GPUI's hovered flag is still true so
                 // start_tracking_mouse does not re-arm TrackMouseEvent.
-                SetWindowSubclass(
-                    hwnd,
-                    Some(window_proc),
-                    subclass_id,
-                    data & !FLAG_POINTER_INSIDE,
-                );
-                DefSubclassProc(hwnd, WM_MOUSEMOVE, 0, OFF_WINDOW_LPARAM);
+                // Alternate off-window coordinates so consecutive NC-only hovers
+                // are not dropped by GPUI's duplicate-position filter.
+                SetWindowSubclass(hwnd, Some(window_proc), subclass_id, next_data);
+                DefSubclassProc(hwnd, WM_MOUSEMOVE, 0, off_window_lparam(alt));
             }
         }
     } else if message == WM_MOVING && !pinned && lparam != 0 {

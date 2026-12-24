@@ -62,7 +62,7 @@ gpui = { workspace = true }
 gpui_platform = { workspace = true }
 raw-window-handle.workspace = true
 windows = { workspace = true, features = ["Data_Xml_Dom", "UI_Notifications", "Foundation", "Win32_System_WinRT"] }
-windows-sys = { workspace = true, features = ["Win32_System_DataExchange", "Win32_System_Ole", "Win32_UI_Input_Ime", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Ole", "Win32_UI_Controls", "Win32_UI_Input_Ime", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-lite.workspace = true
