@@ -29,6 +29,11 @@ for multi-PR features and on-demand patch releases.
 - **After task completion**: Remove only temporary scratch files (for example
   logs or `target/platform-tests`) and prune merged local branches after
   switching or detaching; leave the worktree and its `target/` directory intact.
+  When merging a PR whose branch is checked out in a reusable worktree, avoid
+  `gh pr merge --delete-branch` (it removes the linked worktree and its warm
+  `target/`); either omit `--delete-branch` (relying on GitHub's
+  `delete_branch_on_merge`) or detach the worktree first, then delete only the
+  merged local branch.
 - **Seeding a brand-new slot for parallel Rust builds**: When creating a new
   slot that will run Rust builds, seed its `target/` from an idle warm checkout
   (not mid-build) using copy-on-write cloning:
@@ -36,8 +41,9 @@ for multi-PR features and on-demand patch releases.
     `clonefile(2)` and preserves timestamps), then optionally remove
     `<new-worktree>/target/debug/incremental` (unused donor-path incremental
     cache).
-  - Linux (Btrfs/XFS): `cp -a --reflink=auto ../corvid/target <new-worktree>/target`.
-  - Skip seeding for docs-only tasks that do not build Rust.
+  - Linux (Btrfs/XFS only): `cp -a --reflink=auto ../corvid/target <new-worktree>/target`.
+  - Skip seeding on non-CoW filesystems (such as ext4 or NTFS) and for
+    docs-only tasks that do not build Rust.
 - **Avoid a single shared `CARGO_TARGET_DIR`**: Stable Cargo takes a coarse
   directory-wide `.cargo-lock` (blocking parallel builds and `rust-analyzer`),
   and relocating `target/` outside the worktree breaks Corvid's dev
