@@ -515,7 +515,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/install-zig
-        if: needs.changes.outputs.daemon == 'true' || needs.changes.outputs.tui == 'true' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.platform_windows == 'true'
         timeout-minutes: 7
       - run: rustup toolchain install --no-self-update
       - uses: ./.github/actions/rust-cache/restore
