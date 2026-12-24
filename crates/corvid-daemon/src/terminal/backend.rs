@@ -76,6 +76,49 @@ impl Backend {
         Ok(Self::Hosted(Box::new(client)))
     }
 
+    pub(super) fn next_local_compression_deadline(&self) -> Option<std::time::Instant> {
+        match self {
+            Self::Local(session) => session.screen.next_compression_deadline(),
+            Self::Hosted(_) => None,
+        }
+    }
+
+    pub(super) fn compress_local_if_idle(&mut self) {
+        if let Self::Local(session) = self {
+            session.screen.compress_idle(std::time::Instant::now());
+        }
+    }
+
+    pub(super) fn has_pending_local_input(&self) -> bool {
+        match self {
+            Self::Local(session) => !session.input.is_idle(),
+            Self::Hosted(_) => false,
+        }
+    }
+
+    pub(super) fn local_render_held(&mut self) -> bool {
+        match self {
+            Self::Local(session) => session.screen.is_render_held(std::time::Instant::now()),
+            Self::Hosted(_) => false,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn event_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        match self {
+            Self::Local(session) => session.pty_raw_fd(),
+            Self::Hosted(client) => client.notify_raw_fd(),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn drain_event(&mut self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Hosted(client) => client.drain_notify(),
+        }
+    }
+
     pub(super) fn poll(&mut self, clipboard_enabled: bool, clipboard_reset: bool) -> Result<Tick> {
         match self {
             Self::Local(session) => {

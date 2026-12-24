@@ -22,12 +22,17 @@ pub const COMMAND: &str = "terminal-host";
 pub const ADOPT_COMMAND: &str = "terminal-host-adopt";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub const LIVE_MIGRATE_CAPABILITY: &str = "live_migrate.v1";
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub const EVENT_NOTIFY_CAPABILITY: &str = "event_notify.v1";
 const TICK: Duration = Duration::from_millis(8);
+const IDLE_BACKOFF_MAX: Duration = Duration::from_millis(125);
 const VERSION: u32 = 1;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MIGRATE_SOCKET: &str = "migrate.sock";
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const NOTIFY_SOCKET: &str = "notify.sock";
 pub(super) const COLD_EXPORT_FILE: &str = "cold-export.tmp";
 pub(super) const COLD_SEED_ENV: &str = "CORVID_COLD_SNAPSHOT_SEED";
 pub(super) const COLD_SEED_BANNER_ENV: &str = "CORVID_COLD_SNAPSHOT_BANNER";

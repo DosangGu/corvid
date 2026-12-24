@@ -166,6 +166,10 @@ impl TerminalProcess {
         Self { probe }
     }
 
+    pub(super) fn next_probe_deadline(&self) -> Option<std::time::Instant> {
+        Some(self.probe.as_ref()?.next_deadline())
+    }
+
     pub(super) fn sample(&mut self, output: bool) -> Option<PathBuf> {
         self.probe.as_mut()?.sample(output)
     }

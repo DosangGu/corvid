@@ -307,6 +307,20 @@ impl TerminalPty {
             .is_some_and(|pid| crate::process::interactive_shell(pid, marked_prompt))
     }
 
+    pub(in crate::terminal) fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.io.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    pub(in crate::terminal) fn try_clone_io_fd(&self) -> Option<OwnedFd> {
+        self.io
+            .as_ref()
+            .and_then(|io| io.as_fd().try_clone_to_owned().ok())
+    }
+
+    pub(in crate::terminal) fn is_adopted(&self) -> bool {
+        matches!(self.owner, PtyOwner::Adopted { .. })
+    }
+
     pub(crate) fn pid(&self) -> Option<u32> {
         match &self.owner {
             PtyOwner::Owned { child, .. } => child.as_ref().map(Child::id),

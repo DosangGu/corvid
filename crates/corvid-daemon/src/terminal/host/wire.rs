@@ -8,7 +8,7 @@ use portable_pty::ExitStatus;
 use prost::{Enumeration, Message};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use super::LIVE_MIGRATE_CAPABILITY;
+use super::{EVENT_NOTIFY_CAPABILITY, LIVE_MIGRATE_CAPABILITY};
 
 #[derive(Clone, Copy, Debug, Enumeration, PartialEq, Eq)]
 #[repr(i32)]
@@ -545,7 +545,10 @@ pub(super) fn host_capabilities() -> Vec<String> {
     #[allow(unused_mut)]
     let mut caps = vec![corvid_protocol::KITTY_GRAPHICS_CAPABILITY.to_owned()];
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    caps.push(LIVE_MIGRATE_CAPABILITY.to_owned());
+    {
+        caps.push(LIVE_MIGRATE_CAPABILITY.to_owned());
+        caps.push(EVENT_NOTIFY_CAPABILITY.to_owned());
+    }
     caps
 }
 

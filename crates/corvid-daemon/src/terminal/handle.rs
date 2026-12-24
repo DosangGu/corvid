@@ -14,6 +14,7 @@ use super::screen::ScreenSnapshot;
 use super::ui::keys::{Keymap, TabCommand};
 use super::ui::navigation::Mouse;
 use super::ui::status::TuiViewport;
+use super::wakeup::WorkerWakeup;
 use crate::runtime::executor::Task;
 
 pub(super) const COMMAND_CAPACITY: usize = 32;
@@ -183,9 +184,38 @@ pub(super) enum Command {
     ),
 }
 
+struct CommandSender {
+    tx: mpsc::Sender<Command>,
+    wakeup: Arc<WorkerWakeup>,
+}
+
+impl CommandSender {
+    fn try_send(&self, command: Command) -> Result<(), ()> {
+        let result = self.tx.try_send(command);
+        if result.is_ok() {
+            self.wakeup.signal();
+        }
+        result.map_err(|_| ())
+    }
+
+    async fn send(&self, command: Command) -> Result<(), ()> {
+        let result = self.tx.send(command).await;
+        if result.is_ok() {
+            self.wakeup.signal();
+        }
+        result.map_err(|_| ())
+    }
+}
+
+impl Drop for CommandSender {
+    fn drop(&mut self) {
+        self.wakeup.signal();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TerminalHandle {
-    commands: mpsc::Sender<Command>,
+    commands: Arc<CommandSender>,
     live: Arc<AtomicBool>,
     viewing: Arc<AtomicBool>,
     screen_version: watch::Sender<u64>,
@@ -231,7 +261,10 @@ impl TerminalHandle {
         scope: LaunchScope,
         recovery: Option<(RetainedTerminal, oneshot::Sender<Result<()>>)>,
     ) -> (Self, crate::runtime::executor::Task) {
-        let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let (tx, receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let wakeup = Arc::new(WorkerWakeup::new().expect("create worker wakeup"));
+        let worker_wakeup = Arc::clone(&wakeup);
+        let commands = Arc::new(CommandSender { tx, wakeup });
         let live = Arc::new(AtomicBool::new(false));
         let viewing = Arc::new(AtomicBool::new(false));
         let (screen_version, _) = watch::channel(0u64);
@@ -245,6 +278,7 @@ impl TerminalHandle {
                 scope,
                 recovery,
                 receiver,
+                worker_wakeup,
                 worker_live,
                 worker_viewing,
                 worker_version,

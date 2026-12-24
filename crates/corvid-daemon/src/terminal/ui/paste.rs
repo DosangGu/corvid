@@ -31,6 +31,10 @@ impl Paste {
         self.started.elapsed() >= PASTE_CAPTURE_TIMEOUT
     }
 
+    pub(in crate::terminal) fn deadline(&self) -> Instant {
+        self.started + PASTE_CAPTURE_TIMEOUT
+    }
+
     pub(in crate::terminal) fn check(
         &self,
         id: Uuid,

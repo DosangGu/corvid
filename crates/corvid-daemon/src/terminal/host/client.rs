@@ -13,7 +13,9 @@ use uuid::Uuid;
 use super::scm_rights;
 use super::wire::{Operation, Request, Response, viewport};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use super::{ADOPT_COMMAND, LIVE_MIGRATE_CAPABILITY, MIGRATE_SOCKET};
+use super::{
+    ADOPT_COMMAND, EVENT_NOTIFY_CAPABILITY, LIVE_MIGRATE_CAPABILITY, MIGRATE_SOCKET, NOTIFY_SOCKET,
+};
 use super::{COMMAND, VERSION, directory, native};
 
 pub(in crate::terminal) struct Client {
@@ -22,6 +24,8 @@ pub(in crate::terminal) struct Client {
     pub(in crate::terminal) pid: Option<u32>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::terminal) host_pid: Option<u32>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    notify_stream: Option<std::os::unix::net::UnixStream>,
     pub(in crate::terminal) host_version: String,
     #[cfg_attr(windows, allow(dead_code))]
     host_capabilities: Vec<String>,
@@ -272,13 +276,15 @@ impl Client {
         starting: bool,
     ) -> Result<Self> {
         let directory = directory(root, host_id);
-        let connection = native::ClientConnection::connect(directory, starting)?;
+        let connection = native::ClientConnection::connect(directory.clone(), starting)?;
         let mut client = Self {
             connection,
             host_id,
             pid: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             host_pid: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            notify_stream: None,
             host_version: String::new(),
             host_capabilities: Vec::new(),
             paste_pending: false,
@@ -303,7 +309,60 @@ impl Client {
         }
         client.host_version = response.host_version;
         client.host_capabilities = response.host_capabilities;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if client.supports_event_notify() {
+            // TODO: Remove legacy terminal-host polling fallback once pre-event_notify hosts are retired
+            // Context: Older running terminal-host processes from before event_notify.v1 do not expose
+            // notify.sock during hot upgrades, so the daemon temporarily falls back to adaptive polling.
+            // Next step: Drop the EVENT_NOTIFY_CAPABILITY check once those hosts are no longer supported
+            // (keep adaptive backoff for Windows).
+            if let Ok(stream) =
+                std::os::unix::net::UnixStream::connect(directory.join(NOTIFY_SOCKET))
+                && stream.set_nonblocking(true).is_ok()
+            {
+                client.notify_stream = Some(stream);
+            }
+        }
         Ok(client)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(in crate::terminal) fn supports_event_notify(&self) -> bool {
+        self.host_capabilities
+            .iter()
+            .any(|cap| cap == EVENT_NOTIFY_CAPABILITY)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(in crate::terminal) fn notify_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+
+        self.notify_stream.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(in crate::terminal) fn drain_notify(&mut self) -> bool {
+        use std::io::Read as _;
+
+        let Some(stream) = self.notify_stream.as_mut() else {
+            return true;
+        };
+        let mut buf = [0u8; 64];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => {
+                    self.notify_stream = None;
+                    return true;
+                }
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return true,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.notify_stream = None;
+                    return true;
+                }
+            }
+        }
     }
 
     pub(in crate::terminal) fn host_outdated(&self) -> bool {
