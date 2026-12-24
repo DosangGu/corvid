@@ -31,7 +31,7 @@ corvid-async.workspace = true
 async-channel.workspace = true
 async-process.workspace = true
 anyhow.workspace = true
-compio = { workspace = true, features = ["signal"] }
+compio.workspace = true
 clap.workspace = true
 corvid-client.workspace = true
 corvid-core.workspace = true

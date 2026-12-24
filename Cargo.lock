@@ -1281,6 +1281,7 @@ dependencies = [
  "futures-channel",
  "futures-lite",
  "futures-util",
+ "libc",
  "selectme",
 ]
 

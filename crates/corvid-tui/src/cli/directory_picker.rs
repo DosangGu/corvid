@@ -220,11 +220,11 @@ struct PickerScreen;
 async fn picker_shutdown() -> Result<()> {
     #[cfg(unix)]
     {
-        use compio::signal::unix::signal;
+        use corvid_async::signal::{UnixSignal, ctrl_c, signal};
         corvid_async::select! {
-            res = signal(15) => res?,
-            res = signal(1) => res?,
-            res = compio::signal::ctrl_c() => res?,
+            res = signal(UnixSignal::Term) => res?,
+            res = signal(UnixSignal::Hup) => res?,
+            res = ctrl_c() => res?,
         }
     }
     #[cfg(windows)]

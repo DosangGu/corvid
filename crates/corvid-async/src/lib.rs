@@ -3,6 +3,8 @@
 pub mod io;
 pub mod mpsc;
 pub mod oneshot;
+#[cfg(unix)]
+pub mod signal;
 pub mod task;
 pub mod time;
 pub mod watch;
