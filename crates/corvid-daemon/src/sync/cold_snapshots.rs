@@ -1490,6 +1490,7 @@ mod tests {
                 .await
                 .expect("restore pane_snap");
             wait_for_viewport(&workspaces, loc.0.pane, saved_size).await;
+            wait_for_restored(&workspaces, loc.0.workspace, loc.0.pane).await;
 
             // Case 2: with an attached client viewport (84x64), restore uses workspace viewport.
             let mut target = shell_target(&work_dir, Some(loc.0), "sleep 30");
@@ -1511,6 +1512,7 @@ mod tests {
                 .await
                 .expect("restore pane_ws");
             wait_for_viewport(&workspaces, loc.1.pane, workspace_size).await;
+            wait_for_restored(&workspaces, loc.1.workspace, loc.1.pane).await;
 
             drop(active);
             workspaces.shutdown().await.unwrap();
@@ -1519,6 +1521,33 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+        }
+
+        async fn wait_for_restored(workspaces: &Workspaces, workspace_id: Uuid, pane_id: Uuid) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let res = workspaces
+                    .restore_workspace(
+                        &corvid_protocol::wire::RestoreWorkspace {
+                            workspace_id: workspace_id.to_string(),
+                            pane_id: Some(pane_id.to_string()),
+                            mode: corvid_protocol::wire::SessionRestoreMode::Inspect as i32,
+                        },
+                        "inspect-restored",
+                    )
+                    .await
+                    .expect("inspect restore status");
+                if res.panes.first().map(|p| p.status())
+                    == Some(corvid_protocol::wire::PaneRestoreStatus::Resumed)
+                {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for pane {pane_id} restore completion"
+                );
+                sleep(Duration::from_millis(20)).await;
+            }
         }
 
         async fn wait_for_viewport(workspaces: &Workspaces, pane_id: Uuid, expected: Viewport) {
