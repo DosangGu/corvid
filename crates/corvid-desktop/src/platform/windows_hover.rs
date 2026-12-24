@@ -1,3 +1,7 @@
+// TODO: Remove GPUI 0.3.0 window-leave pointer hover workarounds after upstream GPUI clears hover state on mouse exit
+// In `gpui 0.3.0` / `gpui_platform_windows 0.3.0`, `WM_MOUSELEAVE` and `WM_NCMOUSELEAVE` clear `hovered` without dispatching `PlatformInput::MouseExited` or updating `mouse_position`, and `Window::dispatch_event` / `Interactivity` tooltip handlers do not clear `mouse_position` or tooltips on `MouseExited`.
+// Once an upstream GPUI upgrade updates `mouse_position`, emits `MouseExited` on Windows, and dismisses tooltips and hover styles on window leave, remove `crates/corvid-desktop/src/platform/windows_hover.rs` (and its `install` calls in `crates/corvid-desktop/src/windows/mod.rs`), the `FLAG_POINTER_INSIDE` / `FLAG_OFF_WINDOW_ALT` leave handling in `plugins/agent-deck/src/shell/window/windows/snap.rs`, and `clear_pointer_hover` in `plugins/agent-deck/src/ui/mod.rs`.
+
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
