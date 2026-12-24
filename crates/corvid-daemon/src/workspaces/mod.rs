@@ -960,7 +960,7 @@ impl Workspaces {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn preview_viewport(&self, pane_id: Uuid) -> Option<Viewport> {
         let rx = self
             .registry
