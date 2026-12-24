@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 pub mod intelligence;
 pub mod providers;
 pub mod sessions;

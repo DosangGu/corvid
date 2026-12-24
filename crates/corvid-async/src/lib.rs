@@ -1,7 +1,5 @@
 //! Synchronization shared by Corvid's async workers and blocking PTY threads.
 
-#![forbid(unsafe_code)]
-
 pub mod io;
 pub mod mpsc;
 pub mod oneshot;

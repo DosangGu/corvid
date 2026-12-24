@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use anyhow::Result;
 use corvid_core::Viewport;
 use corvid_protocol::wire::{TerminalHistory, WheelEncoding};
