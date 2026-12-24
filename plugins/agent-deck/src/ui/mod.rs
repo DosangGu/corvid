@@ -69,7 +69,7 @@ impl DeckView {
         window.focus(&focus, cx);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |view, _| {
+            weak.update(cx, |view, cx| {
                 if view
                     .session
                     .background
@@ -79,7 +79,7 @@ impl DeckView {
                     .status_icon
                     .ready()
                 {
-                    view.window.hide(window);
+                    view.hide_window(window, cx);
                     view.session.signal.notify();
                     false
                 } else {
@@ -265,6 +265,12 @@ impl DeckView {
         self.focus_run(snapshot, key, true);
     }
 
+    pub(super) fn hide_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.held.cancel();
+        self.window.hide(window);
+        window.defer(cx, clear_pointer_hover);
+    }
+
     fn expand(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.switch_view(true, section, window, cx);
     }
@@ -312,7 +318,7 @@ impl Render for DeckView {
                     if menu_closed {
                         view.refresh_view();
                     } else if cfg!(target_os = "macos") {
-                        view.window.hide(window);
+                        view.hide_window(window, cx);
                     }
                     cx.notify();
                     return;
@@ -356,6 +362,9 @@ impl Render for DeckView {
                     cx.notify();
                 }),
             )
+            .on_mouse_exit(cx.listener(|_, _: &gpui::MouseExitEvent, window, cx| {
+                window.defer(cx, clear_pointer_hover);
+            }))
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
@@ -366,4 +375,20 @@ impl Render for DeckView {
             .child(content)
             .children(self.menu_view(cx))
     }
+}
+
+fn clear_pointer_hover(window: &mut Window, cx: &mut gpui::App) {
+    let viewport = gpui::Bounds::new(gpui::Point::default(), window.viewport_size());
+    if !viewport.contains(&window.mouse_position()) {
+        return;
+    }
+    window.dispatch_event(
+        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position: gpui::point(px(-10_000.), px(-10_000.)),
+            pressed_button: None,
+            modifiers: window.modifiers(),
+        }),
+        cx,
+    );
+    window.refresh();
 }

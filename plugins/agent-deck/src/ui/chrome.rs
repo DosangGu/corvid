@@ -155,7 +155,7 @@ impl DeckView {
                         .status_icon
                         .ready()
                     {
-                        view.window.hide(window);
+                        view.hide_window(window, cx);
                     } else {
                         cx.quit();
                     }
