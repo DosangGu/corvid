@@ -4,21 +4,43 @@ use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindo
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{
+    DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, HTBORDER, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTGROWBOX, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, SC_SIZE, WM_GETMINMAXINFO, WM_MOVING,
-    WM_NCDESTROY, WM_NCHITTEST, WM_SYSCOMMAND,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, SC_SIZE, WM_GETMINMAXINFO, WM_MOUSEMOVE,
+    WM_MOVING, WM_NCDESTROY, WM_NCHITTEST, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SYSCOMMAND,
 };
 
 const SUBCLASS_ID: usize = 1;
 const SNAP_DISTANCE: i32 = 12;
 const FLAG_PINNED: usize = 1 << 0;
 const FLAG_RESIZABLE: usize = 1 << 1;
+const FLAG_POINTER_INSIDE: usize = 1 << 2;
+const FLAG_OFF_WINDOW_ALT: usize = 1 << 3;
+const OFF_WINDOW_COORD: i16 = -10_000;
+const OFF_WINDOW_COORD_ALT: i16 = -10_001;
 
-fn subclass_flags(pinned: bool, resizable: bool) -> usize {
-    let mut flags = 0;
+const fn pack_mouse_coords(x: i16, y: i16) -> LPARAM {
+    let low = x as u16 as u32;
+    let high = (y as u16 as u32) << 16;
+    (low | high) as usize as LPARAM
+}
+
+const fn off_window_lparam(alt: bool) -> LPARAM {
+    let coord = if alt {
+        OFF_WINDOW_COORD_ALT
+    } else {
+        OFF_WINDOW_COORD
+    };
+    pack_mouse_coords(coord, coord)
+}
+
+fn subclass_flags(pinned: bool, resizable: bool, preserved: usize) -> usize {
+    let mut flags = preserved & (FLAG_POINTER_INSIDE | FLAG_OFF_WINDOW_ALT);
     if pinned {
         flags |= FLAG_PINNED;
     }
@@ -57,13 +79,20 @@ fn filter_hit_test(hit: LRESULT, resizable: bool) -> LRESULT {
 pub(super) fn install(hwnd: HWND, pinned: bool, resizable: bool) -> Result<()> {
     // configure runs on the window's owning thread. Reinstalling this pair
     // updates the flags without adding another callback or owning heap data.
+    let mut existing = 0usize;
+    let preserved =
+        if unsafe { GetWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID, &mut existing) } != 0 {
+            existing
+        } else {
+            0
+        };
     ensure!(
         unsafe {
             SetWindowSubclass(
                 hwnd,
                 Some(window_proc),
                 SUBCLASS_ID,
-                subclass_flags(pinned, resizable),
+                subclass_flags(pinned, resizable, preserved),
             )
         } != 0,
         "installing Agent Deck edge snapping"
@@ -81,9 +110,36 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     let pinned = data & FLAG_PINNED != 0;
     let resizable = data & FLAG_RESIZABLE != 0;
+    let pointer_inside = data & FLAG_POINTER_INSIDE != 0;
 
     if message == WM_NCDESTROY {
         unsafe { RemoveWindowSubclass(hwnd, Some(window_proc), subclass_id) };
+    } else if message == WM_MOUSEMOVE || message == WM_NCMOUSEMOVE {
+        if !pointer_inside {
+            unsafe {
+                SetWindowSubclass(
+                    hwnd,
+                    Some(window_proc),
+                    subclass_id,
+                    data | FLAG_POINTER_INSIDE,
+                );
+            }
+        }
+    } else if message == WM_MOUSELEAVE || message == WM_NCMOUSELEAVE {
+        if pointer_inside {
+            let alt = data & FLAG_OFF_WINDOW_ALT != 0;
+            let next_data = (data & !FLAG_POINTER_INSIDE) ^ FLAG_OFF_WINDOW_ALT;
+            unsafe {
+                // Clear FLAG_POINTER_INSIDE before forwarding so any re-entrant
+                // leave cannot synthesize another move. Forward the synthetic
+                // off-window move while GPUI's hovered flag is still true so
+                // start_tracking_mouse does not re-arm TrackMouseEvent.
+                // Alternate off-window coordinates so consecutive NC-only hovers
+                // are not dropped by GPUI's duplicate-position filter.
+                SetWindowSubclass(hwnd, Some(window_proc), subclass_id, next_data);
+                DefSubclassProc(hwnd, WM_MOUSEMOVE, 0, off_window_lparam(alt));
+            }
+        }
     } else if message == WM_MOVING && !pinned && lparam != 0 {
         // WM_MOVING supplies the proposed screen rectangle during the native
         // move loop. Adjust that proposal, never move the window recursively.

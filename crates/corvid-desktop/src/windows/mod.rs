@@ -212,6 +212,8 @@ impl DesktopWindows {
         };
         let windows = self.clone();
         let open_task = cx.open_window(options, move |window, cx| {
+            #[cfg(windows)]
+            crate::platform::windows_hover::install(window);
             #[cfg(target_os = "linux")]
             if let Err(error) = crate::platform::app_icon::set_window_icons() {
                 eprintln!("Could not set Corvid Plugins icon: {error}");
@@ -291,6 +293,8 @@ impl DesktopWindows {
         let windows = self.clone();
         let update = self.update_entity(cx);
         let open_task = cx.open_window(options, move |window, cx| {
+            #[cfg(windows)]
+            crate::platform::windows_hover::install(window);
             #[cfg(target_os = "linux")]
             if let Err(error) = crate::platform::app_icon::set_window_icons() {
                 eprintln!("Could not set Corvid Settings icon: {error}");
@@ -642,6 +646,8 @@ impl DesktopWindows {
             };
             let manager = self.clone();
             cx.open_window(options, move |window, cx| {
+                #[cfg(windows)]
+                crate::platform::windows_hover::install(window);
                 #[cfg(target_os = "linux")]
                 if let Err(error) = crate::platform::app_icon::set_window_icons() {
                     eprintln!("Could not set Corvid Desktop icon: {error}");

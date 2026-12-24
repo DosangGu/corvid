@@ -70,11 +70,26 @@ impl DeckView {
             height,
             window,
         );
-        let mut card = self.attach_card_action(face, index, action, cx);
+        let card_id = run
+            .and_then(|run| run.key.as_ref())
+            .map(|key| {
+                ElementId::Name(SharedString::from(format!(
+                    "agent-{index}-{}-{}-{}",
+                    key.host_id, key.remote_epoch, key.terminal_id
+                )))
+            })
+            .unwrap_or_else(|| ElementId::from(("agent", index)));
+        let mut card = self.attach_card_action(face, card_id, index, action, cx);
         if let Some(run) = run {
-            card = card.when(self.menu.is_none(), |card| {
-                RunDetails::attach(card, run, cx)
-            });
+            if let Some(key) = run.key.clone() {
+                card = card.on_hover(cx.listener(move |view, hovered: &bool, window, cx| {
+                    if *hovered {
+                        view.hover_card(key.clone(), window, cx);
+                    } else {
+                        view.unhover_card(&key, cx);
+                    }
+                }));
+            }
             let mut captured = slot.cloned().unwrap_or_else(|| DeckSlot {
                 run: Some(run.clone()),
                 ..Default::default()
@@ -85,6 +100,7 @@ impl DeckView {
                 MouseButton::Right,
                 cx.listener(move |view, _, _, cx| {
                     view.held.cancel();
+                    view.hover.clear();
                     view.menu = Some((snapshot.clone(), captured.clone()));
                     cx.notify();
                 }),
@@ -96,12 +112,13 @@ impl DeckView {
     pub(super) fn attach_card_action(
         &self,
         face: Div,
+        card_id: ElementId,
         index: usize,
         action: Option<FocusAction>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let colors = self.colors;
-        let mut card = face.id(("agent", index));
+        let mut card = face.id(card_id);
         if let Some(action) = action {
             card = card
                 .cursor_pointer()
@@ -112,6 +129,7 @@ impl DeckView {
                     MouseButton::Left,
                     cx.listener(move |view, _, _, cx| {
                         view.selected = index;
+                        view.hover.dismiss_visible();
                         view.held.press(Input::Pointer, index, action.clone());
                         cx.notify();
                     }),
@@ -361,65 +379,31 @@ pub(super) fn status_icon(status: StatusColor) -> &'static str {
     }
 }
 
-pub(super) struct RunDetails {
-    deck: gpui::Entity<DeckView>,
-    key: DeckRunKey,
-}
-
-impl RunDetails {
-    pub(super) fn attach(
-        card: Stateful<Div>,
-        run: &DeckRun,
-        cx: &Context<DeckView>,
-    ) -> Stateful<Div> {
-        let Some(key) = run.key.clone() else {
-            return card;
-        };
-        let deck = cx.entity();
-        card.tooltip(move |_, cx| {
-            cx.new(|cx| {
-                cx.observe(&deck, |_, _, cx| cx.notify()).detach();
-                Self {
-                    deck: deck.clone(),
-                    key: key.clone(),
-                }
-            })
-            .into()
-        })
-    }
-
-    fn content(&self, deck: &DeckView) -> Option<Div> {
-        let host = deck
+impl DeckView {
+    pub(super) fn hover_detail_view(&self, window: &Window) -> Option<gpui::AnyElement> {
+        if self.menu.is_some() {
+            return None;
+        }
+        let (key, anchor) = self.hover.visible()?;
+        let host = self
             .catalog_view
             .hosts
-            .get(&Uuid::parse_str(&self.key.host_id).ok()?)?;
-        let (snapshot, run) = host
-            .runs()
-            .find(|(_, run)| run.key.as_ref() == Some(&self.key))?;
+            .get(&Uuid::parse_str(&key.host_id).ok()?)?;
+        let (snapshot, run) = host.runs().find(|(_, run)| run.key.as_ref() == Some(key))?;
         let slot = snapshot
             .data
             .slots
             .iter()
             .find(|slot| slot.run.as_ref() == Some(run));
-        let resolved_provider = deck
+        let resolved_provider = self
             .session
             .ai_agents
             .provider_display_name(run.provider_id.as_deref());
-        Some(
-            deck.colors
-                .describe(run, false, resolved_provider.as_deref())
-                .child(deck.colors.muted(host.label.clone()))
-                .child(deck.colors.muted(placement_label(slot))),
-        )
-    }
-}
-
-impl Render for RunDetails {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let deck = self.deck.read(cx);
-        let colors = deck.colors;
-        self.content(deck)
-            .unwrap_or_else(|| colors.muted("Agent no longer displayed"))
+        let colors = self.colors;
+        let panel = colors
+            .describe(run, false, resolved_provider.as_deref())
+            .child(colors.muted(host.label.clone()))
+            .child(colors.muted(placement_label(slot)))
             .w(window.viewport_size().width.min(px(280.)))
             .p(px(12.))
             .bg(colors.panel)
@@ -427,7 +411,16 @@ impl Render for RunDetails {
             .text_size(px(12.))
             .border_1()
             .border_color(colors.border)
-            .rounded_md()
+            .rounded_md();
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(anchor + gpui::point(px(1.), px(1.)))
+                    .child(panel),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
     }
 }
 

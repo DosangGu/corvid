@@ -265,3 +265,128 @@ fn hit_test_filter_blocks_resize_borders_only_when_not_resizable() {
         assert_eq!(filter_hit_test(preserved, true), preserved);
     }
 }
+
+#[test]
+fn off_window_lparam_round_trips_signed_coordinates() {
+    for coord in [OFF_WINDOW_COORD, OFF_WINDOW_COORD_ALT] {
+        let packed = pack_mouse_coords(coord, coord);
+        assert_eq!((packed & 0xFFFF) as i16, coord);
+        assert_eq!(((packed >> 16) & 0xFFFF) as i16, coord);
+    }
+    assert_ne!(off_window_lparam(false), off_window_lparam(true));
+}
+
+#[test]
+fn mouse_leave_dispatches_off_window_move_once_after_pointer_entry() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    use windows_sys::core::w;
+
+    const RECORDER_SUBCLASS_ID: usize = 2;
+
+    struct TestWindow(HWND);
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+    }
+
+    unsafe extern "system" fn recorder_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        subclass_id: usize,
+        data: usize,
+    ) -> LRESULT {
+        if message == WM_NCDESTROY {
+            unsafe { RemoveWindowSubclass(hwnd, Some(recorder_proc), subclass_id) };
+        } else if matches!(
+            message,
+            WM_MOUSEMOVE | WM_NCMOUSEMOVE | WM_MOUSELEAVE | WM_NCMOUSELEAVE
+        ) {
+            let events = unsafe { &mut *(data as *mut Vec<(u32, WPARAM, LPARAM)>) };
+            events.push((message, wparam, lparam));
+        }
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+
+    let mut events = Vec::<(u32, WPARAM, LPARAM)>::new();
+    let window = TestWindow(unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("Deck hover leave test"),
+            WS_POPUP,
+            100,
+            100,
+            200,
+            100,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    });
+    assert!(!window.0.is_null());
+
+    // Install recorder before snap so DefSubclassProc forwards snap messages to it.
+    assert_ne!(
+        unsafe {
+            SetWindowSubclass(
+                window.0,
+                Some(recorder_proc),
+                RECORDER_SUBCLASS_ID,
+                (&mut events as *mut Vec<(u32, WPARAM, LPARAM)>).addr(),
+            )
+        },
+        0
+    );
+    install(window.0, false, false).unwrap();
+
+    let inside_client = pack_mouse_coords(55, 85);
+    unsafe { SendMessageW(window.0, WM_MOUSEMOVE, 0, inside_client) };
+    assert_eq!(events, vec![(WM_MOUSEMOVE, 0, inside_client)]);
+
+    // Reinstalling flags while hovered must preserve FLAG_POINTER_INSIDE.
+    install(window.0, true, false).unwrap();
+
+    events.clear();
+    unsafe { SendMessageW(window.0, WM_MOUSELEAVE, 0, 0) };
+    assert_eq!(
+        events,
+        vec![
+            (WM_MOUSEMOVE, 0, off_window_lparam(false)),
+            (WM_MOUSELEAVE, 0, 0),
+        ]
+    );
+
+    events.clear();
+    unsafe { SendMessageW(window.0, WM_MOUSELEAVE, 0, 0) };
+    assert_eq!(events, vec![(WM_MOUSELEAVE, 0, 0)]);
+
+    // Reinstalling flags after a leave must preserve FLAG_OFF_WINDOW_ALT.
+    install(window.0, false, true).unwrap();
+
+    let inside_nc = pack_mouse_coords(10, 10);
+    events.clear();
+    unsafe { SendMessageW(window.0, WM_NCMOUSEMOVE, 0, inside_nc) };
+    assert_eq!(events, vec![(WM_NCMOUSEMOVE, 0, inside_nc)]);
+
+    events.clear();
+    unsafe { SendMessageW(window.0, WM_NCMOUSELEAVE, 0, 0) };
+    assert_eq!(
+        events,
+        vec![
+            (WM_MOUSEMOVE, 0, off_window_lparam(true)),
+            (WM_NCMOUSELEAVE, 0, 0),
+        ]
+    );
+
+    events.clear();
+    unsafe { SendMessageW(window.0, WM_NCMOUSELEAVE, 0, 0) };
+    assert_eq!(events, vec![(WM_NCMOUSELEAVE, 0, 0)]);
+
+    drop(window);
+}

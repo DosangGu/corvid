@@ -29,7 +29,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetClientRect, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    PostMessageW, SetCursorPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
 #[link(name = "user32")]
@@ -485,6 +485,216 @@ async fn card_titles_animate_only_when_overflowing_the_card() -> Result<()> {
     );
     println!("PASS: short card diff={short_diff}, long marquee card diff={long_diff}");
     Ok(())
+}
+
+#[compio::test]
+async fn hover_tooltip_dismisses_when_pointer_leaves_deck_window() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let host_id = Uuid::from_u128(1);
+    let epoch = Uuid::new_v4();
+    let initial = AgentSnapshot {
+        hosts: vec![HostInfo {
+            host_id,
+            label: "Local".into(),
+            epoch: Some(epoch),
+            sequence: 1,
+            connection: HostConnection::Ready,
+        }],
+        agents: vec![
+            fixture_agent(
+                host_id,
+                epoch,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                "claude",
+                "Claude",
+                AgentBadge::Working,
+                0,
+                0,
+                "Alpha",
+            ),
+            fixture_agent(
+                host_id,
+                epoch,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                "codex",
+                "Codex",
+                AgentBadge::Ready,
+                0,
+                0,
+                "Beta",
+            ),
+        ],
+        attention: Vec::new(),
+        generated_unix_ms: 1_000,
+    };
+
+    let mut harness = MockExtensionHarness::start(root.path(), initial)?;
+    let mut deck = DeckProcess {
+        child: Command::new(deck_binary())
+            .env("CORVID_EXTENSION_RUNTIME_DIR", &harness.ext_dir)
+            .env("CORVID_PLUGIN_DATA_DIR", &harness.data_dir)
+            .spawn()?,
+    };
+    let window = wait_for_deck_window(&mut deck.child).await?;
+    timeout(COMMAND_TIMEOUT, async {
+        while !*harness.synced_rx.borrow_and_update() {
+            ensure!(
+                harness.synced_rx.changed().await.is_ok(),
+                "fixture stopped before initial sync"
+            );
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("waiting for initial Agent Deck run sync")??;
+
+    let outside = outside_point(window)?;
+    move_cursor(outside.x, outside.y)?;
+    let scale = dpi_scale(window);
+    let baseline = timeout(COMMAND_TIMEOUT, async {
+        let mut prev: Option<DynamicImage> = None;
+        loop {
+            let candidate = capture_client(window)?;
+            let (w, h) = candidate.dimensions();
+            let full = (0, 0, w, h);
+            let painted = band_has_multiple_colors(&candidate, card_title_band(0, w, h, scale));
+            let settled = prev.as_ref().is_some_and(|previous| {
+                previous.dimensions() == (w, h) && diff_pixels(previous, &candidate, full) == 0
+            });
+            if painted && settled {
+                return Ok::<DynamicImage, anyhow::Error>(candidate);
+            }
+            prev = Some(candidate);
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .context("waiting for initial Agent Deck baseline paint to settle")??;
+    let (width, height) = baseline.dimensions();
+    let full = (0, 0, width, height);
+
+    // 1. Open tooltip on Card 0, then teleport cursor outside the Deck window.
+    let card0 = client_to_screen(window, 55.0 * scale, 85.0 * scale)?;
+    move_cursor(card0.x, card0.y)?;
+    move_cursor(card0.x + 1, card0.y)?;
+    let tooltip_probe = scaled_region(100.0, 88.0, 180.0, 160.0, scale, width, height);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let current = capture_client(window)?;
+            if diff_pixels(&baseline, &current, tooltip_probe) > 0 {
+                return Ok::<(), anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("waiting for Card 0 hover tooltip to appear")??;
+
+    move_cursor(outside.x, outside.y)?;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let current = capture_client(window)?;
+            if current.dimensions() == baseline.dimensions()
+                && diff_pixels(&baseline, &current, full) == 0
+            {
+                return Ok::<(), anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("waiting for visible tooltip to dismiss after cursor left Deck window")??;
+
+    // 2. Hover unselected Card 1 briefly, then leave before the 500ms tooltip delay expires.
+    let card1 = client_to_screen(window, 149.0 * scale, 85.0 * scale)?;
+    let card1_band = scaled_region(106.0, 44.0, 192.0, 124.0, scale, width, height);
+    move_cursor(card1.x, card1.y)?;
+    timeout(Duration::from_millis(400), async {
+        loop {
+            let current = capture_client(window)?;
+            if diff_pixels(&baseline, &current, card1_band) > 0 {
+                return Ok::<(), anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("waiting for Card 1 hover border after pointer entry")??;
+
+    move_cursor(outside.x, outside.y)?;
+    sleep(Duration::from_millis(800)).await;
+    let after_leave = capture_client(window)?;
+    ensure!(
+        after_leave.dimensions() == baseline.dimensions(),
+        "Deck window dimensions changed during hover leave check"
+    );
+    let stuck_diff = diff_pixels(&baseline, &after_leave, full);
+    ensure!(
+        stuck_diff == 0,
+        "expected pending tooltip and hover border to stay cleared after leaving Deck, observed {stuck_diff} differing pixels"
+    );
+
+    println!("PASS: hover tooltip dismissed and pending show timer cancelled on window leave");
+    Ok(())
+}
+
+fn client_to_screen(window: HWND, x: f32, y: f32) -> Result<POINT> {
+    let mut point = POINT {
+        x: x.round() as i32,
+        y: y.round() as i32,
+    };
+    ensure!(
+        unsafe { ClientToScreen(window, &mut point) } != 0,
+        "mapping Deck client coordinate to screen"
+    );
+    Ok(point)
+}
+
+fn outside_point(window: HWND) -> Result<POINT> {
+    let mut rect = RECT::default();
+    ensure!(
+        unsafe { GetWindowRect(window, &mut rect) } != 0,
+        "reading Deck window bounds for outside cursor position"
+    );
+    let x = if rect.left >= 40 {
+        rect.left - 30
+    } else {
+        rect.right + 30
+    };
+    let y = if rect.top >= 40 {
+        rect.top - 30
+    } else {
+        rect.bottom + 30
+    };
+    Ok(POINT { x, y })
+}
+
+fn move_cursor(x: i32, y: i32) -> Result<()> {
+    ensure!(
+        unsafe { SetCursorPos(x, y) } != 0,
+        "moving OS cursor to ({x}, {y})"
+    );
+    Ok(())
+}
+
+fn scaled_region(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    scale: f32,
+    width: u32,
+    height: u32,
+) -> (u32, u32, u32, u32) {
+    let px = |logical: f32| (logical * scale).round() as u32;
+    (
+        px(x0).min(width),
+        px(y0).min(height),
+        px(x1).min(width),
+        px(y1).min(height),
+    )
 }
 
 fn dpi_scale(window: HWND) -> f32 {

@@ -25,6 +25,7 @@ mod chrome;
 mod colors;
 mod deck;
 mod floating;
+mod hover;
 mod sections;
 pub(crate) use chrome::DeckAssets;
 use colors::Colors;
@@ -36,6 +37,7 @@ pub(crate) struct DeckView {
     theme_cache: colors::ThemeCache,
     colors: Colors,
     held: Gesture,
+    hover: hover::HoverDetail,
     selected: usize,
     menu: Option<(std::sync::Arc<Snapshot>, DeckSlot)>,
     view: Display,
@@ -69,7 +71,7 @@ impl DeckView {
         window.focus(&focus, cx);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |view, _| {
+            weak.update(cx, |view, cx| {
                 if view
                     .session
                     .background
@@ -79,7 +81,7 @@ impl DeckView {
                     .status_icon
                     .ready()
                 {
-                    view.window.hide(window);
+                    view.hide_window(window, cx);
                     view.session.signal.notify();
                     false
                 } else {
@@ -116,6 +118,7 @@ impl DeckView {
             presentation: None,
             focus,
             held: Gesture::default(),
+            hover: hover::HoverDetail::default(),
             selected: 0,
             menu: None,
         };
@@ -166,7 +169,78 @@ impl DeckView {
     }
 
     fn set_page(&mut self, page: u32) {
+        if self.page != page {
+            self.hover.clear();
+        }
         self.page = page;
+    }
+
+    pub(super) fn is_run_displayed(&self, key: &DeckRunKey) -> bool {
+        let tiles = if !self.window.expanded || self.section == Section::Slots {
+            self.mini_tiles()
+        } else if self.section == Section::Overflow {
+            self.queue_tiles()
+        } else {
+            return false;
+        };
+        tiles
+            .into_iter()
+            .any(|tile| tile.run().and_then(|run| run.key.as_ref()) == Some(key))
+    }
+
+    pub(super) fn hover_card(
+        &mut self,
+        key: DeckRunKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.menu.is_some()
+            || window.last_input_was_keyboard()
+            || !pointer_can_hover_window(window)
+        {
+            return;
+        }
+        let Some(generation) = self.hover.begin(key, window.mouse_position()) else {
+            return;
+        };
+        let weak = cx.weak_entity();
+        let task = window.spawn(cx, async move |cx| {
+            cx.background_executor()
+                .timer(hover::HOVER_SHOW_DELAY)
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.reveal_hover(generation, window, cx);
+                });
+            });
+        });
+        self.hover.set_timer(task);
+    }
+
+    fn reveal_hover(&mut self, generation: u64, window: &Window, cx: &mut Context<Self>) {
+        let Some(key) = self.hover.pending_key(generation).cloned() else {
+            return;
+        };
+        if self.menu.is_some()
+            || window.last_input_was_keyboard()
+            || !pointer_can_hover_window(window)
+            || !self.is_run_displayed(&key)
+        {
+            self.hover.clear();
+            return;
+        }
+        let viewport = gpui::Bounds::new(gpui::Point::default(), window.viewport_size());
+        let live_anchor = window.mouse_position();
+        let anchor = viewport.contains(&live_anchor).then_some(live_anchor);
+        if self.hover.reveal(generation, anchor) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn unhover_card(&mut self, key: &DeckRunKey, cx: &mut Context<Self>) {
+        if self.hover.leave(key) {
+            cx.notify();
+        }
     }
 
     fn ready(&self, snapshot: &Snapshot) -> bool {
@@ -233,6 +307,7 @@ impl DeckView {
             self.window.expanded = false;
             self.section = Section::Slots;
             self.held.cancel();
+            self.hover.clear();
             self.menu = None;
             self.set_page(0);
         }
@@ -265,6 +340,13 @@ impl DeckView {
         self.focus_run(snapshot, key, true);
     }
 
+    pub(super) fn hide_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.held.cancel();
+        self.hover.clear();
+        self.window.hide(window);
+        window.defer(cx, clear_pointer_hover);
+    }
+
     fn expand(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.switch_view(true, section, window, cx);
     }
@@ -277,6 +359,7 @@ impl DeckView {
         cx: &mut Context<Self>,
     ) {
         self.held.cancel();
+        self.hover.clear();
         self.menu = None;
         self.section = section;
         self.window.expanded = expanded;
@@ -287,6 +370,16 @@ impl DeckView {
 
 impl Render for DeckView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let keep_hover = self.menu.is_none()
+            && !window.last_input_was_keyboard()
+            && pointer_can_hover_window(window)
+            && self
+                .hover
+                .active_key()
+                .is_none_or(|key| self.is_run_displayed(key));
+        if !keep_hover {
+            self.hover.clear();
+        }
         self.colors = Colors::for_window(window, self.theme_cache.theme());
         let content = if self.window.expanded {
             self.expanded(window, cx)
@@ -306,13 +399,14 @@ impl Render for DeckView {
             })
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                view.hover.clear();
                 if event.keystroke.key == "escape" {
                     view.held.cancel();
                     let menu_closed = view.menu.take().is_some();
                     if menu_closed {
                         view.refresh_view();
                     } else if cfg!(target_os = "macos") {
-                        view.window.hide(window);
+                        view.hide_window(window, cx);
                     }
                     cx.notify();
                     return;
@@ -356,6 +450,12 @@ impl Render for DeckView {
                     cx.notify();
                 }),
             )
+            .on_mouse_exit(cx.listener(|view, _: &gpui::MouseExitEvent, window, cx| {
+                if view.hover.clear() {
+                    cx.notify();
+                }
+                window.defer(cx, clear_pointer_hover);
+            }))
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
@@ -364,6 +464,29 @@ impl Render for DeckView {
                 }),
             )
             .child(content)
+            .children(self.hover_detail_view(window))
             .children(self.menu_view(cx))
     }
+}
+
+fn pointer_can_hover_window(window: &Window) -> bool {
+    // On macOS, `Window::is_window_hovered` aliases `is_window_active`, which
+    // would suppress hover details in an unfocused floating panel.
+    cfg!(target_os = "macos") || window.is_window_hovered()
+}
+
+fn clear_pointer_hover(window: &mut Window, cx: &mut gpui::App) {
+    let viewport = gpui::Bounds::new(gpui::Point::default(), window.viewport_size());
+    if !viewport.contains(&window.mouse_position()) {
+        return;
+    }
+    window.dispatch_event(
+        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position: gpui::point(px(-10_000.), px(-10_000.)),
+            pressed_button: None,
+            modifiers: window.modifiers(),
+        }),
+        cx,
+    );
+    window.refresh();
 }
