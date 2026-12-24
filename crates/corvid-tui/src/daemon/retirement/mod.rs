@@ -190,3 +190,30 @@ async fn reconcile(installation: &Installation, root: &Path, executable: &Path) 
     }
     Ok(pending)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_lock_rejects_second_holder_and_releases_on_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = InstallLock::acquire(dir.path()).expect("first lock succeeds");
+        #[cfg(unix)]
+        assert!(
+            InstallLock::acquire(dir.path()).is_err(),
+            "second lock while held must fail"
+        );
+        drop(first);
+        let second = InstallLock::acquire(dir.path()).expect("re-acquire after drop succeeds");
+        drop(second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_lock_rejects_directory_at_lock_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir(dir.path().join(".install-lock")).expect("create blocking dir");
+        assert!(InstallLock::acquire(dir.path()).is_err());
+    }
+}
