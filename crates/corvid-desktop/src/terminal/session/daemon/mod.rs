@@ -312,7 +312,6 @@ pub(super) async fn run(
     }
     let mut inventory = InventoryWatch::start(endpoint.clone(), host, epoch, Arc::clone(shared))?;
     let mut preview_tabs = shared.preview_tab.subscribe();
-    let mut tick = corvid_async::time::interval(Duration::from_millis(100));
     let keep_connection = loop {
         let deferred_deadline = client
             .deferred_view_publish
@@ -320,6 +319,15 @@ pub(super) async fn run(
             .map(|deferred| deferred.deadline);
         let deferred_sleep = async {
             if let Some(deadline) = deferred_deadline {
+                let delay = deadline.saturating_duration_since(Instant::now());
+                corvid_async::time::sleep(delay).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let tick_deadline = client.next_tick_deadline();
+        let tick_sleep = async {
+            if let Some(deadline) = tick_deadline {
                 let delay = deadline.saturating_duration_since(Instant::now());
                 corvid_async::time::sleep(delay).await;
             } else {
@@ -401,14 +409,20 @@ pub(super) async fn run(
                         }
                     }
                 }
-                Some(action) => client.action(action).await?,
+                Some(action) => {
+                    client.action(action).await?;
+                    if client.pending.is_none() {
+                        let size = *sizes.borrow();
+                        client.maybe_resize(size).await?;
+                    }
+                }
                 None => break false,
             },
             Ok(()) = preview_tabs.changed() => {
                 let tab_id = preview_tabs.borrow_and_update().clone();
                 client.set_preview_tab(tab_id).await?;
             }
-            _ = tick.tick() => {
+            _ = tick_sleep => {
                 let size = *sizes.borrow();
                 client.tick(size).await?;
             }
@@ -631,6 +645,17 @@ impl Client<'_> {
             .await?;
         self.preview_tab_req = Some(id);
         Ok(())
+    }
+
+    fn next_tick_deadline(&self) -> Option<Instant> {
+        earliest_tick_deadline(
+            self.history.as_ref().map(|history| history.deadline),
+            self.pending_tab_reorders
+                .front()
+                .map(|(_, deadline)| *deadline),
+            (self.history.is_none() && self.queued_history.is_some()).then_some(self.next_history),
+            self.pending.as_ref().map(|pending| pending.deadline),
+        )
     }
 
     async fn tick(&mut self, (view_epoch, revision, grid): (u64, u64, Grid)) -> Result<()> {
@@ -1557,10 +1582,46 @@ fn restamp_expected_revision(
     }
 }
 
+fn earliest_tick_deadline(
+    history: Option<Instant>,
+    reorder: Option<Instant>,
+    queued_history: Option<Instant>,
+    pending: Option<Instant>,
+) -> Option<Instant> {
+    [history, reorder, queued_history, pending]
+        .into_iter()
+        .flatten()
+        .min()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use corvid_protocol::wire::{CloseView, RenameView};
+
+    #[test]
+    fn earliest_tick_deadline_returns_none_when_idle_and_earliest_when_pending() {
+        assert_eq!(earliest_tick_deadline(None, None, None, None), None);
+
+        let base = Instant::now();
+        let t1 = base + Duration::from_millis(50);
+        let t2 = base + Duration::from_millis(120);
+        let t3 = base + Duration::from_millis(300);
+        let t4 = base + Duration::from_millis(500);
+        assert_eq!(earliest_tick_deadline(Some(t3), None, None, None), Some(t3));
+        assert_eq!(
+            earliest_tick_deadline(Some(t3), Some(t2), Some(t4), Some(t1)),
+            Some(t1)
+        );
+        assert_eq!(
+            earliest_tick_deadline(Some(t3), Some(t1), Some(t2), None),
+            Some(t1)
+        );
+        assert_eq!(
+            earliest_tick_deadline(None, None, Some(t2), Some(t4)),
+            Some(t2)
+        );
+    }
 
     #[test]
     fn restamp_change_updates_compatible_revisions_and_rejects_stale_ones() {

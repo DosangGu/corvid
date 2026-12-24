@@ -164,40 +164,118 @@ impl Interactive {
 
     pub(super) async fn run(&mut self, tty: &Tty) -> Result<u32> {
         let mut buffer = [0; INPUT_CHUNK];
-        let mut next_resize = Instant::now();
-        loop {
-            let input_deadline = self.keys.deadline();
-            let resized = async {
-                {
+        self.resize().await?;
+        #[cfg(unix)]
+        {
+            let mut resize_recheck = false;
+            let mut watcher = tty
+                .receives_sigwinch()
+                .then(SigwinchWatcher::new)
+                .and_then(Result::ok);
+            let mut next_resize = Instant::now() + RESIZE_INTERVAL;
+            loop {
+                let input_deadline = self.keys.deadline();
+                let resize_deadline = self.pending_resize.as_ref().map(|resize| resize.deadline);
+                let use_fallback = watcher.is_none();
+                let fallback_resize = async {
+                    if use_fallback {
+                        sleep_until(next_resize).await;
+                        let now = Instant::now();
+                        let offset = now.saturating_duration_since(next_resize).as_nanos()
+                            % RESIZE_INTERVAL.as_nanos();
+                        next_resize = now + RESIZE_INTERVAL - Duration::from_nanos(offset as u64);
+                    } else {
+                        pending::<()>().await;
+                    }
+                };
+                let sigwinch = async {
+                    match watcher.as_mut() {
+                        Some(watcher) => watcher.wait().await.is_ok(),
+                        None => pending::<bool>().await,
+                    }
+                };
+                corvid_async::select! {
+                    item = self.connection.next_frame() => {
+                        let frame = item?.context("daemon closed the attached connection")?;
+                        if let Some(status) = self.receive(tty, frame).await? {
+                            return Ok(status);
+                        }
+                    }
+                    count = tty.read(&mut buffer) => {
+                        let count = count?;
+                        if count == 0 {
+                            return self.detach().await;
+                        }
+                        if self.restoring {
+                            continue;
+                        }
+                        let events = self.keys.feed(&buffer[..count], self.pending_resize.is_none())?;
+                        self.forward(tty, events).await?;
+                    }
+                    ok = sigwinch => {
+                        if ok {
+                            if self.pending_resize.is_some() || self.keys.capturing_paste() {
+                                resize_recheck = true;
+                            } else {
+                                self.resize().await?;
+                            }
+                        } else {
+                            watcher = None;
+                            next_resize = Instant::now() + RESIZE_INTERVAL;
+                        }
+                    }
+                    _ = fallback_resize => {
+                        self.resize().await?;
+                    }
+                    _ = wait_until(resize_deadline) => {
+                        self.resize().await?;
+                    }
+                    _ = wait_until(input_deadline) => {
+                        let events = self.keys.expire()?;
+                        self.forward(tty, events).await?;
+                    }
+                }
+                if resize_recheck && self.pending_resize.is_none() && !self.keys.capturing_paste() {
+                    resize_recheck = false;
+                    self.resize().await?;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut next_resize = Instant::now() + RESIZE_INTERVAL;
+            loop {
+                let input_deadline = self.keys.deadline();
+                let resized = async {
                     sleep_until(next_resize).await;
                     let now = Instant::now();
                     let offset = now.saturating_duration_since(next_resize).as_nanos()
                         % RESIZE_INTERVAL.as_nanos();
                     next_resize = now + RESIZE_INTERVAL - Duration::from_nanos(offset as u64);
-                }
-            };
-            corvid_async::select! {
-                item = self.connection.next_frame() => {
-                    let frame = item?.context("daemon closed the attached connection")?;
-                    if let Some(status) = self.receive(tty, frame).await? {
-                        return Ok(status);
+                };
+                corvid_async::select! {
+                    item = self.connection.next_frame() => {
+                        let frame = item?.context("daemon closed the attached connection")?;
+                        if let Some(status) = self.receive(tty, frame).await? {
+                            return Ok(status);
+                        }
                     }
-                }
-                count = tty.read(&mut buffer) => {
-                    let count = count?;
-                    if count == 0 {
-                        return self.detach().await;
+                    count = tty.read(&mut buffer) => {
+                        let count = count?;
+                        if count == 0 {
+                            return self.detach().await;
+                        }
+                        if self.restoring {
+                            continue;
+                        }
+                        let events = self.keys.feed(&buffer[..count], self.pending_resize.is_none())?;
+                        self.forward(tty, events).await?;
                     }
-                    if self.restoring {
-                        continue;
+                    _ = resized => self.resize().await?,
+                    _ = wait_until(input_deadline) => {
+                        let events = self.keys.expire()?;
+                        self.forward(tty, events).await?;
                     }
-                    let events = self.keys.feed(&buffer[..count], self.pending_resize.is_none())?;
-                    self.forward(tty, events).await?;
-                }
-                _ = resized => self.resize().await?,
-                _ = wait_until(input_deadline) => {
-                    let events = self.keys.expire()?;
-                    self.forward(tty, events).await?;
                 }
             }
         }
@@ -525,9 +603,123 @@ pub(super) fn peer_disconnected(error: &std::io::Error) -> bool {
     )
 }
 
+#[cfg(unix)]
+struct SigwinchWatcher {
+    read_fd: compio::runtime::fd::PollFd<std::os::fd::OwnedFd>,
+    _write_fd: std::os::fd::OwnedFd,
+    previous: nix::sys::signal::SigAction,
+}
+
+#[cfg(unix)]
+static SIGWINCH_WRITE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+extern "C" fn handle_sigwinch(_: nix::libc::c_int) {
+    let fd = SIGWINCH_WRITE_FD.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        let _ = unsafe { nix::libc::write(fd, (&byte as *const u8).cast(), 1) };
+    }
+}
+
+#[cfg(unix)]
+impl SigwinchWatcher {
+    fn new() -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd as _;
+
+        use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+        use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+        use nix::unistd::pipe;
+
+        let (read_fd, write_fd) = pipe().map_err(std::io::Error::from)?;
+        for fd in [&read_fd, &write_fd] {
+            fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(std::io::Error::from)?;
+            let flags = OFlag::from_bits_truncate(
+                fcntl(fd, FcntlArg::F_GETFL).map_err(std::io::Error::from)?,
+            );
+            fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))
+                .map_err(std::io::Error::from)?;
+        }
+        let poll_fd = compio::runtime::fd::PollFd::new(read_fd)?;
+        let raw_write = write_fd.as_raw_fd();
+        SIGWINCH_WRITE_FD.store(raw_write, std::sync::atomic::Ordering::Release);
+        let action = SigAction::new(
+            SigHandler::Handler(handle_sigwinch),
+            SaFlags::SA_RESTART,
+            SigSet::empty(),
+        );
+        let previous = match unsafe { sigaction(Signal::SIGWINCH, &action) } {
+            Ok(previous) => previous,
+            Err(error) => {
+                SIGWINCH_WRITE_FD.store(-1, std::sync::atomic::Ordering::Release);
+                return Err(std::io::Error::from(error));
+            }
+        };
+        Ok(Self {
+            read_fd: poll_fd,
+            _write_fd: write_fd,
+            previous,
+        })
+    }
+
+    async fn wait(&mut self) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+
+        self.read_fd.read_ready().await?;
+        let raw_read = self.read_fd.as_raw_fd();
+        let mut buf = [0u8; 64];
+        loop {
+            let count = unsafe { nix::libc::read(raw_read, buf.as_mut_ptr().cast(), buf.len()) };
+            if count > 0 {
+                continue;
+            }
+            if count < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SigwinchWatcher {
+    fn drop(&mut self) {
+        use nix::sys::signal::{Signal, sigaction};
+
+        SIGWINCH_WRITE_FD.store(-1, std::sync::atomic::Ordering::Release);
+        let _ = unsafe { sigaction(Signal::SIGWINCH, &self.previous) };
+    }
+}
+
 pub(super) async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => sleep_until(deadline).await,
         None => pending().await,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sigwinch_watcher_stays_silent_when_idle_and_wakes_on_signal() {
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut watcher = SigwinchWatcher::new().unwrap();
+            assert!(
+                timeout(Duration::from_millis(80), watcher.wait())
+                    .await
+                    .is_err()
+            );
+            let start = Instant::now();
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGWINCH).unwrap();
+            timeout(Duration::from_secs(2), watcher.wait())
+                .await
+                .expect("SIGWINCH wait timed out")
+                .expect("SIGWINCH wait failed");
+            assert!(start.elapsed() < Duration::from_millis(500));
+        });
     }
 }
