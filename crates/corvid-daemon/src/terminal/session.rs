@@ -21,6 +21,7 @@ pub(super) struct TerminalSession {
     pub(super) screen: TerminalScreen,
     pub(super) input: InputQueue,
     exited: bool,
+    pty_eof: bool,
 }
 
 impl TerminalSession {
@@ -53,6 +54,7 @@ impl TerminalSession {
             screen,
             input: InputQueue::default(),
             exited: false,
+            pty_eof: false,
         })
     }
 
@@ -64,7 +66,29 @@ impl TerminalSession {
             screen,
             input: InputQueue::default(),
             exited: false,
+            pty_eof: false,
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn pty_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        if self.exited || self.pty_eof {
+            return None;
+        }
+        self.pty.raw_fd()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn try_clone_pty_fd(&self) -> Option<std::os::fd::OwnedFd> {
+        if self.exited || self.pty_eof {
+            return None;
+        }
+        self.pty.try_clone_io_fd()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn pty_is_adopted(&self) -> bool {
+        self.pty.is_adopted()
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -132,6 +156,7 @@ impl TerminalSession {
         for _ in 0..16 {
             match self.pty.read(&mut bytes) {
                 Ok(0) => {
+                    self.pty_eof = true;
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     self.pty.mark_eof();
                     return Ok((ReadState::Eof, output));

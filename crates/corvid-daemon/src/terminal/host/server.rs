@@ -1,10 +1,10 @@
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use compio::time::{interval, timeout as host_timeout, timeout_at as host_timeout_at};
+use compio::time::{sleep as host_sleep, timeout as host_timeout, timeout_at as host_timeout_at};
 use corvid_core::Viewport;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use corvid_protocol::unix::{RuntimeDir, SocketRole};
@@ -23,9 +23,9 @@ use super::wire::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::wire::{handoff_to_wire, wire_to_handoff};
+use super::{IDLE_BACKOFF_MAX, TICK, VERSION};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use super::{MAX_SNAPSHOT_BYTES, MIGRATE_SOCKET};
-use super::{TICK, VERSION};
+use super::{MAX_SNAPSHOT_BYTES, MIGRATE_SOCKET, NOTIFY_SOCKET};
 use crate::terminal::session::{ReadState, TerminalSession};
 use corvid_vt::input::{Kind, WriteFailure};
 
@@ -145,6 +145,46 @@ fn load_cold_seed_from_env(
     })
 }
 
+enum Wake {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Pty(std::io::Result<()>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Signal,
+    Timer,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn wait_pty_ready(
+    watcher: Option<&compio::runtime::fd::PollFd<std::os::fd::OwnedFd>>,
+) -> std::io::Result<()> {
+    match watcher {
+        Some(watcher) => watcher.read_ready().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn wait_sigchld(enabled: bool) {
+    if !enabled {
+        std::future::pending::<()>().await;
+        return;
+    }
+    if compio::signal::unix::signal(nix::libc::SIGCHLD)
+        .await
+        .is_err()
+    {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn wait_optional(delay: Option<Duration>) {
+    match delay {
+        Some(delay) if delay.is_zero() => {}
+        Some(delay) => host_sleep(delay).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 fn numeric_arg<T: std::str::FromStr>(args: &mut impl Iterator<Item = OsString>) -> Result<T> {
     args.next()
         .and_then(|arg| arg.to_str()?.parse().ok())
@@ -198,11 +238,12 @@ pub fn run_adopt_helper(mut args: impl Iterator<Item = OsString>) -> Result<()> 
         let instance = runtime.lock_instance()?;
         dir_guard.arm();
         let listener = crate::runtime::platform::bind(&instance, SocketRole::TerminalHost).await?;
+        let notify_listener = bind_notify_listener(&path)?;
         bootstrap.write_all(b"READY")?;
         bootstrap.flush()?;
         drop(bootstrap);
         let mut host = Host::from_adopted(&path, id, session);
-        let result = serve_unix_loop(&listener, &mut host).await;
+        let result = serve_unix_loop(&listener, &notify_listener, &mut host).await;
         dir_guard.set_armed(!host.retain && !host.commit_exit);
         result
     })
@@ -221,15 +262,30 @@ async fn serve(
     let instance = runtime.lock_instance()?;
     dir_guard.arm();
     let listener = crate::runtime::platform::bind(&instance, SocketRole::TerminalHost).await?;
+    let notify_listener = bind_notify_listener(path)?;
     let mut host = Host::new(path, id, command, size, cold_seed)?;
-    let result = serve_unix_loop(&listener, &mut host).await;
+    let result = serve_unix_loop(&listener, &notify_listener, &mut host).await;
     dir_guard.set_armed(!host.retain && !host.commit_exit);
     result
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn bind_notify_listener(host_dir: &Path) -> Result<compio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let sock_path = host_dir.join(NOTIFY_SOCKET);
+    let _ = std::fs::remove_file(&sock_path);
+    let std_listener = std::os::unix::net::UnixListener::bind(&sock_path)
+        .context("binding terminal host notify socket")?;
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+    std_listener.set_nonblocking(true)?;
+    Ok(compio::net::UnixListener::from_std(std_listener)?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn serve_unix_loop(
     listener: &crate::runtime::platform::Listener<'_>,
+    notify_listener: &compio::net::UnixListener,
     host: &mut Host,
 ) -> Result<()> {
     loop {
@@ -242,7 +298,7 @@ async fn serve_unix_loop(
                 }
             })
             .await?;
-        match host.attached(stream).await {
+        match host.attached(stream, notify_listener).await {
             Ok(true) => {}
             Ok(false) => break,
             Err(_) if host.retain => {}
@@ -291,6 +347,16 @@ struct Host {
     exit: Option<ExitStatus>,
     failure: Option<WriteFailure>,
     changed: bool,
+    last_budget_used: bool,
+    idle_backoff: Duration,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pty_watcher: Option<compio::runtime::fd::PollFd<std::os::fd::OwnedFd>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pty_watcher_failed: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    notify_peer: Option<std::os::unix::net::UnixStream>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    notify_armed: bool,
     retain: bool,
     migrating: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -309,14 +375,31 @@ impl Host {
         size: Viewport,
         cold_seed: Option<crate::sync::cold_snapshots::ColdSnapshotSeed>,
     ) -> Result<Self> {
+        let session = TerminalSession::start_with_cold_snapshot(command, size, cold_seed)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let pty_watcher = session
+            .try_clone_pty_fd()
+            .and_then(|fd| compio::runtime::fd::PollFd::new(fd).ok());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let pty_watcher_failed = pty_watcher.is_none() && session.pty_raw_fd().is_some();
         Ok(Self {
             id,
             host_dir: host_dir.to_path_buf(),
-            session: TerminalSession::start_with_cold_snapshot(command, size, cold_seed)?,
+            session,
             previous: None,
             exit: None,
             failure: None,
             changed: true,
+            last_budget_used: false,
+            idle_backoff: TICK,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            pty_watcher,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            pty_watcher_failed,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            notify_peer: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            notify_armed: false,
             retain: false,
             migrating: false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -330,6 +413,10 @@ impl Host {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn from_adopted(host_dir: &Path, id: Uuid, session: TerminalSession) -> Self {
+        let pty_watcher = session
+            .try_clone_pty_fd()
+            .and_then(|fd| compio::runtime::fd::PollFd::new(fd).ok());
+        let pty_watcher_failed = pty_watcher.is_none() && session.pty_raw_fd().is_some();
         Self {
             id,
             host_dir: host_dir.to_path_buf(),
@@ -338,6 +425,12 @@ impl Host {
             exit: None,
             failure: None,
             changed: true,
+            last_budget_used: false,
+            idle_backoff: TICK,
+            pty_watcher,
+            pty_watcher_failed,
+            notify_peer: None,
+            notify_armed: false,
             retain: false,
             migrating: false,
             migrate_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -347,8 +440,90 @@ impl Host {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn recreate_pty_watcher(&mut self) {
+        if self.exit.is_none() && self.pty_watcher.is_none() && !self.pty_watcher_failed {
+            self.pty_watcher = self
+                .session
+                .try_clone_pty_fd()
+                .and_then(|fd| compio::runtime::fd::PollFd::new(fd).ok());
+            self.pty_watcher_failed =
+                self.pty_watcher.is_none() && self.session.pty_raw_fd().is_some();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn has_worker_events(&mut self) -> bool {
+        self.exit.is_some()
+            || self.failure.is_some()
+            || (self.changed && !self.session.screen.is_render_held(Instant::now()))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn signal_notify(&mut self) {
+        use std::io::Write as _;
+
+        if self.notify_armed || !self.has_worker_events() {
+            return;
+        }
+        let Some(peer) = self.notify_peer.as_mut() else {
+            return;
+        };
+        match peer.write(b"!") {
+            Ok(1) => self.notify_armed = true,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                self.notify_armed = true;
+            }
+            Err(_) => {
+                self.notify_peer = None;
+            }
+        }
+    }
+
+    fn next_wake_delay(&mut self) -> Option<Duration> {
+        if self.last_budget_used {
+            return Some(Duration::ZERO);
+        }
+        if !self.session.input.is_idle() {
+            return Some(TICK);
+        }
+        let now = Instant::now();
+        let mut best: Option<Duration> = None;
+        let mut consider = |delay: Duration| {
+            best = Some(best.map_or(delay, |prev| prev.min(delay)));
+        };
+        if self.changed && self.session.screen.is_render_held(now) {
+            consider(Duration::from_millis(50));
+        }
+        if let Some(deadline) = self.session.screen.next_compression_deadline() {
+            consider(deadline.saturating_duration_since(now));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            if self.session.pty_is_adopted() && self.exit.is_none() {
+                consider(Duration::from_secs(2));
+            }
+            if self.pty_watcher.is_none() && self.pty_watcher_failed && self.exit.is_none() {
+                consider(self.idle_backoff);
+            }
+        }
+        #[cfg(windows)]
+        if self.exit.is_none() {
+            consider(self.idle_backoff);
+        }
+        best
+    }
+
+    fn note_idle_tick(&mut self, active: bool) {
+        if active {
+            self.idle_backoff = TICK;
+        } else {
+            self.idle_backoff = (self.idle_backoff.saturating_mul(2)).min(IDLE_BACKOFF_MAX);
+        }
+    }
+
     async fn wait<S>(&mut self, accept: impl Future<Output = Result<S>>) -> Result<S> {
-        let mut interval = interval(TICK);
         let deadline = if self.retain {
             None
         } else {
@@ -362,17 +537,52 @@ impl Host {
         };
         corvid_async::pin!(accept);
         loop {
-            corvid_async::select! {
-                result = &mut accept => return result,
-                _ = interval.tick() => {
+            let delay = self.next_wake_delay();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let outcome = {
+                let watch_pty = !self.migrating && self.exit.is_none();
+                let watch_sigchld = watch_pty && !self.session.pty_is_adopted();
+                let pty_watcher = watch_pty.then_some(self.pty_watcher.as_ref()).flatten();
+                corvid_async::select! {
+                    result = &mut accept => return result,
+                    ready = wait_pty_ready(pty_watcher) => Wake::Pty(ready),
+                    () = wait_sigchld(watch_sigchld) => Wake::Signal,
+                    () = wait_optional(delay) => Wake::Timer,
+                }
+            };
+            #[cfg(windows)]
+            let outcome = {
+                corvid_async::select! {
+                    result = &mut accept => return result,
+                    () = wait_optional(delay) => Wake::Timer,
+                }
+            };
+            match outcome {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                Wake::Pty(Err(_)) => {
+                    self.pty_watcher = None;
+                    self.pty_watcher_failed = true;
+                }
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                Wake::Pty(Ok(())) | Wake::Signal => {
                     self.advance()?;
-                    ensure!(self.exit.is_none(), "terminal exited during handoff");
+                }
+                Wake::Timer => {
+                    let prev_changed = self.changed;
+                    self.advance()?;
+                    self.note_idle_tick(self.changed && !prev_changed || self.last_budget_used);
                 }
             }
+            ensure!(self.exit.is_none(), "terminal exited during handoff");
         }
     }
 
-    async fn attached(&mut self, mut stream: crate::runtime::platform::Stream) -> Result<bool> {
+    async fn attached(
+        &mut self,
+        mut stream: crate::runtime::platform::Stream,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        notify_listener: &compio::net::UnixListener,
+    ) -> Result<bool> {
         let greeting: Request = host_timeout(COMMAND_TIMEOUT, read_message(&mut stream)).await??;
         if !(greeting.operation == Operation::Hello as i32
             && greeting.version == VERSION
@@ -388,6 +598,11 @@ impl Host {
         }
         self.previous = None;
         self.retain = false;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.notify_peer = None;
+            self.notify_armed = false;
+        }
         let mut response = self.response();
         response.version = VERSION;
         response.host_version = env!("CARGO_PKG_VERSION").to_owned();
@@ -403,19 +618,74 @@ impl Host {
             response.process_created = Some(process.created);
         }
         host_timeout(COMMAND_TIMEOUT, write_message(&mut stream, response)).await??;
-        let mut interval = interval(TICK);
         loop {
-            let request = {
+            let request: Result<Request> = {
                 let read = read_message(&mut stream);
                 corvid_async::pin!(read);
                 loop {
-                    corvid_async::select! {
-                        result = &mut read => break result,
-                        _ = interval.tick() => self.advance()?,
+                    let delay = self.next_wake_delay();
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let outcome = {
+                        let watch_pty = !self.migrating && self.exit.is_none();
+                        let watch_sigchld = watch_pty && !self.session.pty_is_adopted();
+                        let pty_watcher = watch_pty.then_some(self.pty_watcher.as_ref()).flatten();
+                        corvid_async::select! {
+                            result = &mut read => break result,
+                            accepted = notify_listener.accept() => {
+                                if let Ok((peer, _)) = accepted {
+                                    use std::os::fd::AsFd as _;
+                                    if let Ok(fd) = peer.as_fd().try_clone_to_owned() {
+                                        let std_peer = std::os::unix::net::UnixStream::from(fd);
+                                        if std_peer.set_nonblocking(true).is_ok() {
+                                            self.notify_peer = Some(std_peer);
+                                            self.notify_armed = false;
+                                            self.signal_notify();
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            ready = wait_pty_ready(pty_watcher) => Wake::Pty(ready),
+                            () = wait_sigchld(watch_sigchld) => Wake::Signal,
+                            () = wait_optional(delay) => Wake::Timer,
+                        }
+                    };
+                    #[cfg(windows)]
+                    let outcome = {
+                        corvid_async::select! {
+                            result = &mut read => break result,
+                            () = wait_optional(delay) => Wake::Timer,
+                        }
+                    };
+                    match outcome {
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        Wake::Pty(Err(_)) => {
+                            self.pty_watcher = None;
+                            self.pty_watcher_failed = true;
+                        }
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        Wake::Pty(Ok(())) | Wake::Signal => {
+                            self.advance()?;
+                            self.signal_notify();
+                        }
+                        Wake::Timer => {
+                            let prev_changed = self.changed;
+                            self.advance()?;
+                            self.note_idle_tick(
+                                (self.changed && !prev_changed) || self.last_budget_used,
+                            );
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            self.signal_notify();
+                        }
                     }
                 }
             };
             let Ok(request) = request else { break };
+            let should_flush = matches!(
+                Operation::try_from(request.operation),
+                Ok(Operation::Keys | Operation::Paste | Operation::Resize | Operation::SetColors)
+            );
+            self.idle_backoff = TICK;
             let response = self.handle(request);
             let should_exit = self.commit_exit;
             if !matches!(
@@ -425,6 +695,16 @@ impl Host {
             {
                 break;
             }
+            if should_flush && !self.migrating && self.exit.is_none() {
+                self.advance()?;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            self.signal_notify();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.notify_peer = None;
+            self.notify_armed = false;
         }
         if self.commit_exit {
             return Ok(false);
@@ -438,14 +718,27 @@ impl Host {
 
     fn advance(&mut self) -> Result<()> {
         if self.migrating {
+            self.last_budget_used = false;
             return Ok(());
         }
         if self.exit.is_none() {
             let (state, output) = self.session.read_output()?;
+            self.last_budget_used = matches!(state, ReadState::BudgetUsed);
             self.changed |= output;
+            if output {
+                self.idle_backoff = TICK;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if matches!(state, ReadState::Eof) {
+                self.pty_watcher = None;
+            }
             if !matches!(state, ReadState::BudgetUsed) {
                 self.exit = self.session.try_wait()?;
                 if self.exit.is_some() {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    {
+                        self.pty_watcher = None;
+                    }
                     self.session.screen.expire_program_status();
                 }
             }
@@ -457,6 +750,13 @@ impl Host {
                 } else {
                     self.session.flush_input().err()
                 };
+            }
+        } else {
+            self.last_budget_used = false;
+            self.session.screen.compress_idle(Instant::now());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                self.pty_watcher = None;
             }
         }
         Ok(())
@@ -494,6 +794,7 @@ impl Host {
         match Operation::try_from(request.operation)? {
             Operation::Hello => bail!("terminal host is already connected"),
             Operation::Poll => {
+                self.advance()?;
                 self.session
                     .screen
                     .configure_clipboard(request.clipboard_enabled, request.clipboard_reset);
@@ -524,6 +825,10 @@ impl Host {
                     response.changed = false;
                 } else {
                     response.changed = std::mem::take(&mut self.changed);
+                }
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    self.notify_armed = false;
                 }
                 if let Some(failure) = self.failure.take() {
                     response.failure = match failure.kind {
@@ -638,6 +943,10 @@ impl Host {
             }
             Operation::CancelRetain => self.retain = false,
             Operation::Stop => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    self.pty_watcher = None;
+                }
                 self.exit = self.session.stop();
                 *response = self.response();
             }
@@ -677,6 +986,7 @@ impl Host {
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     let _ = std::fs::remove_file(self.host_dir.join(MIGRATE_SOCKET));
                     self.migrating = false;
+                    self.recreate_pty_watcher();
                 }
             }
             Operation::ExportColdSnapshot => {
@@ -699,6 +1009,7 @@ impl Host {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn export_handoff(&mut self, token: &[u8]) -> Result<Vec<u8>> {
         self.migrating = true;
+        self.pty_watcher = None;
         let host_dir = self.host_dir.clone();
         let mut guard = MigratingGuard::new(&host_dir);
         match self.export_handoff_inner(token) {
@@ -708,6 +1019,7 @@ impl Host {
             }
             Err(error) => {
                 self.migrating = false;
+                self.recreate_pty_watcher();
                 Err(error)
             }
         }
@@ -1137,5 +1449,102 @@ mod tests {
             "history: {history}"
         );
         assert!(history.contains("HOST_AFTER_REBOOT"), "history: {history}");
+    }
+
+    #[test]
+    fn host_advertises_event_notify_and_signals_on_pty_output_and_exit() {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+        let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        let host_id = Uuid::new_v4();
+        let host_dir = super::super::directory(root.path(), host_id);
+        let dir_guard_path = host_dir.clone();
+        let root_path = root.path().to_path_buf();
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let runtime = compio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async move {
+                let runtime_dir = RuntimeDir::create(&dir_guard_path).unwrap();
+                let instance = runtime_dir.lock_instance().unwrap();
+                let listener = crate::runtime::platform::bind(&instance, SocketRole::TerminalHost)
+                    .await
+                    .unwrap();
+                let notify_listener = bind_notify_listener(&dir_guard_path).unwrap();
+                let mut cmd = CommandBuilder::new("/bin/sh");
+                cmd.args(["-c", "read line; echo GOT:$line; read line; exit 0"]);
+                let size = Viewport::new(40, 10).unwrap();
+                let mut host = Host::new(&dir_guard_path, host_id, cmd, size, None).unwrap();
+                let _ = ready_tx.send(());
+                let _ = serve_unix_loop(&listener, &notify_listener, &mut host).await;
+            });
+        });
+
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut client =
+            super::super::Client::connect_at(&root_path, host_id, host_id, true).unwrap();
+        assert!(client.supports_event_notify());
+        let notify_fd = client.notify_raw_fd().expect("notify_raw_fd");
+
+        // Drain initial startup notification (changed=true on Host::new).
+        let _ = client.poll(false, false).unwrap();
+        let _ = client.drain_notify();
+
+        let wait_notify = |fd: std::os::fd::RawFd, timeout: Duration| -> bool {
+            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            let mut fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+            let ms = PollTimeout::try_from(timeout).unwrap_or(PollTimeout::MAX);
+            matches!(poll(&mut fds, ms), Ok(count) if count > 0)
+        };
+
+        // Wait until shell is quiescent and verify idle host emits 0 notify bytes.
+        let settle = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < settle {
+            let _ = client.poll(false, false).unwrap();
+            let _ = client.drain_notify();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !wait_notify(notify_fd, Duration::from_millis(150)),
+            "idle host must not emit spurious notify bytes"
+        );
+
+        // Sending input triggers child output and wakes notify_raw_fd quickly.
+        let _ = client
+            .command(Operation::Keys, b"hello\n".to_vec())
+            .unwrap();
+        let start = Instant::now();
+        assert!(
+            wait_notify(notify_fd, Duration::from_secs(2)),
+            "PTY output must signal notify.sock"
+        );
+        assert!(start.elapsed() < Duration::from_millis(500));
+        let _ = client.drain_notify();
+
+        let poll_resp = client.poll(false, false).unwrap();
+        assert!(poll_resp.changed || poll_resp.exit_code.is_none());
+
+        // Clear any trailing bytes once output settles.
+        let _ = client.poll(false, false).unwrap();
+        let _ = client.drain_notify();
+
+        // Trigger child exit and confirm notify.sock wakes.
+        let _ = client.command(Operation::Keys, b"bye\n".to_vec()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_exit = false;
+        while Instant::now() < deadline {
+            if wait_notify(notify_fd, Duration::from_millis(200)) {
+                let _ = client.drain_notify();
+                let resp = client.poll(false, false).unwrap();
+                if resp.exit_code.is_some() {
+                    saw_exit = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_exit, "child exit must notify client via notify.sock");
+
+        drop(client);
+        server.join().unwrap();
     }
 }

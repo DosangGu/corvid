@@ -163,6 +163,7 @@ impl ExtensionServerHandle {
                         .try_send(ExtensionHostEvent::PluginDisconnected { plugin_id: id });
                 }
             }
+            inner.bump_events();
             (retire_txs, outbound, replies, retired_connected)
         };
         for (tx, cmd) in service_outbound {

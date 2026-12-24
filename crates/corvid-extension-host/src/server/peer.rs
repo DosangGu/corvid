@@ -450,6 +450,7 @@ pub(super) async fn serve_peer(
             let _ = inner
                 .events_tx
                 .try_send(ExtensionHostEvent::PluginDisconnected { plugin_id });
+            inner.bump_events();
             (outbound, replies)
         } else {
             (Vec::new(), Vec::new())

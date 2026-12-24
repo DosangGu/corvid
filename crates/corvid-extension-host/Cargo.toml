@@ -29,13 +29,14 @@ plugin-runtime = [
     "dep:corvid-async",
     "dep:corvid-hub",
     "dep:corvid-sandbox",
+    "dep:nix",
     "corvid-protocol/compio",
 ]
 
 [dependencies]
 anyhow.workspace = true
 async-channel = { workspace = true, optional = true }
-compio = { workspace = true, optional = true }
+compio = { workspace = true, features = ["signal"], optional = true }
 corvid-async = { workspace = true, optional = true }
 corvid-hub = { workspace = true, optional = true }
 corvid-protocol.workspace = true
@@ -51,6 +52,12 @@ tempfile.workspace = true
 url = { workspace = true, optional = true }
 uuid.workspace = true
 zip = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, features = ["inotify"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { workspace = true, features = ["event"], optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

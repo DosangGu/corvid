@@ -578,6 +578,39 @@ impl Lease {
         changed
     }
 
+    pub(super) fn next_deadline(&self, terminal_dirty: bool) -> Option<Instant> {
+        if !self.armed || self.frozen {
+            return None;
+        }
+        let mut best: Option<Instant> = None;
+        let mut consider = |deadline: Instant| {
+            best = Some(best.map_or(deadline, |prev| prev.min(deadline)));
+        };
+        if (terminal_dirty || self.navigation_dirty) && self.in_flight.is_none() {
+            consider(self.next_frame);
+        }
+        if self.keymap.kitty_graphics
+            && let Some(due) = self.next_animation_due
+        {
+            consider(due);
+        }
+        if let Some(started) = self.leader {
+            consider(started + LEADER_TIMEOUT);
+        }
+        if let Some(paste) = &self.paste {
+            consider(paste.deadline());
+        }
+        if let Some(notice) = &self.notice {
+            consider(notice.expires);
+        }
+        if !self.frozen
+            && let Some(flight) = &self.in_flight
+        {
+            consider(flight.sent + corvid_protocol::COMMAND_TIMEOUT);
+        }
+        best
+    }
+
     pub(super) fn render(&mut self, terminal: &mut Running, scope: &LaunchScope) -> Result<()> {
         let now = Instant::now();
         if !self.armed || self.frozen || self.in_flight.is_some() || now < self.next_frame {

@@ -60,6 +60,7 @@ pub(crate) struct Window {
     pub expanded: bool,
     pub error: Option<String>,
     background_start: bool,
+    visible: bool,
     applied: Option<Applied>,
 }
 
@@ -77,8 +78,13 @@ impl Window {
             expanded: false,
             error: None,
             background_start,
+            visible: false,
             applied: None,
         })
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
     }
 
     #[cfg(any(not(target_os = "macos"), test))]
@@ -136,6 +142,8 @@ impl Window {
         let result = native::hide(window);
         if let Err(error) = result {
             self.error = Some(error.to_string());
+        } else {
+            self.visible = false;
         }
     }
 
@@ -165,10 +173,12 @@ impl Window {
                 Err(error) => self.error = Some(error.to_string()),
             }
         }
-        if (opened || (first && (!self.background_start || self.pinned() || !tray)))
-            && let Err(error) = native::show(window, opened || !self.background_start, cx)
-        {
-            self.error = Some(error.to_string());
+        if opened || (first && (!self.background_start || self.pinned() || !tray)) {
+            if let Err(error) = native::show(window, opened || !self.background_start, cx) {
+                self.error = Some(error.to_string());
+            } else {
+                self.visible = true;
+            }
         }
         if first || opened {
             window.refresh();
@@ -199,6 +209,9 @@ impl Window {
             Ok(()) => {
                 self.applied = Some(state);
                 self.error = None;
+                if presentation.is_some() {
+                    self.visible = true;
+                }
             }
             Err(error) => self.error = Some(error.to_string()),
         }

@@ -9,8 +9,49 @@ GitHub Release titles.
 ## Branch and Git Worktree Workflow
 
 Follow [`AGENTS.md`](../../AGENTS.md#core-workflow-prs-and-scope) for single-PR
-worktree, CI follow-through, PR handoff, and cleanup rules. Use the workflows below
+worktree, CI follow-through, PR handoff, and cache-preservation rules. Use the workflows below
 for multi-PR features and on-demand patch releases.
+
+### Worktree Reuse and Local Build Caching
+
+- **Why reuse fixed-path worktrees**: Cargo shares external-crate hashes across
+  worktrees, but embeds the checkout path in workspace crate hashes and
+  `target/debug/incremental`. Creating and deleting a fresh worktree per task
+  forces repeated multi-GB cold rebuilds and heavy SSD writes.
+- **Fixed-path worktree slots**: Keep a small pool of fixed-path worktrees (for
+  example `../corvid-wt-1`, `../corvid-wt-2`), each with its own local
+  `target/`. For each new task, pick an idle clean slot (never one with
+  uncommitted changes or an active in-use branch), run `git fetch origin`, and
+  switch to a new branch (`git switch -c <branch> origin/main`, or the target
+  `feature/*` / `release/*` base). Reusing the same path keeps external
+  dependencies, unchanged workspace crates, `build.rs` outputs, and
+  `incremental/` warm.
+- **After task completion**: Remove only temporary scratch files (for example
+  logs or `target/platform-tests`) and prune merged local branches after
+  switching or detaching; leave the worktree and its `target/` directory intact.
+  When merging a PR whose branch is checked out in a reusable worktree, avoid
+  `gh pr merge --delete-branch` (it removes the linked worktree and its warm
+  `target/`); either omit `--delete-branch` (relying on GitHub's
+  `delete_branch_on_merge`) or detach the worktree first, then delete only the
+  merged local branch.
+- **Seeding a brand-new slot for parallel Rust builds**: When creating a new
+  slot that will run Rust builds, seed its `target/` from an idle warm checkout
+  (not mid-build) using copy-on-write cloning:
+  - macOS (APFS): `cp -ca ../corvid/target <new-worktree>/target` (uses
+    `clonefile(2)` and preserves timestamps), then optionally remove
+    `<new-worktree>/target/debug/incremental` (unused donor-path incremental
+    cache).
+  - Linux (Btrfs/XFS only): `cp -a --reflink=auto ../corvid/target <new-worktree>/target`.
+  - Skip seeding on non-CoW filesystems (such as ext4 or NTFS) and for
+    docs-only tasks that do not build Rust.
+- **Avoid a single shared `CARGO_TARGET_DIR`**: Stable Cargo takes a coarse
+  directory-wide `.cargo-lock` (blocking parallel builds and `rust-analyzer`),
+  and relocating `target/` outside the worktree breaks Corvid's dev
+  bundled-plugin discovery (`workspace_plugins_dir` in `corvid-extension-host`)
+  and `target/debug` test paths.
+- **Periodic disk reclamation**: When disk space actually needs trimming, prune
+  only stale unused artifacts (for example via `cargo-sweep`) instead of wiping
+  `target/` or deleting worktrees after every task.
 
 ### Feature Integration Branches (`feature/<name>`)
 
@@ -38,8 +79,10 @@ and CI triggers apply predictably.
    matching **Checks / Advisories** checks to completion, and merge using a
    **merge commit** so the squashed sub-PR commit history is preserved on
    `main`.
-7. Remove local task worktrees and artifacts once finished; GitHub deletes the
-   merged `feature/<name>` branch automatically via `delete_branch_on_merge`.
+7. Clean up only temporary scratch files and merged local branches once
+   finished, leaving reusable task worktrees and their `target/` caches intact;
+   GitHub deletes the merged `feature/<name>` branch automatically via
+   `delete_branch_on_merge`.
 
 `refs/heads/feature/**` is protected by the `feature-branches` repository
 ruleset, which blocks force-pushes, requires PRs with resolved review threads

@@ -124,6 +124,10 @@ mod unix {
             }
         }
 
+        pub(crate) fn next_deadline(&self) -> Instant {
+            self.next
+        }
+
         pub(crate) fn sample(&mut self, output: bool) -> Option<PathBuf> {
             let now = Instant::now();
             if output && now >= self.output_after {

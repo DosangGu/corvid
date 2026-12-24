@@ -252,12 +252,26 @@ pub(super) struct ServerInner {
     service_subscriptions: HashMap<String, Vec<ServiceSubscription>>,
     pub(super) pending_service_calls: HashMap<String, PendingServiceCall>,
     service_event_seq: u64,
+    events_version: corvid_async::watch::Sender<u64>,
     events_tx: async_channel::Sender<ExtensionHostEvent>,
+}
+
+impl ServerInner {
+    pub(super) fn bump_events(&self) {
+        self.events_version
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
 }
 
 #[derive(Clone)]
 pub struct ExtensionServerHandle {
     pub(super) inner: Arc<Mutex<ServerInner>>,
+}
+
+impl ExtensionServerHandle {
+    pub fn subscribe_events(&self) -> corvid_async::watch::Receiver<u64> {
+        self.inner.lock().unwrap().events_version.subscribe()
+    }
 }
 
 mod peer;
@@ -318,6 +332,7 @@ impl ExtensionServer {
                 .map_err(|fault| anyhow::anyhow!("{}", fault.message))?,
         );
         let (events_tx, events_rx) = async_channel::bounded(EVENT_QUEUE_LIMIT);
+        let (events_version, _) = corvid_async::watch::channel(0u64);
         let handle = ExtensionServerHandle {
             inner: Arc::new(Mutex::new(ServerInner {
                 host_id,
@@ -337,6 +352,7 @@ impl ExtensionServer {
                 service_subscriptions: HashMap::new(),
                 pending_service_calls: HashMap::new(),
                 service_event_seq: 0,
+                events_version,
                 events_tx,
             })),
         };

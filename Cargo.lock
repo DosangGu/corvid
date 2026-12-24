@@ -1417,6 +1417,7 @@ dependencies = [
  "corvid-sandbox",
  "flate2",
  "hex",
+ "nix 0.32.0",
  "semver",
  "serde",
  "serde_json",

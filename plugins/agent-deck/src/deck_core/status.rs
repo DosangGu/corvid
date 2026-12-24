@@ -135,6 +135,16 @@ pub fn observation_age_from(observed_unix_ms: u64, now_unix_ms: u64) -> Option<S
     Some(format!("{}{unit}", seconds / scale))
 }
 
+pub fn observation_age_next_refresh(observed_unix_ms: u64, now_unix_ms: u64) -> Option<Duration> {
+    let elapsed_ms = now_unix_ms.checked_sub(observed_unix_ms)?;
+    let scale_ms = [86_400_000, 3_600_000, 60_000]
+        .into_iter()
+        .find(|&scale| elapsed_ms >= scale)
+        .unwrap_or(1_000);
+    let remainder = elapsed_ms % scale_ms;
+    Some(Duration::from_millis(scale_ms - remainder))
+}
+
 pub fn connection_text(display: &Display) -> Option<&'static str> {
     Some(match display.link {
         Link::Connecting => "Connecting to agents…",
@@ -425,5 +435,34 @@ mod tests {
         assert_eq!(observation_age_from(0, 3_600_000), Some("1h".into()));
         assert_eq!(observation_age_from(0, 86_400_000), Some("1d".into()));
         assert_eq!(observation_age_from(2_000, 1_000), None);
+    }
+
+    #[test]
+    fn observation_age_next_refresh_aligns_to_unit_boundaries() {
+        assert_eq!(
+            observation_age_next_refresh(10_000, 10_000),
+            Some(Duration::from_millis(1_000))
+        );
+        assert_eq!(
+            observation_age_next_refresh(10_000, 10_350),
+            Some(Duration::from_millis(650))
+        );
+        assert_eq!(
+            observation_age_next_refresh(0, 60_000),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            observation_age_next_refresh(0, 75_000),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            observation_age_next_refresh(0, 3_600_000),
+            Some(Duration::from_secs(3_600))
+        );
+        assert_eq!(
+            observation_age_next_refresh(0, 86_400_000),
+            Some(Duration::from_secs(86_400))
+        );
+        assert_eq!(observation_age_next_refresh(2_000, 1_000), None);
     }
 }
