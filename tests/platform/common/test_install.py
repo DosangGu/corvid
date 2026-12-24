@@ -11,10 +11,15 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 import tomllib
 import zipfile
+
+COMMON_DIR = Path(__file__).resolve().parent
+if str(COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(COMMON_DIR))
+
+from harness import fixture_directory, stop_process_tree
 
 ROOT = Path(__file__).resolve().parents[3]
 WINDOWS = os.name == "nt"
@@ -120,8 +125,7 @@ def main():
     payload = "Corvid.app/Contents/MacOS" if MACOS and args.product == "desktop" else ""
     name = f"corvid-{args.product}-{version}-{target}.{'zip' if WINDOWS else 'tar.gz'}"
     # Unix runtime validation deliberately rejects world-writable ancestors such as /tmp.
-    with tempfile.TemporaryDirectory(prefix=".corvid-install-test-", dir=None if WINDOWS else Path.home()) as temporary:
-        temporary = Path(temporary)
+    with fixture_directory(None if WINDOWS else Path.home(), prefix=".corvid-install-test-") as temporary:
         assets = temporary / "assets"
         assets.mkdir()
         archive = assets / name
@@ -198,8 +202,7 @@ def main():
             assert daemon.poll() is None, "Installer must not restart a running daemon"
             run([installed, "--runtime-dir", runtime, "control", "ping"])
         finally:
-            daemon.terminate()
-            daemon.communicate(timeout=15)
+            stop_process_tree(daemon, timeout=15, drain=True)
         print(f"PASS {args.product}: fresh install, version switch, reinstall, concurrent lock, corrupt download, running daemon")
 
 
