@@ -155,8 +155,9 @@ def running(command, env, root, log, *, children=False):
             terminate_process_tree(process.pid, process=process, timeout=10.0)
         elif process.poll() is None:
             if children and os.name == "nt":
-                subprocess.run(["taskkill.exe", "/t", "/f", "/pid", str(process.pid)],
-                               capture_output=True, timeout=10)
+                from harness import kill_windows_process_tree
+
+                kill_windows_process_tree(process.pid, timeout=10)
             if process.poll() is None:
                 process.terminate()
             try:
@@ -309,7 +310,7 @@ def run_direct_case(root, artifacts, paths, ui):
 
 
 def run_deck_case(case, root, artifacts, paths, ui):
-    from harness import AGENT_DECK_TESTS, isolated_env
+    from harness import AGENT_DECK_TESTS, isolated_env, kill_windows_process_tree
     import sys
 
     cli, desktop, _ = paths
@@ -349,12 +350,7 @@ def run_deck_case(case, root, artifacts, paths, ui):
                         deck = open_deck_from_desktop(ui, app, window)
                         deck_window = deck
                         deck_pid = ui.window_pid(deck)
-                        processes.callback(
-                            subprocess.run,
-                            ["taskkill.exe", "/t", "/f", "/pid", str(deck_pid)],
-                            capture_output=True,
-                            timeout=10,
-                        )
+                        processes.callback(kill_windows_process_tree, deck_pid, timeout=10)
                         verify_focus(ui, app, window, deck, root,
                                      cli=cli, env=env, names=names)
                         with competing_desktop(ui, cli, desktop, root / "other", env, log) as other:
