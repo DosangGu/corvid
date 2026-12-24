@@ -12,6 +12,7 @@ mod session;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod shell_env;
 mod ui;
+mod wakeup;
 mod worker;
 
 pub(crate) use handle::{Action, AttachSpec, Event, Render, TerminalHandle, worker_phase_name};

@@ -27,9 +27,12 @@ use super::ui::keys::{InputMode, KeyCommand};
 use super::ui::navigation::Overlay;
 use super::ui::paste::Paste;
 use super::ui::status::TuiViewport;
+use super::wakeup::WorkerWakeup;
 use corvid_vt::input::{Kind, WriteFailure};
 
 const TICK: Duration = Duration::from_millis(8);
+const IDLE_BACKOFF_MAX_LEASED: Duration = Duration::from_millis(32);
+const IDLE_BACKOFF_MAX_UNLEASED: Duration = Duration::from_millis(125);
 pub(super) const MAX_ANSI: usize = RENDER_LIMIT - 16 * 1024 - 5;
 
 pub(super) const PHASE_INIT: u8 = 0;
@@ -63,10 +66,12 @@ pub(super) fn phase_name(code: u8) -> &'static str {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) fn run_worker(
     scope: LaunchScope,
     recovery: Option<(RetainedTerminal, oneshot::Sender<Result<()>>)>,
     receiver: mpsc::Receiver<Command>,
+    wakeup: Arc<WorkerWakeup>,
     live: Arc<AtomicBool>,
     viewing: Arc<AtomicBool>,
     screen_version: watch::Sender<u64>,
@@ -76,6 +81,9 @@ pub(super) fn run_worker(
         scope,
         terminal: None,
         lease: None,
+        wakeup,
+        needs_poll: true,
+        idle_backoff: TICK,
         live,
         viewing,
         screen_version,
@@ -111,6 +119,9 @@ struct Worker {
     scope: LaunchScope,
     terminal: Option<Running>,
     lease: Option<Lease>,
+    wakeup: Arc<WorkerWakeup>,
+    needs_poll: bool,
+    idle_backoff: Duration,
     live: Arc<AtomicBool>,
     viewing: Arc<AtomicBool>,
     screen_version: watch::Sender<u64>,
@@ -132,27 +143,189 @@ impl Worker {
                 };
                 self.handle(command);
             }
+            let mut saw_command = false;
             for _ in 0..COMMAND_CAPACITY {
                 match commands.try_recv() {
-                    Ok(command) => self.handle(command),
+                    Ok(command) => {
+                        saw_command = true;
+                        self.handle(command);
+                    }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Closed) => return,
                 }
             }
+            if saw_command {
+                self.idle_backoff = TICK;
+            }
             let mode = self.input_mode();
-            self.advance();
+            if self.needs_poll {
+                self.needs_poll = false;
+                let had_output = self.advance();
+                if saw_command || had_output {
+                    self.idle_backoff = TICK;
+                } else {
+                    let cap = if self.lease.is_some() {
+                        IDLE_BACKOFF_MAX_LEASED
+                    } else {
+                        IDLE_BACKOFF_MAX_UNLEASED
+                    };
+                    self.idle_backoff = (self.idle_backoff.saturating_mul(2)).min(cap);
+                }
+            } else {
+                self.advance_timers_only();
+            }
             self.publish_mode_change(mode);
-            if self.terminal.is_some() {
+            if self.terminal.is_some() && commands.is_empty() {
+                let (extra_fd, timeout) = self.next_wait();
                 self.set_phase(PHASE_TICK_SLEEP);
-                std::thread::sleep(TICK);
+                let outcome = self.wakeup.wait(extra_fd, timeout);
+                if outcome.fd_ready {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if let Some(terminal) = self.terminal.as_mut() {
+                        terminal.session.drain_event();
+                    }
+                    self.needs_poll = true;
+                    self.idle_backoff = TICK;
+                } else if outcome.command {
+                    self.idle_backoff = TICK;
+                } else if extra_fd.is_none()
+                    || self.terminal.as_mut().is_some_and(|terminal| {
+                        terminal.session.has_pending_local_input()
+                            || terminal.session.local_render_held()
+                    })
+                {
+                    self.needs_poll = true;
+                }
             }
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn next_wait(&mut self) -> (Option<std::os::fd::RawFd>, Option<Duration>) {
+        let Some(terminal) = self.terminal.as_ref() else {
+            return (None, None);
+        };
+        let extra_fd = if terminal.exit.is_none() {
+            terminal.session.event_raw_fd()
+        } else {
+            None
+        };
+        let timeout = self.next_wait_timeout(extra_fd.is_some());
+        (extra_fd, timeout)
+    }
+
+    #[cfg(windows)]
+    fn next_wait(&mut self) -> (Option<()>, Option<Duration>) {
+        if self.terminal.is_none() {
+            return (None, None);
+        }
+        let timeout = self.next_wait_timeout(false);
+        (None, timeout)
+    }
+
+    fn next_wait_timeout(&mut self, terminal_has_event_fd: bool) -> Option<Duration> {
+        if self.needs_poll {
+            return Some(Duration::ZERO);
+        }
+        let terminal = self.terminal.as_mut()?;
+        if terminal.session.has_pending_local_input() {
+            return Some(TICK);
+        }
+        let now = Instant::now();
+        let mut best: Option<Duration> = None;
+        let mut consider_deadline = |deadline: Instant| {
+            let delay = deadline.saturating_duration_since(now);
+            best = Some(best.map_or(delay, |prev| prev.min(delay)));
+        };
+        if let Some(lease) = self.lease.as_ref()
+            && let Some(deadline) = lease.next_deadline(terminal.dirty)
+        {
+            consider_deadline(deadline);
+        }
+        if let Some(deadline) = terminal.session.next_local_compression_deadline() {
+            consider_deadline(deadline);
+        }
+        if terminal.session.local_render_held() {
+            consider_deadline(now + Duration::from_millis(50));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if terminal.exit.is_none()
+            && let Some(deadline) = terminal.process.next_probe_deadline()
+        {
+            consider_deadline(deadline);
+        }
+        if terminal.has_program_resume_records {
+            consider_deadline(terminal.last_resume_sweep + Duration::from_secs(1));
+        }
+        if !terminal_has_event_fd && terminal.exit.is_none() {
+            let fallback = self.idle_backoff;
+            best = Some(best.map_or(fallback, |prev| prev.min(fallback)));
+        }
+        best
+    }
+
+    fn advance_timers_only(&mut self) {
+        self.revoke_if_disconnected();
+        let Some(terminal) = &mut self.terminal else {
+            return;
+        };
+        terminal.session.compress_local_if_idle();
+        let mut obs = RegistryObservation::default();
+        if terminal.has_program_resume_records
+            && terminal.last_resume_sweep.elapsed() >= Duration::from_secs(1)
+        {
+            terminal.last_resume_sweep = Instant::now();
+            obs.sweep_program_resumes = true;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if terminal.exit.is_none()
+            && let Some(cwd) = terminal.process.sample(false)
+        {
+            obs.cwd = Some(cwd);
+        }
+        if !obs.is_empty() {
+            let id = terminal.id;
+            terminal.registry.defer(move |registry| {
+                registry.record_terminal_observation(id, obs);
+            });
+        }
+        let exited = terminal.is_held_exit();
+        if let Some(lease) = &mut self.lease
+            && lease.expire_input(&mut terminal.session, exited).is_err()
+        {
+            self.fail(overloaded(), false);
+            return;
+        }
+        let lease_result = if let Some(lease) = &mut self.lease {
+            self.phase.store(PHASE_ADVANCE_RENDER, Ordering::Relaxed);
+            lease.render(terminal, &self.scope)
+        } else {
+            Ok(())
+        };
+        if lease_result.is_err() {
+            self.revoke();
+        }
+        self.finish_exited();
     }
 
     fn handle(&mut self, command: Command) {
         self.set_phase(PHASE_HANDLE_COMMAND);
         self.revoke_if_disconnected();
         let mode = self.input_mode();
+        match &command {
+            Command::Restore(..)
+            | Command::Attach(..)
+            | Command::Transfer(..)
+            | Command::Thaw(..)
+            | Command::Activate(..)
+            | Command::Resume(..)
+            | Command::SetColors(..)
+            | Command::Restart(..)
+            | Command::Action { .. } => {
+                self.needs_poll = true;
+            }
+            _ => {}
+        }
         match command {
             Command::Restore(launch, reply) => {
                 if !reply.is_closed() {
@@ -1183,26 +1356,28 @@ impl Worker {
         Ok(())
     }
 
-    fn advance(&mut self) {
+    fn advance(&mut self) -> bool {
         self.revoke_if_disconnected();
         let Some(terminal) = &mut self.terminal else {
-            return;
+            return false;
         };
         let was_exited = terminal.exit.is_some();
         let clipboard_route = self.lease.as_ref().and_then(Lease::clipboard_route);
         let notifications_route = self.lease.as_ref().and_then(Lease::notifications_route);
         self.phase.store(PHASE_ADVANCE_POLL, Ordering::Relaxed);
+        let result = terminal.advance(clipboard_route);
+        self.phase.store(PHASE_HANDLE_COMMAND, Ordering::Relaxed);
         let AdvanceResult {
             failure,
             clipboard,
             notifications,
             dnd_requests,
             output,
-        } = match terminal.advance(clipboard_route) {
+        } = match result {
             Ok(result) => result,
             Err(_) => {
                 self.fail(terminal_fault(), true);
-                return;
+                return false;
             }
         };
         if output {
@@ -1220,7 +1395,7 @@ impl Worker {
             if let Some(failure) = failure {
                 self.write_failed(failure);
                 self.finish_exited();
-                return;
+                return false;
             }
         } else if terminal.is_held_exit() {
             if !was_exited {
@@ -1240,14 +1415,14 @@ impl Worker {
             }
         } else if let Some(error) = failure {
             self.write_failed(error);
-            return;
+            return false;
         }
         let exited = terminal.is_held_exit();
         if let Some(lease) = &mut self.lease
             && lease.expire_input(&mut terminal.session, exited).is_err()
         {
             self.fail(overloaded(), false);
-            return;
+            return false;
         }
         if let Some(text) = clipboard
             && let Some(lease) = &self.lease
@@ -1307,6 +1482,7 @@ impl Worker {
             self.revoke();
         }
         self.finish_exited();
+        output
     }
 
     fn write_failed(&mut self, error: WriteFailure) {
@@ -1411,6 +1587,7 @@ pub(super) struct Running {
     reported_user_vars: Vec<corvid_protocol::wire::UserVar>,
     clipboard_route: Option<InputRoute>,
     last_resume_sweep: Instant,
+    has_program_resume_records: bool,
     pub(super) exit: Option<ExitStatus>,
     notified_client: Option<Uuid>,
     stopped: bool,
@@ -1516,6 +1693,7 @@ impl Running {
             reported_user_vars: Vec::new(),
             clipboard_route: None,
             last_resume_sweep: Instant::now(),
+            has_program_resume_records: false,
             exit: None,
             notified_client: None,
             stopped: false,
@@ -1597,6 +1775,7 @@ impl Running {
             reported_user_vars: Vec::new(),
             clipboard_route: None,
             last_resume_sweep: Instant::now(),
+            has_program_resume_records: false,
             exit: None,
             notified_client: None,
             stopped: false,
@@ -1642,9 +1821,12 @@ impl Running {
             obs.user_vars = Some(self.reported_user_vars.clone());
         }
         if !tick.program_resume_events.is_empty() {
+            self.has_program_resume_records = true;
             obs.program_resume_events = tick.program_resume_events;
         }
-        if self.last_resume_sweep.elapsed() >= Duration::from_secs(1) {
+        if self.has_program_resume_records
+            && self.last_resume_sweep.elapsed() >= Duration::from_secs(1)
+        {
             self.last_resume_sweep = Instant::now();
             obs.sweep_program_resumes = true;
         }
