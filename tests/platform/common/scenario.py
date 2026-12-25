@@ -207,8 +207,13 @@ def competing_desktop(ui, cli, desktop, root, env, log):
         yield other
 
 
-def open_deck_from_desktop(ui, app, window):
-    if deck := ui.deck_window():
+def open_deck_from_desktop(ui, app, window, *, deck_executable=None):
+    def find_deck():
+        if deck_executable is not None and os.name != "nt":
+            return ui.deck_window(executable=deck_executable)
+        return ui.deck_window()
+
+    if deck := find_deck():
         return deck
     for _ in range(8):
         if app.poll() is not None:
@@ -217,7 +222,7 @@ def open_deck_from_desktop(ui, app, window):
         for _ in range(40):
             if app.poll() is not None:
                 raise AssertionError(f"Desktop exited with status {app.returncode}")
-            if deck := ui.deck_window():
+            if deck := find_deck():
                 return deck
             time.sleep(0.1)
         ui.keys(window, "escape")
@@ -229,7 +234,7 @@ def open_deck_from_desktop(ui, app, window):
 def run_case(case, root, artifacts, paths, ui, verify_paste):
     from harness import isolated_env
 
-    cli, desktop, _ = paths
+    cli, desktop, deck_bin = paths
     artifacts.mkdir(parents=True, exist_ok=True)
     state = root / "c"
     env = isolated_env(root, include_runtime=True)
@@ -313,7 +318,7 @@ def run_deck_case(case, root, artifacts, paths, ui):
     from harness import AGENT_DECK_TESTS, isolated_env, kill_windows_process_tree
     import sys
 
-    cli, desktop, _ = paths
+    cli, desktop, deck_bin = paths
     artifacts.mkdir(parents=True, exist_ok=True)
     state = root / "c"
     env = isolated_env(root, include_runtime=True)
@@ -357,7 +362,7 @@ def run_deck_case(case, root, artifacts, paths, ui):
                             verify_focus(ui, app, window, deck, root,
                                          cli=cli, env=env, names=names, other=other)
                     else:
-                        deck_pid = int(open_deck_from_desktop(ui, app, window)[0])
+                        deck_pid = int(open_deck_from_desktop(ui, app, window, deck_executable=deck_bin)[0])
                         processes.callback(terminate_process_tree, deck_pid)
                         verify_focus(ui, app, window, deck_pid, root,
                                      cli=cli, env=env, names=names)
@@ -366,7 +371,7 @@ def run_deck_case(case, root, artifacts, paths, ui):
                                          cli=cli, env=env, names=names, other=other)
                 elif case == "deck-window":
                     shortcuts = ui.agent_deck_shortcuts() if os.name == "nt" else None
-                    window = open_deck_from_desktop(ui, app, window)
+                    window = open_deck_from_desktop(ui, app, window, deck_executable=deck_bin)
                     if os.name != "nt":
                         processes.callback(terminate_process_tree, int(window[0]))
                     if os.name == "nt":

@@ -223,6 +223,13 @@ impl InputHandler for TerminalInput {
     ) -> Option<usize> {
         None
     }
+
+    fn prefers_ime_for_printable_keys(&mut self, _window: &mut Window, cx: &mut App) -> bool {
+        self.view.upgrade().is_none_or(|view| {
+            let view = view.read(cx);
+            !view.leader_active && !view.explicit_history_browse()
+        })
+    }
 }
 
 fn utf16_slice(text: &str, range: Range<usize>) -> (Range<usize>, String) {

@@ -20,13 +20,16 @@ if command == "frontmost" {
     exit(0)
 }
 
-func isDeckWindow(_ window: [String: Any], pid: Int) -> Bool {
+func isDeckWindow(_ window: [String: Any], pid: Int, expectedExecutable: String?) -> Bool {
+    guard let app = NSRunningApplication(processIdentifier: pid_t(pid)) else {
+        return false
+    }
+    if let expectedExecutable {
+        return app.executableURL?.resolvingSymlinksInPath().path == expectedExecutable
+    }
     if let ownerName = window[kCGWindowOwnerName as String] as? String,
        ownerName == "Corvid Agent Deck" || ownerName == "corvid-agent-deck" {
         return true
-    }
-    guard let app = NSRunningApplication(processIdentifier: pid_t(pid)) else {
-        return false
     }
     return app.executableURL?.lastPathComponent == "corvid-agent-deck"
         || app.localizedName == "Corvid Agent Deck"
@@ -34,9 +37,12 @@ func isDeckWindow(_ window: [String: Any], pid: Int) -> Bool {
 }
 
 if command == "deck-window" {
+    let expectedExecutable = arguments.count > 2
+        ? URL(fileURLWithPath: arguments[2]).resolvingSymlinksInPath().path
+        : nil
     for window in visibleWindows() {
         guard let pid = window[kCGWindowOwnerPID as String] as? Int,
-              isDeckWindow(window, pid: pid),
+              isDeckWindow(window, pid: pid, expectedExecutable: expectedExecutable),
               let layer = window[kCGWindowLayer as String] as? Int,
               layer == 0 || layer == NSWindow.Level.popUpMenu.rawValue else {
             continue

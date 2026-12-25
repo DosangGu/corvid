@@ -65,8 +65,11 @@ class Desktop:
         output = subprocess.check_output([self.helper, "window-titles", str(pid)], text=True, timeout=5)
         return [line for line in output.splitlines() if line]
 
-    def deck_window(self):
-        output = subprocess.check_output([self.helper, "deck-window"], text=True, timeout=5).strip()
+    def deck_window(self, executable=None):
+        cmd = [self.helper, "deck-window"]
+        if executable is not None:
+            cmd.append(str(Path(executable).resolve()))
+        output = subprocess.check_output(cmd, text=True, timeout=5).strip()
         if output:
             pid, _, number = output.partition(" ")
             return pid, number

@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Darwin
 import Foundation
 
@@ -54,7 +55,7 @@ func reloadDock() throws {
 
 func applications() -> [NSRunningApplication] {
     NSRunningApplication.runningApplications(withBundleIdentifier: identifier).filter {
-        !$0.isTerminated && $0.bundleURL?.resolvingSymlinksInPath().path == app.path
+        !isProcessGone($0) && $0.bundleURL?.resolvingSymlinksInPath().path == app.path
     }
 }
 
@@ -112,7 +113,71 @@ func quit(_ apps: [NSRunningApplication], observing: () -> Void = {}) {
     }
 }
 
+func axAttribute(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+    return err == .success ? value : nil
+}
+
+func axString(_ element: AXUIElement, _ attribute: String) -> String {
+    guard let value = axAttribute(element, attribute) as? String else { return "" }
+    return value
+        .replacingOccurrences(of: "\t", with: " ")
+        .replacingOccurrences(of: "\r", with: " ")
+        .replacingOccurrences(of: "\n", with: " ")
+}
+
+func axURL(_ element: AXUIElement) -> URL? {
+    axAttribute(element, kAXURLAttribute) as? URL
+}
+
+func dockAccessibilityItems() -> [AXUIElement]? {
+    guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
+        return nil
+    }
+    let dockElement = AXUIElementCreateApplication(dock.processIdentifier)
+    guard let children = axAttribute(dockElement, kAXChildrenAttribute) as? [AXUIElement] else {
+        return nil
+    }
+    var items: [AXUIElement] = []
+    for child in children {
+        if let subitems = axAttribute(child, kAXChildrenAttribute) as? [AXUIElement] {
+            items.append(contentsOf: subitems)
+        }
+    }
+    return items.isEmpty ? nil : items
+}
+
 switch args[1] {
+case "dock-items":
+    guard let items = dockAccessibilityItems() else {
+        print("waiting for Dock")
+        break
+    }
+    for item in items {
+        let title = axString(item, kAXTitleAttribute)
+        let urlString = axURL(item)?.absoluteString ?? ""
+        let subrole = axString(item, kAXSubroleAttribute)
+        let description = axString(item, kAXDescriptionAttribute)
+        print("\(title)\t\(urlString)\t\(subrole)\t\(description)")
+    }
+case "press-tile":
+    guard let items = dockAccessibilityItems() else {
+        print("missing")
+        break
+    }
+    let prefix = app.path.hasSuffix("/") ? app.path : app.path + "/"
+    var pressed = false
+    for item in items {
+        guard let itemPath = axURL(item)?.resolvingSymlinksInPath().path else { continue }
+        if itemPath == app.path || itemPath.hasPrefix(prefix) {
+            if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+                pressed = true
+                break
+            }
+        }
+    }
+    print(pressed ? "pressed" : "missing")
 case "save-bookmark":
     try app.bookmarkData().write(to: bookmark)
 case "resolve-bookmark":
@@ -149,7 +214,7 @@ case "resolve":
     }
 case "inspect":
     let running = NSRunningApplication.runningApplications(withBundleIdentifier: identifier).filter {
-        !$0.isTerminated
+        !isProcessGone($0)
     }
     print("Running \(identifier) applications: \(describe(running))")
     for tile in tiles() {
@@ -223,11 +288,12 @@ case "quit":
 case "remove":
     let guid = Int(args[4])!
     quit(applications())
-    if !applications().isEmpty {
-        fail("The Dock fixture is still running: \(describe(applications()))")
-    }
     writeTiles(tiles().filter { ($0["GUID"] as? Int) != guid })
     try reloadDock()
+    let remaining = applications()
+    if !remaining.isEmpty {
+        fail("The Dock fixture is still running: \(describe(remaining))")
+    }
 default:
     fail("Unknown Dock fixture operation: \(args[1])")
 }
