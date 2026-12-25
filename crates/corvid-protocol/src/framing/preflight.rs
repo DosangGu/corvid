@@ -3,9 +3,33 @@ use std::collections::BTreeMap;
 use prost::encoding::{WireType, decode_key, decode_varint};
 
 use crate::framing::FrameError;
+use crate::history::{
+    HISTORY_COMMAND_BYTES, HISTORY_HYPERLINK_BASE_BYTES, HISTORY_LINE_BASE_BYTES,
+    HISTORY_MARK_BASE_BYTES, HISTORY_STYLE_BASE_BYTES, HISTORY_WRAPPED_ROW_BYTES,
+};
+use crate::{TERMINAL_HISTORY_MAX_BYTES, TERMINAL_HISTORY_MAX_ROWS};
 
 const MAX_DEPTH: usize = 32;
 pub(crate) const MAX_REPEATED_FIELDS: usize = 1024;
+pub(crate) const TERMINAL_HISTORY_MAX_REPEATED_FIELDS: usize = {
+    let row_pair_bytes = HISTORY_LINE_BASE_BYTES + HISTORY_WRAPPED_ROW_BYTES;
+    let by_budget = TERMINAL_HISTORY_MAX_BYTES / row_pair_bytes;
+    let max_row_pairs = if by_budget < TERMINAL_HISTORY_MAX_ROWS {
+        by_budget
+    } else {
+        TERMINAL_HISTORY_MAX_ROWS
+    };
+    let remaining_bytes = TERMINAL_HISTORY_MAX_BYTES - max_row_pairs * row_pair_bytes;
+    max_row_pairs * 2 + remaining_bytes / HISTORY_STYLE_BASE_BYTES
+};
+
+const _: () = {
+    assert!(HISTORY_STYLE_BASE_BYTES <= HISTORY_COMMAND_BYTES);
+    assert!(HISTORY_STYLE_BASE_BYTES <= HISTORY_HYPERLINK_BASE_BYTES);
+    assert!(HISTORY_STYLE_BASE_BYTES <= HISTORY_MARK_BASE_BYTES);
+    assert!(HISTORY_LINE_BASE_BYTES + HISTORY_WRAPPED_ROW_BYTES < HISTORY_STYLE_BASE_BYTES);
+    assert!(TERMINAL_HISTORY_MAX_REPEATED_FIELDS >= MAX_REPEATED_FIELDS);
+};
 
 struct Field {
     tag: u32,
@@ -21,6 +45,14 @@ struct MessageBudget {
 }
 
 include!(concat!(env!("OUT_DIR"), "/wire_preflight.rs"));
+
+fn max_repeated_fields(shape: usize) -> usize {
+    if shape == TERMINAL_HISTORY {
+        TERMINAL_HISTORY_MAX_REPEATED_FIELDS
+    } else {
+        MAX_REPEATED_FIELDS
+    }
+}
 
 pub(crate) fn envelope(bytes: &[u8]) -> Result<(), FrameError> {
     validate(bytes, ENVELOPE, 1, &mut MessageBudget::default())
@@ -39,12 +71,13 @@ fn validate(
     if depth > MAX_DEPTH {
         return Err(FrameError::NestingLimit);
     }
+    let limit = max_repeated_fields(shape);
 
     while !bytes.is_empty() {
         let (tag, wire_type) = decode_key(&mut bytes)?;
         let field = SHAPES[shape].iter().find(|field| field.tag == tag);
         if field.is_some_and(|field| field.repeated) && wire_type != WireType::LengthDelimited {
-            count_element(&mut budget.repeated)?;
+            count_element(&mut budget.repeated, limit)?;
         }
 
         match wire_type {
@@ -74,9 +107,9 @@ fn validate(
                     validate(value, child, depth + 1, child_budget)?;
                 }
                 if field.is_some_and(|field| field.packed_varints) {
-                    count_packed_varints(value, &mut budget.repeated)?;
+                    count_packed_varints(value, &mut budget.repeated, limit)?;
                 } else if field.is_some_and(|field| field.repeated) {
-                    count_element(&mut budget.repeated)?;
+                    count_element(&mut budget.repeated, limit)?;
                 }
             }
             // This proto3 contract has no deprecated groups, including in unknown fields.
@@ -86,17 +119,21 @@ fn validate(
     Ok(())
 }
 
-fn count_packed_varints(mut bytes: &[u8], repeated: &mut usize) -> Result<(), FrameError> {
+fn count_packed_varints(
+    mut bytes: &[u8],
+    repeated: &mut usize,
+    limit: usize,
+) -> Result<(), FrameError> {
     while !bytes.is_empty() {
         decode_varint(&mut bytes)?;
-        count_element(repeated)?;
+        count_element(repeated, limit)?;
     }
     Ok(())
 }
 
-fn count_element(repeated: &mut usize) -> Result<(), FrameError> {
+fn count_element(repeated: &mut usize, limit: usize) -> Result<(), FrameError> {
     *repeated += 1;
-    if *repeated > MAX_REPEATED_FIELDS {
+    if *repeated > limit {
         return Err(FrameError::CollectionLimit);
     }
     Ok(())
@@ -108,4 +145,95 @@ fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Result<&'a [u8], FrameError> {
         .ok_or(FrameError::MalformedField)?;
     *bytes = rest;
     Ok(field)
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+    use prost::encoding::{WireType, encode_key, encode_varint};
+
+    use super::*;
+    use crate::decode_envelope;
+    use crate::history::validate_history;
+    use crate::wire::envelope::Body;
+    use crate::wire::{Envelope, HistoryStyle, TerminalHistory};
+
+    fn history_at_max_repeated_fields() -> TerminalHistory {
+        let style_count = TERMINAL_HISTORY_MAX_REPEATED_FIELDS - TERMINAL_HISTORY_MAX_ROWS * 2;
+        TerminalHistory {
+            columns: 80,
+            lines: vec![String::new(); TERMINAL_HISTORY_MAX_ROWS],
+            wrapped_rows: (0..TERMINAL_HISTORY_MAX_ROWS as u32).collect(),
+            styles: vec![HistoryStyle::default(); style_count],
+            ..Default::default()
+        }
+    }
+
+    fn history_envelope(history: TerminalHistory) -> Envelope {
+        Envelope {
+            protocol_major: 1,
+            body: Some(Body::TerminalHistory(history)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn terminal_history_preflight_allows_exact_budget_and_rejects_overflow() {
+        let history = history_at_max_repeated_fields();
+        assert_eq!(TERMINAL_HISTORY_MAX_REPEATED_FIELDS, 12_697);
+        assert!(validate_history(&history).is_ok());
+
+        let encoded = history_envelope(history.clone()).encode_to_vec();
+        let decoded = decode_envelope(&encoded).expect("exact budget should decode");
+        let Some(Body::TerminalHistory(decoded_history)) = decoded.body else {
+            panic!("expected TerminalHistory body");
+        };
+        assert_eq!(decoded_history, history);
+
+        let mut overflow = history;
+        overflow.styles.push(HistoryStyle::default());
+        assert!(validate_history(&overflow).is_err());
+        assert!(matches!(
+            decode_envelope(&history_envelope(overflow).encode_to_vec()),
+            Err(FrameError::CollectionLimit)
+        ));
+    }
+
+    #[test]
+    fn merged_terminal_history_fragments_share_the_history_budget() {
+        let first_half = TERMINAL_HISTORY_MAX_REPEATED_FIELDS / 2;
+        let second_half = TERMINAL_HISTORY_MAX_REPEATED_FIELDS - first_half;
+        let part = |styles| {
+            TerminalHistory {
+                columns: 80,
+                styles: vec![HistoryStyle::default(); styles],
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+
+        let mut payload = Vec::new();
+        for fragment in [part(first_half), part(second_half)] {
+            encode_key(123, WireType::LengthDelimited, &mut payload);
+            encode_varint(fragment.len() as u64, &mut payload);
+            payload.extend(fragment);
+        }
+
+        let Some(Body::TerminalHistory(merged)) = decode_envelope(&payload)
+            .expect("merged fragments at limit")
+            .body
+        else {
+            panic!("expected TerminalHistory body");
+        };
+        assert_eq!(merged.styles.len(), TERMINAL_HISTORY_MAX_REPEATED_FIELDS);
+
+        let extra = part(1);
+        encode_key(123, WireType::LengthDelimited, &mut payload);
+        encode_varint(extra.len() as u64, &mut payload);
+        payload.extend(extra);
+        assert!(matches!(
+            decode_envelope(&payload),
+            Err(FrameError::CollectionLimit)
+        ));
+    }
 }

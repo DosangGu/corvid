@@ -645,6 +645,41 @@ fn history_limits_large_scrollback_before_encoding() {
 }
 
 #[test]
+fn large_colored_wrapped_history_round_trips_through_envelope_decode() {
+    use corvid_protocol::decode_envelope;
+    use corvid_protocol::history::validate_history;
+    use corvid_protocol::wire::Envelope;
+    use corvid_protocol::wire::envelope::Body;
+    use prost::Message;
+
+    let mut terminal = terminal(20, 24);
+    for row in 0..2200 {
+        let color = 31 + (row % 6);
+        let text = format!("\x1b[{color}mrow {row:04} wrapped text content\x1b[0m\r\n");
+        terminal.process(text.as_bytes()).unwrap();
+    }
+    let history = terminal.history().unwrap();
+    assert!(history.lines.len() > 1024);
+    assert!(
+        history.lines.len() + history.wrapped_rows.len() + history.styles.len() > 1024,
+        "expected combined repeated fields to exceed standard preflight limit"
+    );
+    assert!(validate_history(&history).is_ok());
+
+    let encoded = Envelope {
+        protocol_major: 1,
+        body: Some(Body::TerminalHistory(history.clone())),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let Some(Body::TerminalHistory(decoded)) = decode_envelope(&encoded).unwrap().body else {
+        panic!("expected TerminalHistory body");
+    };
+    assert!(validate_history(&decoded).is_ok());
+    assert_eq!(decoded, history);
+}
+
+#[test]
 fn full_and_incremental_frames_omit_direction_controls_and_keep_visible_unicode() {
     let mut inner = terminal(80, 24);
     let viewport = Viewport::new(80, 24).unwrap();
