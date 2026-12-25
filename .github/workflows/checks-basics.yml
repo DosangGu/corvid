@@ -61,8 +61,9 @@ jobs:
           python3 deploy/test_release.py
           python3 tests/platform/common/test_harness.py
           python3 tools/test_code_health.py
+          python3 tools/test_corvid_macos_runner.py
       - name: Check installer shell syntax
         run: |
-          for script in deploy/install.sh deploy/linux/*.sh deploy/macos/*.sh; do
+          for script in deploy/install.sh deploy/linux/*.sh deploy/macos/*.sh tools/corvid-macos-runner; do
             bash -n "$script"
           done

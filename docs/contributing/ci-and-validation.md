@@ -304,3 +304,26 @@ including patches, receive individual PRs for review.
 Dependency PRs run the existing packaging and workspace CI and require review
 before manual merging. Dependabot security updates are controlled separately
 in the repository's security settings.
+
+## Self-hosted macOS runner
+
+[`tools/corvid-macos-runner`](../../tools/corvid-macos-runner) manages the
+on-demand ephemeral self-hosted macOS runner (`MACOS_SELF_HOSTED_ENABLED`).
+By default, starting a session also launches `caffeinate -d -i -w <pid>` to
+prevent idle display sleep, screen savers, and automatic locking while the
+session runs, and stops it cleanly on exit, expiry, or Ctrl+C.
+
+```sh
+tools/corvid-macos-runner start --ttl 2h                # caffeinate ON by default
+tools/corvid-macos-runner start --ttl 2h --no-caffeinate
+tools/corvid-macos-runner extend 30m                    # preserves/extends caffeinate
+tools/corvid-macos-runner extend 30m --caffeinate       # or --no-caffeinate
+tools/corvid-macos-runner set-ttl 1h --no-caffeinate
+tools/corvid-macos-runner caffeinate off                # on | off | status
+tools/corvid-macos-runner status
+tools/corvid-macos-runner stop                          # graceful drain (keeps caffeinate until done)
+```
+
+`caffeinate -d -i` only keeps an **already-unlocked** display session awake;
+macOS does not allow software or CLI tools to unlock a screen that is already
+locked, nor to override manual locking or closing a MacBook lid.
