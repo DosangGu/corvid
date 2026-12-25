@@ -227,7 +227,7 @@ def check_dock_tiles(app, dock, alias, *, expected, baseline_corvid=0):
             raise AssertionError(
                 f"Expected {expected} fixture Dock items and {baseline_corvid} pre-existing "
                 f"Corvid Dock items for {app}, found fixture={fixture_matches!r}, "
-                f"corvid={corvid_matches!r}; Dock entries: {entries!r}\n{related}"
+                f"corvid={corvid_matches!r}; total Dock items={len(entries)}\n{related}"
             )
         time.sleep(0.25)
 
@@ -243,7 +243,8 @@ def measure_baseline_corvid_tiles(dock, app, alias):
                 return len(corvid_matches)
         if time.monotonic() >= deadline:
             raise AssertionError(
-                f"Expected 0 fixture Dock items for {app} before pinning; Dock entries: {entries!r}"
+                f"Expected 0 fixture Dock items for {app} before pinning; "
+                f"total Dock items={len(entries)}"
             )
         time.sleep(0.25)
 
