@@ -121,7 +121,7 @@ jobs:
 
           echo "$tools_bin" >> "$GITHUB_PATH"
           "${tools_bin}/cargo-deny" --version
-          "${tools_bin}/cargo-llvm-cov" --version
+          "${tools_bin}/cargo-llvm-cov" llvm-cov --version
       - uses: ./.github/actions/rust-cache/restore
         id: rust-cache
         with:
