@@ -27,6 +27,14 @@ jobs:
           fetch-depth: 2
       - name: Check changed lines for whitespace errors
         run: git diff --check HEAD^1 HEAD --
+      - name: Reject paths-ignore in GitHub Actions workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git grep -nE '^[[:space:]]*paths-ignore:' -- '.github/workflows/*.yml' '.github/workflows/*.yaml'; then
+            echo "Use explicit 'paths:' allowlists instead of 'paths-ignore:' in GitHub Actions workflows." >&2
+            exit 1
+          fi
       - run: python3 deploy/release.py validate
       - name: Install pyflakes3
         uses: ./.github/actions/apt-install
