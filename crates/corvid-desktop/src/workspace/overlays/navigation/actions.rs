@@ -9,7 +9,7 @@ use crate::workspace::*;
 use corvid_core::navigation::{Direction, Rect};
 use corvid_protocol::wire::reorder_tab::Placement;
 use corvid_protocol::wire::{SplitPane, TabStep};
-use gpui::{Bounds, EntityInputHandler, Pixels, Point, ScrollHandle, UTF16Selection};
+use gpui::{Bounds, InputHandler, Pixels, Point, ScrollHandle, UTF16Selection, WeakEntity};
 
 impl WorkspaceView {
     pub(in crate::workspace) fn navigation_key(
@@ -79,18 +79,29 @@ impl WorkspaceView {
         }
     }
 
+    pub(in crate::workspace) fn complete_terminal_ime_composition(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(terminal) = &self.terminal
+            && terminal.read(cx).has_marked_text()
+        {
+            #[cfg(target_os = "macos")]
+            terminal.update(cx, |view, cx| {
+                view.commit_marked();
+                cx.notify();
+            });
+            shortcuts::complete_ime_composition(window, cx);
+        }
+    }
+
     fn activate_leader(&mut self, is_held: bool, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         if is_held {
             return;
         }
-        if self
-            .terminal
-            .as_ref()
-            .is_some_and(|terminal| terminal.read(cx).has_marked_text())
-        {
-            shortcuts::complete_ime_composition(window, cx);
-        }
+        self.complete_terminal_ime_composition(window, cx);
         self.set_leader(true, cx);
         cx.notify();
     }
@@ -577,13 +588,27 @@ impl WorkspaceView {
     }
 }
 
-impl EntityInputHandler for WorkspaceView {
+pub(in crate::workspace) struct NavigationInput {
+    view: WeakEntity<WorkspaceView>,
+    bounds: Bounds<Pixels>,
+}
+
+impl NavigationInput {
+    pub(in crate::workspace) fn new(
+        view: WeakEntity<WorkspaceView>,
+        bounds: Bounds<Pixels>,
+    ) -> Self {
+        Self { view, bounds }
+    }
+}
+
+impl InputHandler for NavigationInput {
     fn text_for_range(
         &mut self,
         _range_utf16: Range<usize>,
-        _actual_range: &mut Option<Range<usize>>,
+        _adjusted_range: &mut Option<Range<usize>>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        _cx: &mut App,
     ) -> Option<String> {
         None
     }
@@ -592,32 +617,27 @@ impl EntityInputHandler for WorkspaceView {
         &mut self,
         _ignore_disabled_input: bool,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        _cx: &mut App,
     ) -> Option<UTF16Selection> {
         None
     }
 
-    fn marked_text_range(
-        &self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Range<usize>> {
+    fn marked_text_range(&mut self, _window: &mut Window, _cx: &mut App) -> Option<Range<usize>> {
         None
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
-
-    fn paste(&mut self, _item: gpui::ClipboardItem, _window: &mut Window, _cx: &mut Context<Self>) {
-    }
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut App) {}
 
     fn replace_text_in_range(
         &mut self,
         _range_utf16: Option<Range<usize>>,
         text: &str,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut App,
     ) {
-        self.navigation_text(text, window, cx);
+        if let Some(view) = self.view.upgrade() {
+            view.update(cx, |view, cx| view.navigation_text(text, window, cx));
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -626,36 +646,46 @@ impl EntityInputHandler for WorkspaceView {
         new_text: &str,
         _new_selected_range_utf16: Option<Range<usize>>,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut App,
     ) {
-        self.navigation_text(new_text, window, cx);
+        if let Some(view) = self.view.upgrade() {
+            view.update(cx, |view, cx| view.navigation_text(new_text, window, cx));
+        }
     }
 
     fn bounds_for_range(
         &mut self,
         _range_utf16: Range<usize>,
-        bounds: Bounds<Pixels>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        _cx: &mut App,
     ) -> Option<Bounds<Pixels>> {
-        Some(bounds)
+        Some(self.bounds)
     }
 
     fn character_index_for_point(
         &mut self,
         _point: Point<Pixels>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        _cx: &mut App,
     ) -> Option<usize> {
         None
     }
 
-    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.leader
-            || matches!(
-                self.navigation,
-                Some(Overlay::Tabs { .. } | Overlay::Panes { .. })
-            )
+    fn accepts_text_input(&mut self, _window: &mut Window, cx: &mut App) -> bool {
+        self.view.upgrade().is_some_and(|view| {
+            let view = view.read(cx);
+            view.leader
+                || matches!(
+                    view.navigation,
+                    Some(Overlay::Tabs { .. } | Overlay::Panes { .. })
+                )
+        })
+    }
+
+    // Keep printable leader/tab/pane shortcuts on keyDown so macOS IMK does not
+    // buffer Korean/CJK jamo across overlay transitions.
+    fn prefers_ime_for_printable_keys(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
+        false
     }
 }
 

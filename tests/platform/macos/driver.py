@@ -1,8 +1,10 @@
 """Quartz window discovery and native Cocoa input."""
+from contextlib import contextmanager
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 _DEPLOY = str(Path(__file__).resolve().parents[3] / "deploy")
 if _DEPLOY not in sys.path:
@@ -128,6 +130,51 @@ class Desktop:
 
     def keys(self, window, *keys):
         subprocess.run([self.helper, "keys", window[0], *keys], check=True, timeout=10)
+
+    def current_input_source(self):
+        output = subprocess.check_output([self.helper, "current-input-source"],
+                                         text=True, timeout=5).strip()
+        return output or None
+
+    def select_input_source(self, source_id):
+        result = subprocess.run([self.helper, "select-input-source", source_id],
+                                capture_output=True, text=True, timeout=5)
+        if result.returncode == 0:
+            time.sleep(0.15)
+            return True
+        if result.returncode == 2:
+            return False
+        raise RuntimeError(result.stderr.strip() or f"Failed to select input source {source_id}")
+
+    def select_ascii_input_source(self):
+        result = subprocess.run([self.helper, "select-ascii-input-source"],
+                                capture_output=True, text=True, timeout=5)
+        if result.returncode == 0:
+            time.sleep(0.15)
+            return result.stdout.strip() or None
+        if result.returncode == 2:
+            return None
+        raise RuntimeError(result.stderr.strip() or "Failed to select an ASCII input source")
+
+    @contextmanager
+    def ascii_input_source(self):
+        original = self.current_input_source()
+        selected = self.select_ascii_input_source()
+        try:
+            yield selected
+        finally:
+            if original and original != selected:
+                self.select_input_source(original)
+
+    @contextmanager
+    def temporary_input_source(self, source_id):
+        original = self.current_input_source()
+        switched = self.select_input_source(source_id)
+        try:
+            yield switched
+        finally:
+            if switched and original and original != source_id:
+                self.select_input_source(original)
 
     def screenshot(self, window, destination):
         subprocess.run(["screencapture", "-x", "-l", window[1], destination],

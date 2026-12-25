@@ -2,6 +2,8 @@ mod actions;
 mod palette;
 mod popover;
 
+pub(in crate::workspace) use actions::NavigationInput;
+
 use std::cell::Cell;
 
 use super::super::*;

@@ -11,7 +11,7 @@ impl TerminalView {
         !self.marked.is_empty()
     }
 
-    pub(super) fn commit_marked(&mut self) {
+    pub(crate) fn commit_marked(&mut self) {
         if self.marked.is_empty() {
             return;
         }

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import CoreServices
 import Foundation
@@ -55,6 +56,74 @@ if command == "dump-windows" {
         let bounds = window[kCGWindowBounds as String] ?? "-"
         print("pid=\(pid) owner=\(owner) layer=\(layer) num=\(number) bounds=\(bounds)")
     }
+    exit(0)
+}
+
+func inputSourceString(_ source: TISInputSource, _ property: CFString) -> String? {
+    guard let ptr = TISGetInputSourceProperty(source, property) else {
+        return nil
+    }
+    return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+}
+
+func inputSourceBool(_ source: TISInputSource, _ property: CFString) -> Bool {
+    guard let ptr = TISGetInputSourceProperty(source, property) else {
+        return false
+    }
+    return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(ptr).takeUnretainedValue())
+}
+
+func selectableInputSources() -> [TISInputSource] {
+    guard let raw = TISCreateInputSourceList(nil, false)?.takeRetainedValue() else {
+        return []
+    }
+    guard let list = raw as? [TISInputSource] else {
+        return []
+    }
+    return list.filter { inputSourceBool($0, kTISPropertyInputSourceIsSelectCapable) }
+}
+
+if command == "current-input-source" {
+    if let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+       let id = inputSourceString(current, kTISPropertyInputSourceID) {
+        print(id)
+    }
+    exit(0)
+}
+
+if command == "select-input-source" {
+    let targetID = arguments[2]
+    guard let source = selectableInputSources().first(where: {
+        inputSourceString($0, kTISPropertyInputSourceID) == targetID
+    }) else {
+        exit(2)
+    }
+    let status = TISSelectInputSource(source)
+    guard status == noErr else {
+        fail("TISSelectInputSource(\(targetID)) failed: \(status)")
+    }
+    print(targetID)
+    exit(0)
+}
+
+if command == "select-ascii-input-source" {
+    let sources = selectableInputSources()
+    let preferred = ["com.apple.keylayout.ABC", "com.apple.keylayout.US"]
+    let chosen = preferred.compactMap { id in
+        sources.first(where: { inputSourceString($0, kTISPropertyInputSourceID) == id })
+    }.first ?? sources.first(where: {
+        inputSourceBool($0, kTISPropertyInputSourceIsASCIICapable)
+            && inputSourceString($0, kTISPropertyInputSourceType) == (kTISTypeKeyboardLayout as String)
+    })
+    guard let source = chosen,
+          let id = inputSourceString(source, kTISPropertyInputSourceID) else {
+        exit(2)
+    }
+    let status = TISSelectInputSource(source)
+    guard status == noErr else {
+        fail("TISSelectInputSource(\(id)) failed: \(status)")
+    }
+    print(id)
     exit(0)
 }
 

@@ -72,12 +72,13 @@ def run_cases(cases, *, build, assets, artifacts, target, release):
                 cli, desktop, deck = paths
                 paths = bundle_desktop(cli, desktop, deck, root)
             ui = Desktop(root)
-            if case == "desktop-direct":
-                run_direct_case(root, artifacts / case, paths, ui)
-            elif case in ("deck-window", "deck-focus"):
-                run_deck_case(case, root, artifacts / case, paths, ui)
-            else:
-                run_case(case, root, artifacts / case, paths, ui, verify_paste)
+            with ui.ascii_input_source():
+                if case == "desktop-direct":
+                    run_direct_case(root, artifacts / case, paths, ui)
+                elif case in ("deck-window", "deck-focus"):
+                    run_deck_case(case, root, artifacts / case, paths, ui)
+                else:
+                    run_case(case, root, artifacts / case, paths, ui, verify_paste)
 
 
 def main(argv=None):
