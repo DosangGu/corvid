@@ -303,8 +303,11 @@ cargo test --locked -p corvid-tui --test routing \
 cargo test --locked -p corvid-protocol --test framing
 ```
 
-Protobuf preflight shares the 1,024-item repeated-field budget across
-fragments that the decoder can merge into one singular submessage. The
+Protobuf preflight uses the 1,024-item repeated-field budget for standard
+messages and a bounded history-specific budget for `TerminalHistory` derived
+from `TERMINAL_HISTORY_MAX_ROWS` and `TERMINAL_HISTORY_MAX_BYTES`, sharing each
+message's budget across fragments that the decoder can merge into one singular
+submessage. The
 framing tests exercise packed and unpacked fragments at the limit, malformed
 headers, and complete render delivery. [Protocol Buffers encoding rules](https://protobuf.dev/programming-guides/encoding/#last-one-wins)
 

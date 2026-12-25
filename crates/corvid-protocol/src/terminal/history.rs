@@ -1,6 +1,13 @@
 use crate::wire::TerminalHistory;
 use crate::{TERMINAL_HISTORY_MAX_BYTES, TERMINAL_HISTORY_MAX_COMMANDS, TERMINAL_HISTORY_MAX_ROWS};
 
+pub(crate) const HISTORY_LINE_BASE_BYTES: usize = 8;
+pub(crate) const HISTORY_STYLE_BASE_BYTES: usize = 20;
+pub(crate) const HISTORY_WRAPPED_ROW_BYTES: usize = 4;
+pub(crate) const HISTORY_COMMAND_BYTES: usize = 32;
+pub(crate) const HISTORY_HYPERLINK_BASE_BYTES: usize = 24;
+pub(crate) const HISTORY_MARK_BASE_BYTES: usize = 24;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandOutput {
     pub text: String,
@@ -17,7 +24,7 @@ pub fn validate_history(history: &TerminalHistory) -> Result<(), &'static str> {
     let mut size = history
         .lines
         .iter()
-        .map(|line| line.len() + 8)
+        .map(|line| line.len() + HISTORY_LINE_BASE_BYTES)
         .sum::<usize>();
     if !(1..=1024).contains(&history.columns)
         || history.lines.len() > TERMINAL_HISTORY_MAX_ROWS
@@ -33,7 +40,7 @@ pub fn validate_history(history: &TerminalHistory) -> Result<(), &'static str> {
     let mut previous_style = (0, 0);
     for style in &history.styles {
         let position = (style.row, style.offset);
-        size += style.sgr.len() + 20;
+        size += style.sgr.len() + HISTORY_STYLE_BASE_BYTES;
         if size > TERMINAL_HISTORY_MAX_BYTES
             || position < previous_style
             || !history
@@ -51,7 +58,7 @@ pub fn validate_history(history: &TerminalHistory) -> Result<(), &'static str> {
         previous_style = position;
     }
 
-    size += history.wrapped_rows.len() * 4;
+    size += history.wrapped_rows.len() * HISTORY_WRAPPED_ROW_BYTES;
     if size > TERMINAL_HISTORY_MAX_BYTES {
         return Err("invalid terminal history");
     }
@@ -67,7 +74,7 @@ pub fn validate_history(history: &TerminalHistory) -> Result<(), &'static str> {
     if history.commands.len() > TERMINAL_HISTORY_MAX_COMMANDS {
         return Err("invalid terminal history commands");
     }
-    size += history.commands.len() * 32;
+    size += history.commands.len() * HISTORY_COMMAND_BYTES;
     if size > TERMINAL_HISTORY_MAX_BYTES {
         return Err("invalid terminal history");
     }
@@ -113,7 +120,8 @@ pub fn validate_history(history: &TerminalHistory) -> Result<(), &'static str> {
 
     let mut previous_link: Option<(u32, u32)> = None;
     for link in &history.hyperlinks {
-        size += 24 + link.uri.len() + link.id.as_deref().map_or(0, str::len);
+        size +=
+            HISTORY_HYPERLINK_BASE_BYTES + link.uri.len() + link.id.as_deref().map_or(0, str::len);
         if size > TERMINAL_HISTORY_MAX_BYTES {
             return Err("invalid terminal history");
         }
@@ -137,7 +145,7 @@ pub fn validate_history(history: &TerminalHistory) -> Result<(), &'static str> {
     }
     for mark in &history.marks {
         let label_len = mark.label.as_deref().map_or(0, str::len);
-        size += 24 + label_len;
+        size += HISTORY_MARK_BASE_BYTES + label_len;
         if size > TERMINAL_HISTORY_MAX_BYTES
             || (mark.row as usize) >= history.lines.len()
             || label_len > 256

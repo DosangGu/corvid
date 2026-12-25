@@ -350,6 +350,61 @@ fn merged_submessage_fragments_share_the_collection_limit() {
     ));
 }
 
+#[test]
+fn terminal_history_allows_full_capacity_while_keeping_standard_limit() {
+    use corvid_protocol::TERMINAL_HISTORY_MAX_ROWS;
+    use corvid_protocol::history::validate_history;
+    use corvid_protocol::wire::envelope::Body;
+    use corvid_protocol::wire::{HistoryStyle, TerminalHistory};
+
+    let style_count = 1500;
+    let history = TerminalHistory {
+        columns: 120,
+        lines: (0..TERMINAL_HISTORY_MAX_ROWS)
+            .map(|row| format!("line {row}"))
+            .collect(),
+        wrapped_rows: (0..TERMINAL_HISTORY_MAX_ROWS as u32)
+            .filter(|row| row % 2 == 0)
+            .collect(),
+        styles: (0..style_count)
+            .map(|idx| HistoryStyle {
+                row: idx as u32,
+                offset: 0,
+                sgr: "32".into(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    assert!(validate_history(&history).is_ok());
+
+    let encoded = Envelope {
+        protocol_major: 1,
+        body: Some(Body::TerminalHistory(history.clone())),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let Some(Body::TerminalHistory(decoded)) = decode_envelope(&encoded).unwrap().body else {
+        unreachable!()
+    };
+    assert_eq!(decoded, history);
+
+    let oversized = TerminalHistory {
+        columns: 120,
+        styles: vec![HistoryStyle::default(); 12_698],
+        ..Default::default()
+    };
+    let oversized_encoded = Envelope {
+        protocol_major: 1,
+        body: Some(Body::TerminalHistory(oversized)),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert!(matches!(
+        decode_envelope(&oversized_encoded),
+        Err(FrameError::CollectionLimit)
+    ));
+}
+
 #[cfg(all(
     feature = "compio",
     any(target_os = "linux", target_os = "macos", windows)

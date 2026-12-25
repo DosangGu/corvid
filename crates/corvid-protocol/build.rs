@@ -106,7 +106,11 @@ fn preflight_tables(descriptors: &FileDescriptorSet) -> Result<String, Box<dyn E
     }
     writeln!(output, "];")?;
 
-    for (constant, message_name) in [("ENVELOPE", "Envelope"), ("RENDER_HEADER", "RenderHeader")] {
+    for (constant, message_name) in [
+        ("ENVELOPE", "Envelope"),
+        ("RENDER_HEADER", "RenderHeader"),
+        ("TERMINAL_HISTORY", "TerminalHistory"),
+    ] {
         let index = messages
             .iter()
             .position(|message| message.name() == message_name)
