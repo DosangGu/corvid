@@ -1315,7 +1315,7 @@ def run_coverage(
     run_cmd(
         ["cargo", "llvm-cov", "report", "--summary-only"],
         cwd=repo,
-        env=base_env,
+        env=inst_env,
         stdout_path=raw_dir / "cov_summary.txt",
         combine_stderr=True,
     )
@@ -1323,7 +1323,7 @@ def run_coverage(
     rep_code, _, rep_err = run_cmd(
         ["cargo", "llvm-cov", "report", "--json", "--output-path", str(cov_json)],
         cwd=repo,
-        env=base_env,
+        env=inst_env,
     )
     if rep_code != 0 or not cov_json.is_file():
         raise RuntimeError(f"cargo llvm-cov report --json failed ({rep_code}): {rep_err.strip()}")
