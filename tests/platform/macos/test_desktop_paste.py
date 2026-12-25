@@ -50,3 +50,18 @@ def verify_paste(ui, desktop, window, root, *, cli, env):
     wait_for_route(cli, env, desktop, "the restored first tab's input route",
                    lambda route: route == first)
     expect("first-shell-retained", "", "first", probe=True)
+
+    with ui.temporary_input_source("com.apple.inputmethod.Korean.2SetKorean") as active:
+        if not active:
+            print("SKIP Korean 2-Set IME tab navigation (input source unavailable)", flush=True)
+            return
+        print("CHECK Korean 2-Set IME tab navigation (leader t n / leader t h h return)",
+              flush=True)
+        ui.keys(window, "leader", "t", "n")
+        wait_for_route(cli, env, desktop, "new tab opened under Korean 2-Set IME",
+                       lambda route: route[0] != first[0] and route[1] != first[1])
+        expect("korean-ime-tab", '[ -z "${corvid_tab_value-}" ] && ', "", probe=True)
+        ui.keys(window, "leader", "t", "h", "h", "return")
+        wait_for_route(cli, env, desktop, "first tab restored under Korean 2-Set IME",
+                       lambda route: route == first)
+        expect("first-shell-retained-ime", "", "first", probe=True)

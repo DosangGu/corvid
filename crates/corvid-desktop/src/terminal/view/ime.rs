@@ -11,7 +11,7 @@ impl TerminalView {
         !self.marked.is_empty()
     }
 
-    pub(super) fn commit_marked(&mut self) {
+    pub(crate) fn commit_marked(&mut self) {
         if self.marked.is_empty() {
             return;
         }
@@ -222,6 +222,13 @@ impl InputHandler for TerminalInput {
         _: &mut App,
     ) -> Option<usize> {
         None
+    }
+
+    fn prefers_ime_for_printable_keys(&mut self, _window: &mut Window, cx: &mut App) -> bool {
+        self.view.upgrade().is_none_or(|view| {
+            let view = view.read(cx);
+            !view.leader_active && !view.explicit_history_browse()
+        })
     }
 }
 

@@ -76,6 +76,23 @@ external fork PRs (`head.repo.fork == true` or
 `head.repo.full_name != github.repository`), macOS jobs continue using
 GitHub-hosted `macos-latest`.
 
+#### Self-hosted macOS runner isolation and privacy
+
+- **Window-only screenshots**: macOS UI and DMG tests must capture only target
+  application windows via `screencapture -x -l <window_id>`
+  (`target/desktop-macos.png`, `target/agent-deck-macos.png`, and failure
+  captures). Do not use full-display captures (`screencapture -D` or omitting
+  `-l`), because uploaded CI preview and failure artifacts are public and jobs
+  may execute on a personal self-hosted Mac.
+- **Minimal host diagnostics**: assertion failures should report only
+  fixture/`Corvid` matches and aggregate counts rather than dumping unrelated
+  host state (such as all pinned user Dock items).
+- **Host environment isolation**: macOS platform tests must tolerate
+  pre-existing `/Applications/Corvid.app` installs, pinned `Corvid` Dock tiles,
+  and non-ASCII input sources (for example Korean 2-Set IME, switching and
+  restoring via `ascii_input_source()`), and must target Desktop and Agent
+  Deck processes by exact fixture executable path.
+
 ## Release qualification
 
 **Checks / Release** runs automatically on PRs targeting `main` or `release/**`
@@ -198,7 +215,9 @@ and pinning the Deck. The hosted ARM64 runner did not expose the Deck tray windo
   in the compact and expanded Deck with Desktop behind Finder and minimized.
   The driver checks pane selection, the foreground process, window restoration,
   and keyboard input, including with two Desktop processes. Use a dedicated
-  GUI session for these tests.
+  GUI session for these tests. Screenshots must capture only target application
+  windows with `screencapture -x -l <window_id>`; see
+  [Self-hosted macOS runner isolation and privacy](#self-hosted-macos-runner-isolation-and-privacy).
 
 In GitHub Actions, platform tests run automatically on matching PRs via
 **Checks / Feature** (`feature/**` branches) and **Checks / Release** (`main` and

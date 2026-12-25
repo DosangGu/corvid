@@ -191,7 +191,7 @@ impl Render for WorkspaceView {
                             )
                         )),
                 |root| {
-                    let entity = cx.entity();
+                    let entity = cx.entity().downgrade();
                     let focus = self.setup_focus.clone();
                     root.child(
                         gpui::canvas(
@@ -199,7 +199,7 @@ impl Render for WorkspaceView {
                             move |bounds, _, window, cx| {
                                 window.handle_input(
                                     &focus,
-                                    gpui::ElementInputHandler::new(bounds, entity.clone()),
+                                    navigation::NavigationInput::new(entity.clone(), bounds),
                                     cx,
                                 );
                             },
@@ -342,13 +342,7 @@ impl WorkspaceView {
         if matches!(self.navigation, Some(navigation::Overlay::Commands { .. })) {
             self.dismiss_overlay(window, cx);
         } else {
-            if self
-                .terminal
-                .as_ref()
-                .is_some_and(|terminal| terminal.read(cx).has_marked_text())
-            {
-                shortcuts::complete_ime_composition(window, cx);
-            }
+            self.complete_terminal_ime_composition(window, cx);
             self.show_commands(window, cx);
         }
     }

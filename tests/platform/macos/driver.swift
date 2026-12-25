@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import CoreServices
 import Foundation
@@ -19,13 +20,16 @@ if command == "frontmost" {
     exit(0)
 }
 
-func isDeckWindow(_ window: [String: Any], pid: Int) -> Bool {
+func isDeckWindow(_ window: [String: Any], pid: Int, expectedExecutable: String?) -> Bool {
+    guard let app = NSRunningApplication(processIdentifier: pid_t(pid)) else {
+        return false
+    }
+    if let expectedExecutable {
+        return app.executableURL?.resolvingSymlinksInPath().path == expectedExecutable
+    }
     if let ownerName = window[kCGWindowOwnerName as String] as? String,
        ownerName == "Corvid Agent Deck" || ownerName == "corvid-agent-deck" {
         return true
-    }
-    guard let app = NSRunningApplication(processIdentifier: pid_t(pid)) else {
-        return false
     }
     return app.executableURL?.lastPathComponent == "corvid-agent-deck"
         || app.localizedName == "Corvid Agent Deck"
@@ -33,9 +37,12 @@ func isDeckWindow(_ window: [String: Any], pid: Int) -> Bool {
 }
 
 if command == "deck-window" {
+    let expectedExecutable = arguments.count > 2
+        ? URL(fileURLWithPath: arguments[2]).resolvingSymlinksInPath().path
+        : nil
     for window in visibleWindows() {
         guard let pid = window[kCGWindowOwnerPID as String] as? Int,
-              isDeckWindow(window, pid: pid),
+              isDeckWindow(window, pid: pid, expectedExecutable: expectedExecutable),
               let layer = window[kCGWindowLayer as String] as? Int,
               layer == 0 || layer == NSWindow.Level.popUpMenu.rawValue else {
             continue
@@ -55,6 +62,74 @@ if command == "dump-windows" {
         let bounds = window[kCGWindowBounds as String] ?? "-"
         print("pid=\(pid) owner=\(owner) layer=\(layer) num=\(number) bounds=\(bounds)")
     }
+    exit(0)
+}
+
+func inputSourceString(_ source: TISInputSource, _ property: CFString) -> String? {
+    guard let ptr = TISGetInputSourceProperty(source, property) else {
+        return nil
+    }
+    return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+}
+
+func inputSourceBool(_ source: TISInputSource, _ property: CFString) -> Bool {
+    guard let ptr = TISGetInputSourceProperty(source, property) else {
+        return false
+    }
+    return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(ptr).takeUnretainedValue())
+}
+
+func selectableInputSources() -> [TISInputSource] {
+    guard let raw = TISCreateInputSourceList(nil, false)?.takeRetainedValue() else {
+        return []
+    }
+    guard let list = raw as? [TISInputSource] else {
+        return []
+    }
+    return list.filter { inputSourceBool($0, kTISPropertyInputSourceIsSelectCapable) }
+}
+
+if command == "current-input-source" {
+    if let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+       let id = inputSourceString(current, kTISPropertyInputSourceID) {
+        print(id)
+    }
+    exit(0)
+}
+
+if command == "select-input-source" {
+    let targetID = arguments[2]
+    guard let source = selectableInputSources().first(where: {
+        inputSourceString($0, kTISPropertyInputSourceID) == targetID
+    }) else {
+        exit(2)
+    }
+    let status = TISSelectInputSource(source)
+    guard status == noErr else {
+        fail("TISSelectInputSource(\(targetID)) failed: \(status)")
+    }
+    print(targetID)
+    exit(0)
+}
+
+if command == "select-ascii-input-source" {
+    let sources = selectableInputSources()
+    let preferred = ["com.apple.keylayout.ABC", "com.apple.keylayout.US"]
+    let chosen = preferred.compactMap { id in
+        sources.first(where: { inputSourceString($0, kTISPropertyInputSourceID) == id })
+    }.first ?? sources.first(where: {
+        inputSourceBool($0, kTISPropertyInputSourceIsASCIICapable)
+            && inputSourceString($0, kTISPropertyInputSourceType) == (kTISTypeKeyboardLayout as String)
+    })
+    guard let source = chosen,
+          let id = inputSourceString(source, kTISPropertyInputSourceID) else {
+        exit(2)
+    }
+    let status = TISSelectInputSource(source)
+    guard status == noErr else {
+        fail("TISSelectInputSource(\(id)) failed: \(status)")
+    }
+    print(id)
     exit(0)
 }
 

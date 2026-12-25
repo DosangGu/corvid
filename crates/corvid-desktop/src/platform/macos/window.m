@@ -18,6 +18,18 @@ void corvid_desktop_bring_all_to_front(void) {
     [NSApp arrangeInFront:nil];
 }
 
+void corvid_desktop_discard_ime_marked_text(void *view) {
+    __weak NSView *target = (__bridge NSView *)view;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSView *nsView = target;
+        if (!nsView) return;
+        NSTextInputContext *context = [nsView inputContext];
+        if (context) {
+            [context discardMarkedText];
+        }
+    });
+}
+
 void corvid_desktop_configure_macos_menus(void) {
     NSMenu *mainMenu = NSApp.mainMenu;
     if (!mainMenu) return;
