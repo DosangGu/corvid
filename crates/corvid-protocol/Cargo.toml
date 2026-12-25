@@ -21,6 +21,7 @@ compio = ["dep:compio"]
 base64.workspace = true
 prost.workspace = true
 semver.workspace = true
+serde_json.workspace = true
 smol_str = { workspace = true, optional = true }
 thiserror.workspace = true
 unicode-segmentation = { workspace = true, optional = true }

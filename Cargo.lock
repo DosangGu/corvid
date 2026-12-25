@@ -1314,6 +1314,7 @@ name = "corvid-core"
 version = "0.23.2"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -1506,6 +1507,7 @@ dependencies = [
  "protox",
  "rustix",
  "semver",
+ "serde_json",
  "smol_str",
  "tempfile",
  "thiserror 2.0.21",

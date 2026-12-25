@@ -5,8 +5,8 @@ use corvid_core::layout::{CloseTarget, Layout, Location};
 use uuid::Uuid;
 
 use super::{
-    Active, Registry, Reply, Switched, Workspaces, input_busy, open_pane, target_gone,
-    writer_required,
+    Active, ActiveTarget, ClientRoute, Registry, Reply, ReservedSwitch, ReservedSwitchTerminal,
+    Switched, Workspaces, input_busy, limit, open_pane, target_gone, writer_required,
 };
 use crate::sync::publication::{Group, Projection};
 
@@ -30,11 +30,16 @@ impl Workspaces {
     pub(crate) async fn close(&self, old: &Active, target: CloseTarget) -> Reply<Closed> {
         let client = old.route.client_id;
         let source = old.view();
+        enum CloseDestination {
+            None,
+            Terminal(ReservedSwitch),
+            Plugin(Location),
+        }
         let reservation = self
             .transaction(move |registry, workspaces| {
                 let old = &source;
                 registry.require_route(old.route)?;
-                registry.require_pane_writer(client, old.location)?;
+                registry.require_workspace_control(client, old.location)?;
                 if target.workspace() != old.location.workspace {
                     return Err(writer_required());
                 }
@@ -57,52 +62,80 @@ impl Workspaces {
                     registry.commit_close(layout, &removed, target, client, false, None);
                     return Ok(None);
                 }
-                let reserved = registry
-                    .close_destination(&previous, &layout, old)
-                    .map(|location| {
-                        workspaces.reserve_view(
-                            registry,
-                            old,
-                            location,
-                            old.route.writer_lease_generation,
-                            None,
-                            false,
-                        )
-                    })
-                    .transpose()?;
+                let dest = match registry.close_destination(&previous, &layout, old) {
+                    None => CloseDestination::None,
+                    Some(location) if layout.is_plugin_pane(location) => {
+                        CloseDestination::Plugin(location)
+                    }
+                    Some(location) => CloseDestination::Terminal(workspaces.reserve_view(
+                        registry,
+                        old,
+                        location,
+                        old.route.writer_lease_generation,
+                        None,
+                        false,
+                    )?),
+                };
                 registry.closing.push(target);
-                Ok(Some((
-                    reserved,
-                    Closing(workspaces.registry.clone(), target),
-                )))
+                Ok(Some((dest, Closing(workspaces.registry.clone(), target))))
             })
             .await?;
-        let Some((reserved, _closing)) = reservation else {
+        let Some((dest, _closing)) = reservation else {
             return Ok(Closed::Unchanged);
         };
 
-        let destination = reserved.as_ref().map(|reserved| reserved.location.pane);
-        let (reserved_parts, mut reservation) = match reserved {
-            Some(reserved) => (
-                Some((
-                    reserved.location,
-                    reserved.terminal,
-                    reserved.spec,
-                    reserved.events,
-                )),
-                Some(reserved.reservation),
-            ),
-            None => (None, None),
+        let (destination, reserved_parts, mut reservation, plugin_dest) = match dest {
+            CloseDestination::None => (None, None, None, None),
+            CloseDestination::Plugin(location) => (None, None, None, Some(location)),
+            CloseDestination::Terminal(ReservedSwitch::Terminal(term)) => {
+                let ReservedSwitchTerminal {
+                    location,
+                    terminal,
+                    spec,
+                    events,
+                    reservation,
+                    ..
+                } = *term;
+                (
+                    Some(location.pane),
+                    Some((location, terminal, spec, events)),
+                    Some(reservation),
+                    None,
+                )
+            }
+            CloseDestination::Terminal(ReservedSwitch::Plugin { location, .. }) => {
+                (None, None, None, Some(location))
+            }
         };
         let result = async {
-            let next = match reserved_parts {
-                Some((location, terminal, spec, events)) => Some(
+            let next = match (reserved_parts, plugin_dest) {
+                (Some((location, terminal, spec, events)), _) => Some(
                     self.open_close_destination(location, terminal, spec, events)
                         .await?,
                 ),
-                None => None,
+                (None, Some(location)) => {
+                    let next_revision = old.route.view_revision.checked_add(1).ok_or_else(limit)?;
+                    Some(Active {
+                        location,
+                        viewport: old.viewport,
+                        route: ClientRoute {
+                            client_id: old.route.client_id,
+                            connection_generation: old.route.connection_generation,
+                            view_revision: next_revision,
+                            writer_lease_generation: old.route.writer_lease_generation,
+                            terminal_id: None,
+                        },
+                        target: ActiveTarget::Plugin,
+                        resume_token: None,
+                        terminal_colors: old.terminal_colors.clone(),
+                    })
+                }
+                (None, None) => None,
             };
-            let paste_discarded = old.terminal.fence(old.route).await?;
+            let paste_discarded = match old.terminal_handle() {
+                Some((old_terminal, old_route)) => old_terminal.fence(old_route).await?,
+                None => false,
+            };
             Ok::<_, corvid_protocol::ProtocolFault>((next, paste_discarded))
         }
         .await;
@@ -150,6 +183,11 @@ impl Workspaces {
         let source = old.view();
         let old_pane = source.location.pane;
         let target = CloseTarget::Pane(old.location);
+        enum ExitedDestination {
+            None,
+            Terminal(ReservedSwitch),
+            Plugin(Location),
+        }
         let reservation = self
             .transaction(move |registry, workspaces| {
                 let Some(entry) = registry.clients.get(&client) else {
@@ -171,49 +209,76 @@ impl Workspaces {
                     registry.pending_exit_closes.remove(&source.location.pane);
                     return Ok(None);
                 }
-                let reserved = registry
-                    .close_destination(&previous, &layout, &source)
-                    .map(|location| {
-                        workspaces.reserve_view(
-                            registry,
-                            &source,
-                            location,
-                            source.route.writer_lease_generation,
-                            None,
-                            false,
-                        )
-                    })
-                    .transpose()?;
+                let dest = match registry.close_destination(&previous, &layout, &source) {
+                    None => ExitedDestination::None,
+                    Some(location) if layout.is_plugin_pane(location) => {
+                        ExitedDestination::Plugin(location)
+                    }
+                    Some(location) => ExitedDestination::Terminal(workspaces.reserve_view(
+                        registry,
+                        &source,
+                        location,
+                        source.route.writer_lease_generation,
+                        None,
+                        false,
+                    )?),
+                };
                 registry.closing.push(target);
-                Ok(Some((
-                    reserved,
-                    Closing(workspaces.registry.clone(), target),
-                )))
+                Ok(Some((dest, Closing(workspaces.registry.clone(), target))))
             })
             .await?;
-        let Some((reserved, _closing)) = reservation else {
+        let Some((dest, _closing)) = reservation else {
             return Ok(Closed::Detached);
         };
 
-        let destination = reserved.as_ref().map(|reserved| reserved.location.pane);
-        let (reserved_parts, mut reservation) = match reserved {
-            Some(reserved) => (
-                Some((
-                    reserved.location,
-                    reserved.terminal,
-                    reserved.spec,
-                    reserved.events,
-                )),
-                Some(reserved.reservation),
-            ),
-            None => (None, None),
+        let (destination, reserved_parts, mut reservation, plugin_dest) = match dest {
+            ExitedDestination::None => (None, None, None, None),
+            ExitedDestination::Plugin(location) => (None, None, None, Some(location)),
+            ExitedDestination::Terminal(ReservedSwitch::Terminal(term)) => {
+                let ReservedSwitchTerminal {
+                    location,
+                    terminal,
+                    spec,
+                    events,
+                    reservation,
+                    ..
+                } = *term;
+                (
+                    Some(location.pane),
+                    Some((location, terminal, spec, events)),
+                    Some(reservation),
+                    None,
+                )
+            }
+            ExitedDestination::Terminal(ReservedSwitch::Plugin { location, .. }) => {
+                (None, None, None, Some(location))
+            }
         };
-        let next = match reserved_parts {
-            Some((location, terminal, spec, events)) => self
+        let next = match (reserved_parts, plugin_dest) {
+            (Some((location, terminal, spec, events)), _) => self
                 .open_close_destination(location, terminal, spec, events)
                 .await
                 .ok(),
-            None => None,
+            (None, Some(location)) => {
+                old.route
+                    .view_revision
+                    .checked_add(1)
+                    .map(|next_revision| Active {
+                        location,
+                        viewport: old.viewport,
+                        route: ClientRoute {
+                            client_id: old.route.client_id,
+                            connection_generation: old.route.connection_generation,
+                            view_revision: next_revision,
+                            writer_lease_generation: old.route.writer_lease_generation,
+                            terminal_id: None,
+                        },
+                        target: ActiveTarget::Plugin,
+                        resume_token: None,
+                        terminal_colors: old.terminal_colors.clone(),
+                    })
+            }
+            (None, None) => None,
         };
 
         self.registry
@@ -268,10 +333,10 @@ impl Workspaces {
         events: corvid_async::mpsc::Receiver<crate::terminal::Event>,
     ) -> Reply<Active> {
         let active = open_pane(terminal, location, spec, events).await?;
-        active
-            .terminal
-            .activate(active.route, active.viewport)
-            .await?;
+        let (handle, route) = active
+            .terminal_handle()
+            .expect("close destination must be a terminal");
+        handle.activate(route, active.viewport).await?;
         Ok(active)
     }
 }
@@ -285,8 +350,15 @@ impl Registry {
     ) -> Option<Location> {
         let here = old.location;
         let client = old.route.client_id;
+        let plugin_panes_enabled = self
+            .clients
+            .get(&client)
+            .is_some_and(|c| c.plugin_panes_enabled);
         let available_pane = |workspace, tab| {
             layout.panes(workspace, tab).into_iter().find(|location| {
+                if layout.is_plugin_pane(*location) {
+                    return plugin_panes_enabled && self.check_not_closing(*location).is_ok();
+                }
                 self.slots
                     .get(&location.pane)
                     .is_some_and(|slot| !slot.reserved && slot.terminal.has_live_terminal())

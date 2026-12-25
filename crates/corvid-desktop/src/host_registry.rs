@@ -893,6 +893,7 @@ mod tests {
                         title: "Agent".into(),
                         resume_info: None,
                         saved_snapshot_unix_secs: None,
+                        plugin_pane: None,
                         body: Some(Node::PaneId(pane_id.to_string())),
                     }],
                 }],

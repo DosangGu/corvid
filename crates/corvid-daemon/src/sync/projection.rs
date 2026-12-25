@@ -87,10 +87,25 @@ fn flatten(
     let index = nodes.len();
     nodes.push(LayoutNodeState::default());
     let body = match node {
-        Node::Pane { id, .. } => {
-            nodes[index].title = corvid_core::layout::pane_name(*id, *ordinal, titles);
-            nodes[index].resume_info = resumes.get(id).cloned();
-            nodes[index].saved_snapshot_unix_secs = saved_snapshots.get(id).copied();
+        Node::Pane { id, content, .. } => {
+            nodes[index].title =
+                corvid_core::layout::pane_name_with_content(*id, *ordinal, content, titles);
+            match content {
+                corvid_core::layout::PaneContent::Terminal => {
+                    nodes[index].resume_info = resumes.get(id).cloned();
+                    nodes[index].saved_snapshot_unix_secs = saved_snapshots.get(id).copied();
+                    nodes[index].plugin_pane = None;
+                }
+                corvid_core::layout::PaneContent::Plugin(spec) => {
+                    nodes[index].resume_info = None;
+                    nodes[index].saved_snapshot_unix_secs = None;
+                    nodes[index].plugin_pane = Some(corvid_protocol::wire::PluginPaneState {
+                        plugin_id: spec.plugin_id.clone(),
+                        view_kind: spec.view_kind.clone(),
+                        state_json: spec.state_json.clone(),
+                    });
+                }
+            }
             *ordinal += 1;
             NodeBody::PaneId(id.to_string())
         }

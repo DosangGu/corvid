@@ -4,6 +4,8 @@ pub(crate) mod directories;
 mod focus;
 pub(crate) mod io;
 mod leases;
+#[cfg(all(test, unix))]
+mod plugin_panes_tests;
 mod resolver;
 mod restore;
 
@@ -74,6 +76,48 @@ pub(crate) struct AttachTarget {
     pub(crate) offer_recovery: bool,
     pub(crate) terminal_colors: Option<Box<corvid_protocol::wire::TerminalColors>>,
     pub(crate) palette_shortcut_hint: Option<String>,
+    pub(crate) plugin_panes_enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClientRoute {
+    pub(crate) client_id: Uuid,
+    pub(crate) connection_generation: u64,
+    pub(crate) view_revision: u64,
+    pub(crate) writer_lease_generation: u64,
+    pub(crate) terminal_id: Option<Uuid>,
+}
+
+impl ClientRoute {
+    pub(crate) fn terminal_route(self) -> Option<InputRoute> {
+        self.terminal_id.map(|terminal_id| InputRoute {
+            client_id: self.client_id,
+            connection_generation: self.connection_generation,
+            view_revision: self.view_revision,
+            terminal_id,
+            writer_lease_generation: self.writer_lease_generation,
+        })
+    }
+}
+
+impl From<InputRoute> for ClientRoute {
+    fn from(route: InputRoute) -> Self {
+        Self {
+            client_id: route.client_id,
+            connection_generation: route.connection_generation,
+            view_revision: route.view_revision,
+            writer_lease_generation: route.writer_lease_generation,
+            terminal_id: Some(route.terminal_id),
+        }
+    }
+}
+
+pub(crate) enum ActiveTarget {
+    Terminal {
+        terminal: TerminalHandle,
+        events: mpsc::Receiver<Event>,
+    },
+    Plugin,
 }
 
 #[derive(Debug)]
@@ -91,9 +135,8 @@ impl From<ProtocolFault> for AttachFailure {
 pub(crate) struct Active {
     pub(crate) location: Location,
     pub(crate) viewport: TuiViewport,
-    pub(crate) route: InputRoute,
-    pub(crate) terminal: TerminalHandle,
-    pub(crate) events: mpsc::Receiver<Event>,
+    pub(crate) route: ClientRoute,
+    pub(crate) target: ActiveTarget,
     pub(crate) resume_token: Option<Uuid>,
     pub(crate) terminal_colors: Option<Box<corvid_protocol::wire::TerminalColors>>,
 }
@@ -102,7 +145,7 @@ pub(crate) struct Active {
 pub(super) struct View {
     pub(super) location: Location,
     pub(super) viewport: TuiViewport,
-    pub(super) route: InputRoute,
+    pub(super) route: ClientRoute,
 }
 
 impl Active {
@@ -113,6 +156,24 @@ impl Active {
             route: self.route,
         }
     }
+
+    pub(crate) fn terminal_handle(&self) -> Option<(&TerminalHandle, InputRoute)> {
+        match (&self.target, self.route.terminal_route()) {
+            (ActiveTarget::Terminal { terminal, .. }, Some(route)) => Some((terminal, route)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn terminal_events_mut(&mut self) -> Option<&mut mpsc::Receiver<Event>> {
+        match &mut self.target {
+            ActiveTarget::Terminal { events, .. } => Some(events),
+            ActiveTarget::Plugin => None,
+        }
+    }
+
+    pub(crate) fn is_plugin_pane(&self) -> bool {
+        matches!(self.target, ActiveTarget::Plugin)
+    }
 }
 
 pub(crate) struct Switched {
@@ -120,7 +181,7 @@ pub(crate) struct Switched {
     pub(crate) paste_discarded: bool,
 }
 
-struct ReservedAttach {
+struct ReservedAttachTerminal {
     location: Location,
     generation: u64,
     terminal: TerminalHandle,
@@ -129,13 +190,26 @@ struct ReservedAttach {
     reservation: SlotReservation,
 }
 
-struct ReservedSwitch {
+enum ReservedAttach {
+    Terminal(Box<ReservedAttachTerminal>),
+    Plugin { location: Location, generation: u64 },
+}
+
+struct ReservedSwitchTerminal {
     location: Location,
     terminal: TerminalHandle,
     spec: AttachSpec,
     events: mpsc::Receiver<Event>,
     created_layout: bool,
-    pub(super) reservation: SlotReservation,
+    reservation: SlotReservation,
+}
+
+enum ReservedSwitch {
+    Terminal(Box<ReservedSwitchTerminal>),
+    Plugin {
+        location: Location,
+        created_layout: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -181,6 +255,7 @@ pub(crate) struct Registry {
 struct Client {
     generation: u64,
     keymap: Keymap,
+    plugin_panes_enabled: bool,
     resume_token: Option<Uuid>,
     terminal_colors: Option<Box<corvid_protocol::wire::TerminalColors>>,
     palette_shortcut_hint: Option<String>,
@@ -191,7 +266,7 @@ struct Client {
 }
 
 struct ClientView {
-    route: InputRoute,
+    route: ClientRoute,
     location: Location,
     viewport: Viewport,
     input_mode: InputMode,
@@ -233,7 +308,7 @@ impl Workspaces {
         let active = active.view();
         self.registry
             .request(move |registry| {
-                registry.require_pane_writer(active.route.client_id, active.location)?;
+                registry.require_workspace_control(active.route.client_id, active.location)?;
                 if !registry
                     .clients
                     .get(&active.route.client_id)
@@ -314,6 +389,12 @@ impl Workspaces {
             plugins: crate::plugins::PluginBridge::default(),
             snapshots,
         }
+    }
+
+    pub(crate) fn subscribe_display(
+        &self,
+    ) -> corvid_async::watch::Receiver<crate::sync::metadata::DisplayLayout> {
+        self.metadata.subscribe_display()
     }
 
     pub(crate) fn plugins(&self) -> &crate::plugins::PluginBridge {
@@ -489,6 +570,37 @@ impl Workspaces {
             .await
     }
 
+    pub(crate) async fn update_plugin_pane(
+        &self,
+        active: &Active,
+        location: Location,
+        title: Option<Option<String>>,
+        state_json: Option<Option<String>>,
+    ) -> Reply<()> {
+        let active = active.view();
+        self.registry
+            .request(move |registry| {
+                registry.require_route(active.route)?;
+                registry.require_workspace_control(active.route.client_id, active.location)?;
+                if location.workspace != active.location.workspace {
+                    return Err(writer_required());
+                }
+                let mut layout = registry.metadata.layout();
+                if !layout.is_plugin_pane(location) {
+                    return Err(ProtocolFault::new(
+                        "InvalidArgument",
+                        "target pane is not a plugin pane",
+                    ));
+                }
+                Arc::make_mut(&mut layout)
+                    .update_plugin_pane(location, title, state_json)
+                    .map_err(|_| invalid_layout())?;
+                registry.publish_layout(layout, Vec::new());
+                Ok(())
+            })
+            .await
+    }
+
     pub(crate) async fn attach(
         &self,
         client: Uuid,
@@ -496,14 +608,7 @@ impl Workspaces {
         disconnect: Option<oneshot::Sender<()>>,
     ) -> Result<Active, AttachFailure> {
         let mut checked = None;
-        let ReservedAttach {
-            location,
-            generation,
-            terminal,
-            previous,
-            resume_token,
-            mut reservation,
-        } = loop {
+        let reserved = loop {
             let validation = checked.clone();
             let (original, reservation) = self
                 .transaction(move |registry, workspaces| {
@@ -522,6 +627,73 @@ impl Workspaces {
                 }
             }
         };
+        let plugin_panes_enabled = target.plugin_panes_enabled;
+        let (location, generation, terminal, previous, resume_token, mut reservation) =
+            match reserved {
+                ReservedAttach::Plugin {
+                    location,
+                    generation,
+                } => {
+                    let route = ClientRoute {
+                        client_id: client,
+                        connection_generation: generation,
+                        view_revision: 1,
+                        writer_lease_generation: generation,
+                        terminal_id: None,
+                    };
+                    let active = Active {
+                        location,
+                        viewport: target.viewport,
+                        route,
+                        target: ActiveTarget::Plugin,
+                        resume_token: None,
+                        terminal_colors: target.terminal_colors.clone(),
+                    };
+                    let view = active.view();
+                    let terminal_colors = active.terminal_colors.clone();
+                    let palette_shortcut_hint = target.palette_shortcut_hint.clone();
+                    self.registry
+                        .request(move |registry| {
+                            registry.clients.insert(
+                                client,
+                                Client {
+                                    generation,
+                                    keymap: target.keymap,
+                                    plugin_panes_enabled,
+                                    resume_token: None,
+                                    terminal_colors,
+                                    palette_shortcut_hint,
+                                    view: None,
+                                    tabs: HashMap::new(),
+                                    workspaces: HashMap::new(),
+                                    disconnect,
+                                },
+                            );
+                            registry.record_view(&view);
+                        })
+                        .await;
+                    self.sync_idle_viewports(&active).await;
+                    return Ok(active);
+                }
+                ReservedAttach::Terminal(term) => {
+                    let ReservedAttachTerminal {
+                        location,
+                        generation,
+                        terminal,
+                        previous,
+                        resume_token,
+                        reservation,
+                    } = *term;
+                    (
+                        location,
+                        generation,
+                        terminal,
+                        previous,
+                        resume_token,
+                        reservation,
+                    )
+                }
+            };
         let (events, receiver) = mpsc::channel(EVENT_CAPACITY);
         let terminal_colors = target.terminal_colors.clone();
         let palette_shortcut_hint = target.palette_shortcut_hint.clone();
@@ -545,9 +717,11 @@ impl Workspaces {
                     Active {
                         location,
                         viewport: target.viewport,
-                        route,
-                        terminal,
-                        events: receiver,
+                        route: ClientRoute::from(route),
+                        target: ActiveTarget::Terminal {
+                            terminal,
+                            events: receiver,
+                        },
                         resume_token: None,
                         terminal_colors,
                     },
@@ -571,9 +745,9 @@ impl Workspaces {
                 match opened {
                     Ok((active, _))
                         if target.terminal_id.is_some_and(|tid| {
-                            !registry
-                                .live_terminal(tid)
-                                .is_ok_and(|found| found == (location, active.route.terminal_id))
+                            !registry.live_terminal(tid).is_ok_and(|found| {
+                                Some(found.1) == active.route.terminal_id && found.0 == location
+                            })
                         }) =>
                     {
                         Ok((active, true))
@@ -593,6 +767,7 @@ impl Workspaces {
                             Client {
                                 generation,
                                 keymap: target.keymap,
+                                plugin_panes_enabled,
                                 resume_token,
                                 terminal_colors: active.terminal_colors.clone(),
                                 palette_shortcut_hint,
@@ -648,7 +823,9 @@ impl Workspaces {
             self.sync_idle_viewports(&stale).await;
             return Ok(stale);
         }
-        let _ = stale.terminal.retire_view(stale.route).await;
+        if let Some((terminal, route)) = stale.terminal_handle() {
+            let _ = terminal.retire_view(route).await;
+        }
         self.release(client).await;
         Err(target_gone().into())
     }
@@ -673,6 +850,32 @@ impl Workspaces {
             && let Some(view) = registry.writer_view(location.workspace)
         {
             location = view.location;
+        }
+        if layout.is_plugin_pane(location) {
+            if !target.plugin_panes_enabled {
+                return Err(ProtocolFault::new(
+                    "UnsupportedCapability",
+                    "plugin panes were not negotiated",
+                )
+                .into());
+            }
+            if target.take_over
+                || target.resume_token.is_some()
+                || target.expected_terminal.is_some()
+                || target.launch.as_ref().is_some_and(|l| !l.if_empty)
+            {
+                return Err(ProtocolFault::new(
+                    "InvalidArgument",
+                    "cannot launch, take over, or resume a plugin pane",
+                )
+                .into());
+            }
+            registry.check_not_closing(location)?;
+            let generation = registry.next_generation()?;
+            return Ok(ReservedAttach::Plugin {
+                location,
+                generation,
+            });
         }
         if let Some(terminal) = target.expected_terminal
             && registry.terminals.get(&terminal) != Some(&location)
@@ -731,7 +934,7 @@ impl Workspaces {
         if previous.is_none() {
             registry.insert_claim(location, client, generation);
         }
-        Ok(ReservedAttach {
+        Ok(ReservedAttach::Terminal(Box::new(ReservedAttachTerminal {
             location,
             generation,
             terminal,
@@ -744,7 +947,7 @@ impl Workspaces {
                 cleanup_created_layout: created_layout.then_some(location),
                 armed: true,
             },
-        })
+        })))
     }
 
     pub(crate) async fn set_client_colors(
@@ -775,7 +978,7 @@ impl Workspaces {
 
                 let source_workspace = active.location.workspace;
                 let client = active.route.client_id;
-                registry.require_pane_writer(client, active.location)?;
+                registry.require_workspace_control(client, active.location)?;
 
                 let mut layout = registry.metadata.layout();
                 let source = layout
@@ -788,7 +991,22 @@ impl Workspaces {
                 }) {
                     return Err(input_busy());
                 }
-                let terminal = registry.movable_terminal(source)?;
+                let is_plugin = layout.is_plugin_pane(source);
+                let terminal = if is_plugin {
+                    if registry
+                        .clients
+                        .values()
+                        .any(|c| c.view.as_ref().is_some_and(|v| v.location == source))
+                    {
+                        return Err(ProtocolFault::new(
+                            "InputBusy",
+                            "select another tab before moving this plugin pane",
+                        ));
+                    }
+                    None
+                } else {
+                    Some(registry.movable_terminal(source)?)
+                };
                 let location = Arc::make_mut(&mut layout)
                     .move_pane_tab(source, destination)
                     .map_err(|_| {
@@ -798,16 +1016,16 @@ impl Workspaces {
                         )
                     })?;
 
-                registry
-                    .slots
-                    .get_mut(&location.pane)
-                    .expect("validated terminal slot")
-                    .workspace = destination;
-                registry.terminals.insert(terminal, location);
-                let terminal_proj = registry
-                    .terminal_projection_for(terminal)
-                    .into_iter()
-                    .collect();
+                let mut terminal_proj = Vec::new();
+                if let Some(terminal) = terminal {
+                    registry
+                        .slots
+                        .get_mut(&location.pane)
+                        .expect("validated terminal slot")
+                        .workspace = destination;
+                    registry.terminals.insert(terminal, location);
+                    terminal_proj.extend(registry.terminal_projection_for(terminal));
+                }
                 registry.publish_layout(layout, terminal_proj);
                 Ok(TabMoved {
                     location: Some(projection::selection(location)),
@@ -845,11 +1063,17 @@ impl Workspaces {
         let (handle, cwd, old_view, client_resume_token, mut reservation) = self
             .transaction(move |registry, workspaces| {
                 let client = registry.clients.get(&client_id).ok_or_else(target_gone)?;
-                registry.require_pane_writer(client_id, target)?;
                 let layout = registry.metadata.layout();
                 if !layout.contains(target) {
                     return Err(target_gone());
                 }
+                if layout.is_plugin_pane(target) {
+                    return Err(ProtocolFault::new(
+                        "InvalidArgument",
+                        "cannot restart a plugin pane as a terminal",
+                    ));
+                }
+                registry.require_pane_writer(client_id, target)?;
                 registry.check_pane_available(client_id, target)?;
                 if registry
                     .closing
@@ -896,7 +1120,7 @@ impl Workspaces {
                 && let Some((viewport, input_mode)) = old_view
             {
                 client.view = Some(ClientView {
-                    route,
+                    route: ClientRoute::from(route),
                     location: target,
                     viewport,
                     input_mode,
@@ -920,7 +1144,7 @@ impl Workspaces {
 
     pub(crate) async fn reorder_tab(
         &self,
-        route: InputRoute,
+        route: ClientRoute,
         workspace: Uuid,
         tab: Uuid,
         placement: TabPlacement,
@@ -1004,14 +1228,7 @@ impl Workspaces {
         destination: Destination,
     ) -> Reply<Option<Switched>> {
         let mut checked = None;
-        let ReservedSwitch {
-            location,
-            terminal,
-            spec,
-            events,
-            created_layout,
-            mut reservation,
-        } = loop {
+        let reserved = loop {
             match self
                 .reserve_switch(old, destination.clone(), checked.clone())
                 .await
@@ -1027,33 +1244,102 @@ impl Workspaces {
                 }
             }
         };
-        let result = transition(old, terminal, location, spec, events).await;
-        let client = old.route.client_id;
-        self.transaction(move |registry, workspaces| {
-            reservation.disarm();
-            if let Some(slot) = registry.slots.get_mut(&location.pane) {
-                slot.reserved = false;
-            }
-            if let Ok(switched) = &result {
-                registry.record_view(&switched.active.view());
-            } else {
-                registry.remove_pane_claim(location.pane, client);
-                if created_layout && !registry.has_live_at(location) {
-                    if let Some(slot) = registry.slots.remove(&location.pane) {
-                        registry.retired.push(slot.task);
-                    }
-                    let mut current = workspaces.metadata.layout();
-                    if Arc::make_mut(&mut current)
-                        .close(CloseTarget::Pane(location))
-                        .is_ok()
-                    {
-                        registry.publish_layout(current, Vec::new());
-                    }
+        match reserved {
+            ReservedSwitch::Plugin {
+                location,
+                created_layout,
+            } => {
+                let transition_result: Reply<(u64, bool)> = async {
+                    let paste_discarded = match old.terminal_handle() {
+                        Some((terminal, route)) => terminal.fence(route).await?,
+                        None => false,
+                    };
+                    let next_revision = old.route.view_revision.checked_add(1).ok_or_else(limit)?;
+                    Ok((next_revision, paste_discarded))
                 }
+                .await;
+                let (next_revision, paste_discarded) = match transition_result {
+                    Ok(ok) => ok,
+                    Err(fault) => {
+                        if created_layout {
+                            self.transaction(move |registry, workspaces| {
+                                let mut current = workspaces.metadata.layout();
+                                if Arc::make_mut(&mut current)
+                                    .close(CloseTarget::Pane(location))
+                                    .is_ok()
+                                {
+                                    registry.publish_layout(current, Vec::new());
+                                }
+                            })
+                            .await;
+                        }
+                        return Err(fault);
+                    }
+                };
+                let next_route = ClientRoute {
+                    client_id: old.route.client_id,
+                    connection_generation: old.route.connection_generation,
+                    view_revision: next_revision,
+                    writer_lease_generation: old.route.writer_lease_generation,
+                    terminal_id: None,
+                };
+                let active = Active {
+                    location,
+                    viewport: old.viewport,
+                    route: next_route,
+                    target: ActiveTarget::Plugin,
+                    resume_token: None,
+                    terminal_colors: old.terminal_colors.clone(),
+                };
+                let view = active.view();
+                self.registry
+                    .request(move |registry| {
+                        registry.record_view(&view);
+                    })
+                    .await;
+                Ok(Some(Switched {
+                    active,
+                    paste_discarded,
+                }))
             }
-            result.map(Some)
-        })
-        .await
+            ReservedSwitch::Terminal(term) => {
+                let ReservedSwitchTerminal {
+                    location,
+                    terminal,
+                    spec,
+                    events,
+                    created_layout,
+                    mut reservation,
+                } = *term;
+                let result = transition(old, terminal, location, spec, events).await;
+                let client = old.route.client_id;
+                self.transaction(move |registry, workspaces| {
+                    reservation.disarm();
+                    if let Some(slot) = registry.slots.get_mut(&location.pane) {
+                        slot.reserved = false;
+                    }
+                    if let Ok(switched) = &result {
+                        registry.record_view(&switched.active.view());
+                    } else {
+                        registry.remove_pane_claim(location.pane, client);
+                        if created_layout && !registry.has_live_at(location) {
+                            if let Some(slot) = registry.slots.remove(&location.pane) {
+                                registry.retired.push(slot.task);
+                            }
+                            let mut current = workspaces.metadata.layout();
+                            if Arc::make_mut(&mut current)
+                                .close(CloseTarget::Pane(location))
+                                .is_ok()
+                            {
+                                registry.publish_layout(current, Vec::new());
+                            }
+                        }
+                    }
+                    result.map(Some)
+                })
+                .await
+            }
+        }
     }
 
     async fn reserve_switch(
@@ -1076,6 +1362,31 @@ impl Workspaces {
                 return Ok(None);
             }
             let client = old.route.client_id;
+            if layout.is_plugin_pane(location) {
+                if !registry.clients[&client].plugin_panes_enabled {
+                    return Err(ProtocolFault::new(
+                        "UnsupportedCapability",
+                        "plugin panes were not negotiated",
+                    )
+                    .into());
+                }
+                if launch.is_some() {
+                    return Err(ProtocolFault::new(
+                        "InvalidArgument",
+                        "cannot launch a terminal in a plugin pane",
+                    )
+                    .into());
+                }
+                registry.check_not_closing(location)?;
+                let existed = workspaces.metadata.layout().contains(location);
+                if !existed {
+                    registry.publish_layout(layout, Vec::new());
+                }
+                return Ok(Some(ReservedSwitch::Plugin {
+                    location,
+                    created_layout: !existed,
+                }));
+            }
             registry.check_pane_available(client, location)?;
             let lease_generation = old.route.writer_lease_generation;
             let existed = workspaces.metadata.layout().contains(location);
@@ -1087,7 +1398,9 @@ impl Workspaces {
                 launch,
                 !existed,
             )?;
-            if reserved.spec.launch.is_some() {
+            if let ReservedSwitch::Terminal(term) = &reserved
+                && term.spec.launch.is_some()
+            {
                 registry.publish_layout(layout, Vec::new());
             }
             Ok(Some(reserved))
@@ -1408,7 +1721,7 @@ impl Registry {
 
     pub(crate) fn reorder_tab(
         &mut self,
-        route: InputRoute,
+        route: ClientRoute,
         workspace: Uuid,
         tab: Uuid,
         placement: TabPlacement,
@@ -1421,7 +1734,7 @@ impl Registry {
         if workspace != active.location.workspace {
             return Err(writer_required());
         }
-        self.require_pane_writer(route.client_id, active.location)?;
+        self.require_workspace_control(route.client_id, active.location)?;
         self.require_publication()?;
 
         let affects_reorder = |id| id == tab || placement.anchor() == Some(id);
@@ -1810,7 +2123,7 @@ impl Registry {
             if client
                 .view
                 .as_ref()
-                .is_some_and(|view| view.route.terminal_id == id)
+                .is_some_and(|view| view.route.terminal_id == Some(id))
             {
                 if let Some(view) = &client.view {
                     self.pane_claims.remove(&view.location.pane);
@@ -1871,25 +2184,27 @@ impl Registry {
 
     fn set_view(&mut self, active: &View) -> bool {
         let route = active.route;
-        let view = self
-            .terminals
-            .contains_key(&route.terminal_id)
-            .then_some(ClientView {
-                route,
-                location: active.location,
-                viewport: active.viewport.outer,
-                input_mode: InputMode::Passthrough,
-            });
+        let layout = self.metadata.layout();
+        let valid_view = match route.terminal_id {
+            Some(tid) => self.terminals.contains_key(&tid),
+            None => layout.is_plugin_pane(active.location),
+        };
+        let view = valid_view.then_some(ClientView {
+            route,
+            location: active.location,
+            viewport: active.viewport.outer,
+            input_mode: InputMode::Passthrough,
+        });
         if let Some(client) = self.clients.get_mut(&route.client_id)
             && client.generation == route.connection_generation
         {
             if view.is_some()
+                && let Some(tid) = route.terminal_id
                 && let Some(slot) = self.slots.get_mut(&active.location.pane)
             {
-                slot.resume_token = client.resume_token.map(|token| (route.terminal_id, token));
+                slot.resume_token = client.resume_token.map(|token| (tid, token));
             }
             if view.is_some() {
-                let layout = self.metadata.layout();
                 self.workspace_viewports.retain(|workspace, _| {
                     layout.locations().any(|loc| loc.workspace == *workspace)
                 });
@@ -1905,20 +2220,29 @@ impl Registry {
                     .insert(active.location.workspace, active.location);
             }
             client.view = view;
-            self.pane_claims.retain(|pane, claim| {
-                claim.client != route.client_id || *pane == active.location.pane
-            });
+            match route.terminal_id {
+                Some(_) => {
+                    self.pane_claims.retain(|pane, claim| {
+                        claim.client != route.client_id || *pane == active.location.pane
+                    });
+                }
+                None => {
+                    self.pane_claims
+                        .retain(|_, claim| claim.client != route.client_id);
+                }
+            }
             return true;
         }
         false
     }
 
     pub(crate) fn record_input_mode(&mut self, route: InputRoute, mode: InputMode) {
+        let client_route = ClientRoute::from(route);
         if let Some(view) = self
             .clients
             .get_mut(&route.client_id)
             .and_then(|client| client.view.as_mut())
-            && view.route == route
+            && view.route == client_route
             && view.input_mode != mode
         {
             view.input_mode = mode;
@@ -1959,13 +2283,16 @@ impl Registry {
                 tabs: client.keymap.tabs,
                 panes: client.keymap.panes,
             }),
-            pane_writer_view: view.map(|view| PaneWriterView {
-                terminal_id: view.route.terminal_id.to_string(),
-                selection: Some(projection::selection(view.location)),
-                view_revision: view.route.view_revision,
-                viewport: Some(viewport(view)),
-                input_mode: mode(view),
-                lease_generation: view.route.writer_lease_generation,
+            pane_writer_view: view.and_then(|view| {
+                let terminal_id = view.route.terminal_id?;
+                Some(PaneWriterView {
+                    terminal_id: terminal_id.to_string(),
+                    selection: Some(projection::selection(view.location)),
+                    view_revision: view.route.view_revision,
+                    viewport: Some(viewport(view)),
+                    input_mode: mode(view),
+                    lease_generation: view.route.writer_lease_generation,
+                })
             }),
         })
     }
@@ -2069,9 +2396,11 @@ async fn open_pane(
     Ok(Active {
         location,
         viewport,
-        route,
-        terminal,
-        events: receiver,
+        route: ClientRoute::from(route),
+        target: ActiveTarget::Terminal {
+            terminal,
+            events: receiver,
+        },
         resume_token: None,
         terminal_colors,
     })
@@ -2085,11 +2414,14 @@ async fn transition(
     events: mpsc::Receiver<Event>,
 ) -> Reply<Switched> {
     let active = open_pane(terminal, location, spec, events).await?;
-    let paste_discarded = old.terminal.fence(old.route).await?;
-    active
-        .terminal
-        .activate(active.route, active.viewport)
-        .await?;
+    let paste_discarded = match old.terminal_handle() {
+        Some((old_terminal, old_route)) => old_terminal.fence(old_route).await?,
+        None => false,
+    };
+    let (next_terminal, next_route) = active
+        .terminal_handle()
+        .expect("opened pane must be a terminal");
+    next_terminal.activate(next_route, active.viewport).await?;
     Ok(Switched {
         active,
         paste_discarded,
@@ -2361,12 +2693,13 @@ mod restart_tests {
                     offer_recovery: false,
                     terminal_colors: None,
                     palette_shortcut_hint: None,
+                    plugin_panes_enabled: false,
                 },
                 None,
             )
             .await
             .expect("attach");
-        let old_id = active.route.terminal_id;
+        let old_id = active.route.terminal_id.expect("terminal attach");
         assert!(active.resume_token.is_some());
 
         // B-08: Dropping an armed SlotReservation clears slot.reserved cleanly.
@@ -2402,7 +2735,7 @@ mod restart_tests {
                 let view_ok = registry.clients[&client_id]
                     .view
                     .as_ref()
-                    .is_some_and(|v| v.route == new_route && v.location == location);
+                    .is_some_and(|v| v.route == new_route.into() && v.location == location);
                 let claim_ok = registry
                     .pane_claims
                     .get(&location.pane)
@@ -2474,6 +2807,7 @@ mod restart_tests {
             offer_recovery: false,
             terminal_colors: None,
             palette_shortcut_hint: None,
+            plugin_panes_enabled: false,
         }
     }
 
@@ -2557,13 +2891,13 @@ mod restart_tests {
         drop(active2);
         workspaces.release(client2).await;
 
-        active1
-            .terminal
+        let (term1, route1) = active1.terminal_handle().expect("terminal handle");
+        term1
             .action(
                 client1,
                 None,
                 Action::Resize {
-                    connection_generation: active1.route.connection_generation,
+                    connection_generation: route1.connection_generation,
                     viewport: portrait,
                     cell_width_px: 0,
                     cell_height_px: 0,

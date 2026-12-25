@@ -8,8 +8,9 @@ use uuid::Uuid;
 
 use super::actor::RegistryActor;
 use super::{
-    Active, ClientView, EVENT_CAPACITY, MAX_PTY_WORKERS, Registry, Reply, ReservedSwitch, View,
-    Workspaces, busy, disconnect_client, input_busy, limit, target_gone, writer_required,
+    Active, ClientView, EVENT_CAPACITY, MAX_PTY_WORKERS, Registry, Reply, ReservedSwitch,
+    ReservedSwitchTerminal, View, Workspaces, busy, disconnect_client, input_busy, limit,
+    target_gone, writer_required,
 };
 use crate::runtime::executor::Task;
 use crate::terminal::{AttachSpec, Launch, TerminalHandle};
@@ -93,7 +94,7 @@ impl Workspaces {
                 let caller = active.route.client_id;
                 let workspace = active.location.workspace;
                 registry.require_route(active.route)?;
-                registry.require_pane_writer(caller, active.location)?;
+                registry.require_workspace_control(caller, active.location)?;
                 let mut count = 0;
                 for (id, client) in &mut registry.clients {
                     if *id != caller
@@ -157,7 +158,7 @@ impl Workspaces {
             palette_shortcut_hint,
             events,
         };
-        Ok(ReservedSwitch {
+        Ok(ReservedSwitch::Terminal(Box::new(ReservedSwitchTerminal {
             location,
             terminal,
             spec,
@@ -170,7 +171,7 @@ impl Workspaces {
                 cleanup_created_layout: created_layout.then_some(location),
                 armed: true,
             },
-        })
+        })))
     }
 
     pub(super) fn reserve_slot(
@@ -245,7 +246,7 @@ impl Registry {
         self.clients
             .values()
             .filter_map(|client| client.view.as_ref())
-            .filter(|view| view.location.workspace == workspace)
+            .filter(|view| view.location.workspace == workspace && view.route.terminal_id.is_some())
             .max_by_key(|view| view.route.connection_generation)
     }
 
@@ -258,7 +259,8 @@ impl Registry {
             .get(&claim.client)
             .and_then(|client| client.view.as_ref())
             .filter(|view| view.location == location)
-            .map(|view| Some(view.route))
+            .and_then(|view| view.route.terminal_route())
+            .map(Some)
             .ok_or_else(busy)
     }
 
@@ -279,7 +281,8 @@ impl Registry {
             .filter(|view| {
                 view.location == location && view.route.writer_lease_generation == claim.generation
             })
-            .map(|view| Some(view.route))
+            .and_then(|view| view.route.terminal_route())
+            .map(Some)
             .ok_or_else(busy)
     }
 
@@ -289,6 +292,32 @@ impl Registry {
             return Err(busy());
         }
         Ok(claim.generation)
+    }
+
+    pub(super) fn require_workspace_control(&self, client: Uuid, location: Location) -> Reply<()> {
+        if self
+            .writer_at(location)
+            .is_some_and(|claim| claim.client == client)
+        {
+            return Ok(());
+        }
+        if self
+            .clients
+            .get(&client)
+            .and_then(|c| c.view.as_ref())
+            .is_some_and(|view| {
+                view.location == location
+                    && view.route.terminal_id.is_none()
+                    && self.metadata.layout().is_plugin_pane(location)
+            })
+        {
+            return Ok(());
+        }
+        if self.writer_at(location).is_some() {
+            Err(busy())
+        } else {
+            Err(writer_required())
+        }
     }
 
     pub(super) fn check_not_closing(&self, location: Location) -> Reply<()> {

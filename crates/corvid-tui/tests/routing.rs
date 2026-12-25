@@ -2726,6 +2726,7 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
                 argv: vec![b"claude".to_vec()],
                 ..Default::default()
             }),
+            plugin_pane: None,
         }))
         .await;
         let Body::ViewChanged(view) = tui.next_body(&mut output).await else {
@@ -2784,6 +2785,7 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
                 argv: vec![b"claude".to_vec()],
                 ..Default::default()
             }),
+            plugin_pane: None,
         }))
         .await;
         let Body::Error(fault) = tui.next_body(&mut output).await else {
@@ -2959,6 +2961,7 @@ async fn create_view_launch_runs_with_shell_env_and_syncs_osc_title() {
                 argv: vec![b"custom-tool".to_vec(), b"--flag".to_vec()],
                 cwd: None,
             }),
+            plugin_pane: None,
         }))
         .await;
         let Body::ViewChanged(view) = tui.next_body(&mut output).await else {
@@ -3116,6 +3119,7 @@ async fn command_palette_and_launch_clean_exit_auto_close_and_switch_back() {
                 argv: vec![b"claude".to_vec()],
                 ..Default::default()
             }),
+            plugin_pane: None,
         }))
         .await;
         let Body::ViewChanged(created_view) = tui.next_body(&mut output).await else {
@@ -3218,6 +3222,7 @@ async fn nonzero_exit_holds_pane_for_inspection_and_closes_explicitly() {
                 argv: vec![b"claude".to_vec()],
                 ..Default::default()
             }),
+            plugin_pane: None,
         }))
         .await;
         let Body::ViewChanged(created) =
@@ -3389,6 +3394,7 @@ async fn shell_clean_exits_close_split_background_and_last_pane() {
                 argv: shell("printf 'SPLIT_READY\\n'; while IFS= read -r l; do [ \"$l\" = \"EXIT\" ] && exit 0; done"),
                 ..Default::default()
             }),
+            plugin_pane: None,
         }))
         .await;
         let Body::ViewChanged(split_view) = tui.next_body(&mut output).await else {
@@ -3412,6 +3418,7 @@ async fn shell_clean_exits_close_split_background_and_last_pane() {
                 )),
                 ..Default::default()
             }),
+            plugin_pane: None,
         }))
         .await;
         let Body::ViewChanged(bg_view) = tui.next_body(&mut output).await else {
@@ -3512,6 +3519,7 @@ async fn daemon_shutdown_preserves_layout_for_restart() {
                 argv: shell("sleep 30"),
                 ..Default::default()
             }),
+            plugin_pane: None,
         }))
         .await;
         let Body::ViewChanged(_) = tui.next_body(&mut output).await else {

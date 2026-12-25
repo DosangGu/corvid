@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use crate::wire::{LaunchPluginPane, PluginLaunchTarget, RegisterPluginCommands};
+use crate::wire::{
+    LaunchPluginPane, PluginLaunchTarget, PluginPaneCreate, PluginPaneState, RegisterPluginCommands,
+};
 
 pub const MAX_SERVICES_PER_PLUGIN: usize = 8;
 pub const MAX_SERVICE_TOPICS_PER_SUB: usize = 32;
@@ -33,6 +35,8 @@ pub const MAX_WORKSPACE_READ_BYTES: usize = 192 * 1024;
 pub const MAX_WORKSPACE_DIR_ENTRIES: usize = 512;
 pub const MAX_GIT_OUTPUT_BYTES: usize = 192 * 1024;
 pub const MAX_SCM_OUTPUT_BYTES: usize = 192 * 1024;
+pub const MAX_PLUGIN_PANE_STATE_BYTES: usize = 4 * 1024;
+pub const MAX_PLUGIN_PANE_TITLE_BYTES: usize = 128;
 
 pub fn sanitize_fault_message(msg: &str) -> String {
     let mut out = String::with_capacity(msg.len().min(512));
@@ -206,6 +210,41 @@ pub fn valid_launch_plugin_pane(req: &LaunchPluginPane) -> bool {
         && PluginLaunchTarget::try_from(req.target).is_ok()
         && valid_optional_uuid(req.host_id.as_deref())
         && valid_optional_uuid(req.workspace_id.as_deref())
+}
+
+pub fn valid_view_kind(kind: &str) -> bool {
+    valid_plugin_id(kind)
+}
+
+pub fn valid_plugin_pane_title(title: &str) -> bool {
+    !title.is_empty()
+        && title.len() <= MAX_PLUGIN_PANE_TITLE_BYTES
+        && !title.chars().any(crate::is_unsafe_char)
+}
+
+pub fn valid_plugin_pane_state_json(state_json: &str) -> bool {
+    state_json.len() <= MAX_PLUGIN_PANE_STATE_BYTES
+        && !state_json.contains('\0')
+        && serde_json::from_str::<serde_json::Value>(state_json).is_ok()
+}
+
+pub fn valid_plugin_pane_state(state: &PluginPaneState) -> bool {
+    valid_plugin_id(&state.plugin_id)
+        && valid_view_kind(&state.view_kind)
+        && state
+            .state_json
+            .as_deref()
+            .is_none_or(valid_plugin_pane_state_json)
+}
+
+pub fn valid_plugin_pane_create(create: &PluginPaneCreate) -> bool {
+    valid_plugin_id(&create.plugin_id)
+        && valid_view_kind(&create.view_kind)
+        && create.title.as_deref().is_none_or(valid_plugin_pane_title)
+        && create
+            .state_json
+            .as_deref()
+            .is_none_or(valid_plugin_pane_state_json)
 }
 
 #[cfg(test)]
