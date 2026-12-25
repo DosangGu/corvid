@@ -137,6 +137,7 @@ fn main() {
         "GHOSTTY_VT_PREBUILT_SHA256",
         "GHOSTTY_VT_PREBUILT_URL",
         "GHOSTTY_ZIG_SYSTEM_DIR",
+        "MISE_DATA_DIR",
         "ZIG",
     ] {
         println!("cargo:rerun-if-env-changed={knob}");
@@ -937,17 +938,26 @@ fn resolve_zig() -> PathBuf {
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    if let Ok(output) = Command::new("mise")
-        .args(["which", "zig"])
-        .current_dir(manifest_dir)
-        .output()
-        && output.status.success()
-    {
-        let zig = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-        if !zig.as_os_str().is_empty() {
-            check_zig_version(&zig);
-            return zig;
+    for mise in mise_candidates() {
+        if mise.is_absolute() && !mise.is_file() {
+            continue;
         }
+        if let Ok(output) = Command::new(&mise)
+            .args(["which", "zig"])
+            .current_dir(&manifest_dir)
+            .output()
+            && output.status.success()
+        {
+            let zig = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            if !zig.as_os_str().is_empty() {
+                check_zig_version(&zig);
+                return zig;
+            }
+        }
+    }
+
+    if let Some(zig) = mise_installed_zig() {
+        return zig;
     }
 
     match path_result {
@@ -959,6 +969,106 @@ fn resolve_zig() -> PathBuf {
             "corvid-ghostty-vt-sys could not find Zig 0.17.x: {error}\n\
              Install it with `mise install`, activate mise, or set ZIG to the Zig 0.17 binary."
         ),
+    }
+}
+
+fn mise_candidates() -> Vec<PathBuf> {
+    let mut candidates = vec![PathBuf::from("mise")];
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
+            candidates.push(PathBuf::from(home).join(".local").join("bin").join("mise"));
+        }
+        candidates.push(PathBuf::from("/opt/homebrew/bin/mise"));
+        candidates.push(PathBuf::from("/usr/local/bin/mise"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+            candidates.push(
+                PathBuf::from(profile)
+                    .join(".local")
+                    .join("bin")
+                    .join("mise.exe"),
+            );
+        }
+        if let Some(local_app_data) = env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty())
+        {
+            let local = PathBuf::from(local_app_data);
+            candidates.push(local.join("mise").join("mise.exe"));
+            candidates.push(
+                local
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("mise.exe"),
+            );
+        }
+    }
+    candidates
+}
+
+fn mise_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("MISE_DATA_DIR").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(xdg).join("mise"));
+        }
+        env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("mise")
+            })
+    }
+    #[cfg(windows)]
+    {
+        env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(|local| PathBuf::from(local).join("mise"))
+    }
+}
+
+fn mise_installed_zig() -> Option<PathBuf> {
+    let zig_dir = mise_data_dir()?.join("installs").join("zig");
+    let exe = if cfg!(windows) { "zig.exe" } else { "zig" };
+
+    let mut version_dirs = vec![zig_dir.join("0.17")];
+    if let Ok(entries) = fs::read_dir(&zig_dir) {
+        let mut patch_dirs: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_owned();
+                name.starts_with("0.17.").then(|| (name, entry.path()))
+            })
+            .collect();
+        patch_dirs.sort_by(|a, b| compare_version_desc(&a.0, &b.0));
+        version_dirs.extend(patch_dirs.into_iter().map(|(_, path)| path));
+    }
+
+    for dir in version_dirs {
+        for candidate in [dir.join("bin").join(exe), dir.join(exe)] {
+            if candidate.is_file()
+                && matches!(zig_version(&candidate), Ok(version) if version.starts_with("0.17."))
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn compare_version_desc(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse =
+        |text: &str| -> Option<Vec<u64>> { text.split('.').map(|s| s.parse().ok()).collect() };
+    match (parse(b), parse(a)) {
+        (Some(vb), Some(va)) => vb.cmp(&va).then_with(|| b.cmp(a)),
+        _ => b.cmp(a),
     }
 }
 
