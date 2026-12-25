@@ -5,7 +5,7 @@ use corvid_protocol::ProtocolFault;
 use super::*;
 use crate::terminal::session::prepare_destination;
 
-type Query = (u64, BrowseDirectories);
+type Query = (u64, BrowseDirectories, bool);
 type Updates = mpsc::UnboundedSender<Update>;
 type Channels = (
     watch::Sender<Query>,
@@ -33,8 +33,8 @@ impl Draft {
             }
             Update::Ready(prepared) => {
                 let supports_directory = prepared.supports_directory;
-                self.field = if prepared.supports_directory {
-                    Field::Folders
+                self.field = if supports_directory {
+                    Field::Folder
                 } else {
                     Field::Name
                 };
@@ -55,7 +55,13 @@ impl Draft {
                         return self.apply_listing(kind, listing);
                     }
                     Err(error) => {
-                        self.status = Some(crate::error_format::format_desktop_error(&error))
+                        self.status = Some(crate::error_format::format_desktop_error(&error));
+                        self.pending_tab_complete = false;
+                        if matches!(kind, FolderQuery::Complete) {
+                            self.listing = None;
+                            self.choice = None;
+                            self.selection_explicit = false;
+                        }
                     }
                 }
             }
@@ -65,24 +71,43 @@ impl Draft {
     }
 
     fn apply_listing(&mut self, kind: FolderQuery, listing: DirectoryListing) -> bool {
-        let reselect = match kind {
+        match kind {
             FolderQuery::Validate => {
                 self.folder.set(listing.directory);
                 self.propose_name(listing.folder_name);
                 return true;
             }
-            FolderQuery::Complete => None,
             FolderQuery::Browse { reselect } => {
-                self.folder.set(listing.directory.clone());
+                let sep = paths::host_separator(Some(&listing), &self.folder.value);
+                self.folder
+                    .set(paths::with_trailing_separator(&listing.directory, sep));
                 self.propose_name(listing.folder_name.clone());
-                reselect
+                self.full_cache = (!listing.truncated).then(|| listing.clone());
+                let selected = reselect
+                    .and_then(|path| listing.entries.iter().position(|entry| entry.path == path));
+                self.choice = selected;
+                self.selection_explicit = selected.is_some();
+                self.reveal_folder = true;
+                self.listing = Some(listing);
             }
-        };
-        self.choice = reselect
-            .and_then(|path| listing.entries.iter().position(|entry| entry.path == path))
-            .unwrap_or(0);
-        self.reveal_folder = true;
-        self.listing = Some(listing);
+            FolderQuery::Complete => {
+                let filter = paths::split_dir_and_filter(&self.folder.value).1.to_owned();
+                if filter.is_empty() {
+                    self.full_cache = (!listing.truncated).then(|| listing.clone());
+                    self.propose_name(listing.folder_name.clone());
+                    self.choice = None;
+                    self.selection_explicit = false;
+                } else {
+                    self.choice = (!listing.entries.is_empty()).then_some(0);
+                    self.selection_explicit = false;
+                }
+                self.reveal_folder = true;
+                self.listing = Some(listing);
+                if std::mem::take(&mut self.pending_tab_complete) {
+                    self.complete_with_tab();
+                }
+            }
+        }
         false
     }
 }
@@ -93,7 +118,7 @@ pub(in crate::workspace) fn start(
     host: Option<String>,
     store: corvid_client::view_state::ViewStore,
 ) -> Result<Channels> {
-    let (queries, mut pending) = watch::channel((0, BrowseDirectories::default()));
+    let (queries, mut pending) = watch::channel((0, BrowseDirectories::default(), false));
     let (updates, receive) = mpsc::unbounded_channel();
     let (prompts, prompt_receiver) = mpsc::unbounded_channel();
     std::thread::Builder::new()
@@ -181,9 +206,27 @@ async fn browse(
     updates: &Updates,
 ) {
     while pending.changed().await.is_ok() {
-        // Let a burst of edits settle before sending the latest prefix.
-        corvid_async::time::sleep(Duration::from_millis(150)).await;
-        let (revision, query) = pending.borrow_and_update().clone();
+        let (mut revision, mut query, mut immediate) = pending.borrow_and_update().clone();
+        if !immediate {
+            // Coalesce rapid typing bursts while letting explicit navigation flush immediately.
+            let deadline = corvid_async::time::sleep(Duration::from_millis(60));
+            corvid_async::pin!(deadline);
+            loop {
+                corvid_async::select! {
+                    _ = updates.closed() => return,
+                    _ = &mut deadline => break,
+                    changed = pending.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        (revision, query, immediate) = pending.borrow_and_update().clone();
+                        if immediate {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let result = corvid_async::select! {
             _ = updates.closed() => return,
             result = list(&endpoint, &host, &mut link, query) => result,

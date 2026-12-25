@@ -163,12 +163,21 @@ Desktop connects to the daemon through `corvid terminal-relay` and uses
 The initial attach joins a live pane in the default session or opens its shell.
 
 Open the workspace picker and click **+** next to Local, an OpenSSH alias, or a
-WSL distribution. The popup starts in that machine's home folder. Scroll or use
-↑ and ↓ to highlight a folder. Use → to enter it and ← to go up to the parent.
-Click the path field or press Shift+Tab to edit the path. Tab completes the
-highlighted suggestion, and Esc returns to the picker. Home and relative paths
-are resolved on the selected machine. Choose **Use default** for the usual
-starting location. Desktop opens the first terminal when you choose **Create**.
+WSL distribution. The popup starts focused in the folder path input at that
+machine's home folder with a trailing separator so you can immediately type to
+filter subfolders (case-insensitive prefix and substring matching). Press Tab
+to complete the longest common prefix or enter the highlighted folder, keeping
+focus in the path input for continuous drill-down. Use ↑ and ↓ to select a
+folder, → (at the end of the input) or Alt+→ to enter it, Alt+← or Alt+↑ to go
+up to the parent (reselecting the folder you left), Ctrl+W or Alt+Backspace to
+delete a path segment, Ctrl+H to toggle hidden folders, and Shift+Tab to move
+between the path and workspace name fields. Click any breadcrumb segment to jump
+directly to an ancestor directory. Press Enter to open a filtered or explicitly
+selected folder, or to create the workspace when a folder path is ready; press
+Ctrl+Enter (Cmd+Enter on macOS) to create immediately from any step, and Esc to
+return to the picker. Home and relative paths are resolved on the selected
+machine. Choose **Use default** for the usual starting location. Desktop opens
+the first terminal when you choose **Create**.
 A chosen folder also becomes the default for new tabs and splits, and the daemon
 saves it across restarts.
 
