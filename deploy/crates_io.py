@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from urllib.error import HTTPError
 from urllib.request import urlopen
@@ -16,7 +17,41 @@ def package_arguments(names):
     return [argument for name in names for argument in ("-p", name)]
 
 
+def cargo_home():
+    configured = os.environ.get("CARGO_HOME")
+    return Path(configured) if configured else Path.home() / ".cargo"
+
+
+def clear_packaged_crate_cache(names, version):
+    """Drop stale unpacked/cached local-overlay crates for the same version.
+
+    Cargo unpacks `cargo package` / `cargo publish` workspace crates under
+    synthetic empty-host registry directories (`registry/{src,cache}/-*`) keyed
+    only by `(name, version)`. Persistent runners can therefore reuse an older
+    commit's unpacked sources across runs at the same version. Leave remote
+    registries such as `index.crates.io-*` untouched.
+    """
+    registry = cargo_home() / "registry"
+    for subdir in ("src", "cache"):
+        root = registry / subdir
+        if not root.is_dir():
+            continue
+        for overlay in root.glob("-*"):
+            if not overlay.is_dir():
+                continue
+            for name in names:
+                if subdir == "src":
+                    target = overlay / f"{name}-{version}"
+                    if target.exists():
+                        shutil.rmtree(target)
+                else:
+                    archive = overlay / f"{name}-{version}.crate"
+                    if archive.exists():
+                        archive.unlink()
+
+
 def verify(names, version, target):
+    clear_packaged_crate_cache(names, version)
     subprocess.run(
         ["cargo", "package", "--locked", "--registry", "crates-io",
          "--no-default-features", *package_arguments(names)],
@@ -54,6 +89,7 @@ def publish(names, version):
     # On retry it can resolve the published dependencies from the registry.
     remaining = [name for name in names if not is_published(name, version)]
     if remaining:
+        clear_packaged_crate_cache(remaining, version)
         subprocess.run(
             ["cargo", "publish", "--locked", "--registry", "crates-io",
              "--no-default-features", *package_arguments(remaining)],

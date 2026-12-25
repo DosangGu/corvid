@@ -50,6 +50,7 @@ jobs:
           python3 deploy/test_icons.py
           python3 deploy/test_package.py
           python3 deploy/test_macos_package.py
+          python3 deploy/test_crates_io.py
           python3 deploy/test_release.py
           python3 tests/platform/common/test_harness.py
           python3 tools/test_code_health.py
