@@ -4,13 +4,25 @@ on:
   workflow_call:
   pull_request:
     branches: [main, 'release/**']
-    paths-ignore:
-      - 'docs/**'
-      - 'AGENTS.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/CODEOWNERS'
-      - '.github/dependabot.yml'
-      - '.github/issue-labeler.yml'
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'LICENSE'
+      - 'LICENSE-GPL-3.0'
+      - 'assets/**'
+      - 'crates/**'
+      - 'plugins/**'
+      - 'deploy/**'
+      - 'tests/**'
+      - '.github/actions/apt-install/**'
+      - '.github/actions/install-zig/**'
+      - '.github/actions/rust-cache/**'
+      - '.github/scripts/**'
+      - '.github/workflows/checks-release.yml'
+      - '.github/workflows/native.yml'
+      - '.github/workflows/package.yml'
   workflow_dispatch:
     inputs:
       require_wsl:

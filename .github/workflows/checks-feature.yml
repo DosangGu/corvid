@@ -3,13 +3,24 @@ name: Checks / Feature
 on:
   pull_request:
     branches: ['feature/**']
-    paths-ignore:
-      - 'docs/**'
-      - 'AGENTS.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/CODEOWNERS'
-      - '.github/dependabot.yml'
-      - '.github/issue-labeler.yml'
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'LICENSE'
+      - 'LICENSE-GPL-3.0'
+      - 'assets/**'
+      - 'crates/**'
+      - 'plugins/**'
+      - 'deploy/macos/relaunch.swift'
+      - 'deploy/macos_package.py'
+      - 'tests/platform/**'
+      - '.github/actions/apt-install/**'
+      - '.github/actions/install-zig/**'
+      - '.github/actions/rust-cache/**'
+      - '.github/scripts/**'
+      - '.github/workflows/checks-feature.yml'
   workflow_dispatch:
     inputs:
       platform:
