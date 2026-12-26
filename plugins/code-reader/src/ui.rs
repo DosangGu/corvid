@@ -4,7 +4,7 @@ use taffy::prelude::*;
 
 use crate::canvas::{OffscreenCanvas, TextRenderer, mix_rgb};
 
-pub const TOP_BAR_H: i32 = 40;
+pub const TOP_BAR_H: i32 = 44;
 pub const BANNER_H: i32 = 30;
 pub const STATUS_H: i32 = 24;
 
@@ -56,7 +56,7 @@ pub struct ReaderShellLayout {
     pub body: UiRect,
     pub code_area: UiRect,
     pub questions_drawer: Option<UiRect>,
-    pub status_bar: UiRect,
+    pub status_bar: Option<UiRect>,
 }
 
 pub fn compute_reader_shell(
@@ -89,8 +89,8 @@ pub fn compute_reader_shell(
         })
         .expect("taffy leaf")
     });
-    let status_node = tree
-        .new_leaf(Style {
+    let status_node = show_header.then(|| {
+        tree.new_leaf(Style {
             size: Size {
                 width: percent(1.0),
                 height: length(STATUS_H as f32),
@@ -98,7 +98,8 @@ pub fn compute_reader_shell(
             flex_shrink: 0.0,
             ..Style::default()
         })
-        .expect("taffy leaf");
+        .expect("taffy leaf")
+    });
 
     let drawer_h = ((height_px as f32) * 0.38).clamp(112.0, 220.0);
     let drawer_node = (show_header && questions_drawer_open).then(|| {
@@ -161,7 +162,9 @@ pub fn compute_reader_shell(
         root_children.push(b);
     }
     root_children.push(body_node);
-    root_children.push(status_node);
+    if let Some(s) = status_node {
+        root_children.push(s);
+    }
     let root = tree
         .new_with_children(
             Style {
@@ -194,7 +197,7 @@ pub fn compute_reader_shell(
     let by = body_layout.location.y;
     let code_area = UiRect::from_taffy(tree.layout(code_node).unwrap(), bx, by);
     let questions_drawer = drawer_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), bx, by));
-    let status_bar = UiRect::from_taffy(tree.layout(status_node).unwrap(), 0.0, 0.0);
+    let status_bar = status_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), 0.0, 0.0));
 
     ReaderShellLayout {
         top_bar,
@@ -207,32 +210,48 @@ pub fn compute_reader_shell(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StarterCardLayout {
-    pub card: UiRect,
-    pub title: UiRect,
-    pub subtitle: UiRect,
-    pub mode_bar: UiRect,
-    pub files_box: Option<UiRect>,
-    pub pr_panel: Option<UiRect>,
-    pub agent_row: UiRect,
-    pub prompt_box: UiRect,
-    pub presets_row: UiRect,
-    pub actions_row: UiRect,
-    pub launch_btn: UiRect,
-    pub copy_btn: UiRect,
+pub struct StarterHeroLayout {
+    pub hero_badge: UiRect,
+    pub hero_title: UiRect,
+    pub hero_subtitle: UiRect,
+    pub composer: UiRect,
+    pub pr_chip_row: Option<UiRect>,
+    pub prompt_area: UiRect,
+    pub toolbar: UiRect,
+    pub suggestions_row: UiRect,
+    pub pr_picker: Option<UiRect>,
 }
 
-pub fn compute_starter_card(
+pub fn compute_starter_hero(
     body: UiRect,
-    show_files_input: bool,
-    show_pr_panel: bool,
-) -> StarterCardLayout {
+    has_attached_pr: bool,
+    show_pr_picker: bool,
+) -> StarterHeroLayout {
     let mut tree: TaffyTree<()> = TaffyTree::new();
+
+    let badge_node = tree
+        .new_leaf(Style {
+            size: Size {
+                width: length(38.0),
+                height: length(38.0),
+            },
+            align_self: Some(AlignSelf::CENTER),
+            margin: Rect {
+                bottom: length(10.0),
+                ..Rect::zero()
+            },
+            ..Style::default()
+        })
+        .expect("taffy leaf");
     let title_node = tree
         .new_leaf(Style {
             size: Size {
                 width: percent(1.0),
-                height: length(24.0),
+                height: length(30.0),
+            },
+            margin: Rect {
+                bottom: length(6.0),
+                ..Rect::zero()
             },
             ..Style::default()
         })
@@ -241,139 +260,117 @@ pub fn compute_starter_card(
         .new_leaf(Style {
             size: Size {
                 width: percent(1.0),
-                height: length(34.0),
+                height: length(20.0),
+            },
+            margin: Rect {
+                bottom: length(22.0),
+                ..Rect::zero()
             },
             ..Style::default()
         })
         .expect("taffy leaf");
-    let mode_node = tree
+
+    let pr_chip_node = has_attached_pr.then(|| {
+        tree.new_leaf(Style {
+            size: Size {
+                width: percent(1.0),
+                height: length(30.0),
+            },
+            margin: Rect {
+                top: length(10.0),
+                left: length(14.0),
+                right: length(14.0),
+                bottom: length(0.0),
+            },
+            ..Style::default()
+        })
+        .expect("taffy leaf")
+    });
+    let prompt_node = tree
         .new_leaf(Style {
             size: Size {
                 width: percent(1.0),
-                height: length(32.0),
+                height: length(82.0),
+            },
+            padding: Rect {
+                left: length(18.0),
+                right: length(18.0),
+                top: length(14.0),
+                bottom: length(10.0),
             },
             ..Style::default()
         })
         .expect("taffy leaf");
-    let files_node = show_files_input.then(|| {
-        tree.new_leaf(Style {
+    let toolbar_node = tree
+        .new_leaf(Style {
             size: Size {
                 width: percent(1.0),
-                height: length(36.0),
+                height: length(48.0),
             },
             ..Style::default()
         })
-        .expect("taffy leaf")
-    });
-    let pr_node = show_pr_panel.then(|| {
-        tree.new_leaf(Style {
-            size: Size {
-                width: percent(1.0),
-                height: length(112.0),
+        .expect("taffy leaf");
+
+    let mut composer_children = Vec::with_capacity(3);
+    if let Some(chip) = pr_chip_node {
+        composer_children.push(chip);
+    }
+    composer_children.push(prompt_node);
+    composer_children.push(toolbar_node);
+    let composer_node = tree
+        .new_with_children(
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                size: Size {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Style::default()
             },
-            ..Style::default()
-        })
-        .expect("taffy leaf")
-    });
-    let agent_node = tree
+            &composer_children,
+        )
+        .expect("taffy composer");
+
+    let suggestions_node = tree
         .new_leaf(Style {
             size: Size {
                 width: percent(1.0),
                 height: length(30.0),
             },
+            margin: Rect {
+                top: length(14.0),
+                ..Rect::zero()
+            },
             ..Style::default()
         })
         .expect("taffy leaf");
-    let prompt_h = if show_pr_panel { 64.0 } else { 82.0 };
-    let prompt_node = tree
-        .new_leaf(Style {
+
+    let pr_picker_node = show_pr_picker.then(|| {
+        tree.new_leaf(Style {
             size: Size {
                 width: percent(1.0),
-                height: length(prompt_h),
+                height: length(148.0),
+            },
+            margin: Rect {
+                top: length(12.0),
+                ..Rect::zero()
             },
             ..Style::default()
         })
-        .expect("taffy leaf");
-    let presets_node = tree
-        .new_leaf(Style {
-            size: Size {
-                width: percent(1.0),
-                height: length(26.0),
-            },
-            ..Style::default()
-        })
-        .expect("taffy leaf");
+        .expect("taffy leaf")
+    });
 
-    let stack_actions = body.w < 360;
-    let launch_node = tree
-        .new_leaf(Style {
-            size: Size {
-                width: if stack_actions {
-                    percent(1.0)
-                } else {
-                    length(164.0)
-                },
-                height: length(36.0),
-            },
-            flex_shrink: 0.0,
-            ..Style::default()
-        })
-        .expect("taffy leaf");
-    let copy_node = tree
-        .new_leaf(Style {
-            size: Size {
-                width: if stack_actions {
-                    percent(1.0)
-                } else {
-                    length(116.0)
-                },
-                height: length(36.0),
-            },
-            flex_shrink: 0.0,
-            ..Style::default()
-        })
-        .expect("taffy leaf");
-    let actions_node = tree
-        .new_with_children(
-            Style {
-                display: Display::Flex,
-                flex_direction: if stack_actions {
-                    FlexDirection::Column
-                } else {
-                    FlexDirection::Row
-                },
-                gap: Size {
-                    width: length(10.0),
-                    height: length(8.0),
-                },
-                size: Size {
-                    width: percent(1.0),
-                    height: length(if stack_actions { 80.0 } else { 36.0 }),
-                },
-                ..Style::default()
-            },
-            &[launch_node, copy_node],
-        )
-        .expect("taffy row");
-
-    let mut card_children = Vec::with_capacity(9);
-    card_children.push(title_node);
-    card_children.push(subtitle_node);
-    card_children.push(mode_node);
-    if let Some(f) = files_node {
-        card_children.push(f);
+    let mut stack_children = Vec::with_capacity(6);
+    stack_children.push(badge_node);
+    stack_children.push(title_node);
+    stack_children.push(subtitle_node);
+    stack_children.push(composer_node);
+    stack_children.push(suggestions_node);
+    if let Some(picker) = pr_picker_node {
+        stack_children.push(picker);
     }
-    if let Some(p) = pr_node {
-        card_children.push(p);
-    }
-    card_children.push(agent_node);
-    card_children.push(prompt_node);
-    card_children.push(presets_node);
-    card_children.push(actions_node);
-
-    let outer_pad = if body.w < 360 { 12.0 } else { 20.0 };
-    let card_pad = if body.w < 360 { 14.0 } else { 24.0 };
-    let card_node = tree
+    let stack_node = tree
         .new_with_children(
             Style {
                 display: Display::Flex,
@@ -383,26 +380,17 @@ pub fn compute_starter_card(
                     height: auto(),
                 },
                 max_size: Size {
-                    width: length(540.0),
+                    width: length(640.0),
                     height: auto(),
-                },
-                padding: Rect {
-                    left: length(card_pad),
-                    right: length(card_pad),
-                    top: length(card_pad),
-                    bottom: length(card_pad),
-                },
-                gap: Size {
-                    width: length(0.0),
-                    height: length(12.0),
                 },
                 ..Style::default()
             },
-            &card_children,
+            &stack_children,
         )
-        .expect("taffy card");
+        .expect("taffy stack");
 
-    let justify = if body.h >= 490 {
+    let outer_pad = if body.w < 420 { 16.0 } else { 28.0 };
+    let justify = if body.h >= 440 {
         JustifyContent::CENTER
     } else {
         JustifyContent::FLEX_START
@@ -421,12 +409,12 @@ pub fn compute_starter_card(
                 padding: Rect {
                     left: length(outer_pad),
                     right: length(outer_pad),
-                    top: length(16.0),
-                    bottom: length(16.0),
+                    top: length(20.0),
+                    bottom: length(36.0),
                 },
                 ..Style::default()
             },
-            &[card_node],
+            &[stack_node],
         )
         .expect("taffy root");
 
@@ -439,28 +427,24 @@ pub fn compute_starter_card(
     )
     .expect("compute_layout");
 
-    let card_layout = tree.layout(card_node).unwrap();
-    let cx = body.x as f32 + card_layout.location.x;
-    let cy = body.y as f32 + card_layout.location.y;
-    let card = UiRect::from_taffy(card_layout, body.x as f32, body.y as f32);
+    let sl = tree.layout(stack_node).unwrap();
+    let sx = body.x as f32 + sl.location.x;
+    let sy = body.y as f32 + sl.location.y;
 
-    let actions_layout = tree.layout(actions_node).unwrap();
-    let ax = cx + actions_layout.location.x;
-    let ay = cy + actions_layout.location.y;
+    let cl = tree.layout(composer_node).unwrap();
+    let cx = sx + cl.location.x;
+    let cy = sy + cl.location.y;
 
-    StarterCardLayout {
-        card,
-        title: UiRect::from_taffy(tree.layout(title_node).unwrap(), cx, cy),
-        subtitle: UiRect::from_taffy(tree.layout(subtitle_node).unwrap(), cx, cy),
-        mode_bar: UiRect::from_taffy(tree.layout(mode_node).unwrap(), cx, cy),
-        files_box: files_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), cx, cy)),
-        pr_panel: pr_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), cx, cy)),
-        agent_row: UiRect::from_taffy(tree.layout(agent_node).unwrap(), cx, cy),
-        prompt_box: UiRect::from_taffy(tree.layout(prompt_node).unwrap(), cx, cy),
-        presets_row: UiRect::from_taffy(tree.layout(presets_node).unwrap(), cx, cy),
-        actions_row: UiRect::from_taffy(actions_layout, cx, cy),
-        launch_btn: UiRect::from_taffy(tree.layout(launch_node).unwrap(), ax, ay),
-        copy_btn: UiRect::from_taffy(tree.layout(copy_node).unwrap(), ax, ay),
+    StarterHeroLayout {
+        hero_badge: UiRect::from_taffy(tree.layout(badge_node).unwrap(), sx, sy),
+        hero_title: UiRect::from_taffy(tree.layout(title_node).unwrap(), sx, sy),
+        hero_subtitle: UiRect::from_taffy(tree.layout(subtitle_node).unwrap(), sx, sy),
+        composer: UiRect::from_taffy(cl, sx, sy),
+        pr_chip_row: pr_chip_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), cx, cy)),
+        prompt_area: UiRect::from_taffy(tree.layout(prompt_node).unwrap(), cx, cy),
+        toolbar: UiRect::from_taffy(tree.layout(toolbar_node).unwrap(), cx, cy),
+        suggestions_row: UiRect::from_taffy(tree.layout(suggestions_node).unwrap(), sx, sy),
+        pr_picker: pr_picker_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), sx, sy)),
     }
 }
 
@@ -591,7 +575,7 @@ pub fn draw_button(
     if rect.w <= 0 || rect.h <= 0 {
         return;
     }
-    let radius = 6.0_f32;
+    let radius = 7.0_f32;
     let (fill, stroke, fg, weight) = match variant {
         ButtonVariant::Primary => (
             theme.accent_rgb,
@@ -625,99 +609,6 @@ pub fn draw_button(
     });
 }
 
-/// Draws a recessed segmented pill control with proportional segment widths.
-pub fn draw_segmented_pill(
-    canvas: &mut OffscreenCanvas<'_>,
-    text: &mut TextRenderer,
-    rect: UiRect,
-    labels: &[&str],
-    active_idx: usize,
-    font_size: f32,
-    theme: &PaneThemePalette,
-) -> Vec<UiRect> {
-    if labels.is_empty() || rect.w <= 8 || rect.h <= 8 {
-        return Vec::new();
-    }
-    let track_bg = mix_rgb(theme.background_rgb, theme.surface_rgb, 130);
-    canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7, track_bg, 255);
-    canvas.stroke_rounded_rect(
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        7.0,
-        1.0,
-        mix_rgb(theme.border_rgb, theme.surface_rgb, 110),
-        255,
-    );
-
-    let pad = 2;
-    let inner_w = (rect.w - pad * 2).max(0);
-    let inner_h = (rect.h - pad * 2).max(0);
-    let raw_widths: Vec<i32> = labels
-        .iter()
-        .enumerate()
-        .map(|(idx, label)| {
-            let weight = if idx == active_idx {
-                Weight::SEMIBOLD
-            } else {
-                Weight::NORMAL
-            };
-            text.measure_text_weight(label, font_size, false, weight) + 18
-        })
-        .collect();
-    let total_raw: i32 = raw_widths.iter().sum::<i32>().max(1);
-    let mut hits = Vec::with_capacity(labels.len());
-    let mut sx = rect.x + pad;
-
-    for (idx, label) in labels.iter().enumerate() {
-        let sw = if idx + 1 == labels.len() {
-            ((rect.x + rect.w - pad) - sx).max(0)
-        } else if total_raw <= inner_w {
-            let extra = (inner_w - total_raw) / labels.len() as i32;
-            (raw_widths[idx] + extra).max(0)
-        } else {
-            ((raw_widths[idx] * inner_w) / total_raw).max(16)
-        };
-        let seg = UiRect::new(sx, rect.y + pad, sw, inner_h);
-        sx += sw;
-        let active = idx == active_idx;
-        if active {
-            let pill_fill = mix_rgb(theme.surface_rgb, theme.accent_rgb, 52);
-            canvas.fill_rounded_rect(seg.x, seg.y, seg.w, seg.h, 5, pill_fill, 255);
-            canvas.stroke_rounded_rect(
-                seg.x,
-                seg.y,
-                seg.w,
-                seg.h,
-                5.0,
-                1.0,
-                mix_rgb(theme.border_rgb, theme.accent_rgb, 130),
-                255,
-            );
-        }
-        let weight = if active {
-            Weight::SEMIBOLD
-        } else {
-            Weight::NORMAL
-        };
-        let fg = if active {
-            theme.foreground_rgb
-        } else {
-            theme.muted_rgb
-        };
-        let tw = text.measure_text_weight(label, font_size, false, weight);
-        let lh = font_size + 4.0;
-        let tx = seg.x + ((seg.w - tw) / 2).max(3);
-        let ty = seg.y + ((seg.h as f32 - lh) * 0.5).round() as i32;
-        canvas.with_clip(seg.x + 2, seg.y, (seg.w - 4).max(0), seg.h, |c| {
-            text.draw_text_weight(c, tx, ty, label, font_size, lh, fg, false, weight);
-        });
-        hits.push(seg);
-    }
-    hits
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn draw_badge_pill(
     canvas: &mut OffscreenCanvas<'_>,
@@ -737,7 +628,7 @@ pub fn draw_badge_pill(
     let dot_space = if dot_rgb.is_some() { 12 } else { 0 };
     let tw = text.measure_text_weight(label, font_size, monospace, Weight::MEDIUM);
     let pw = tw + dot_space + 16;
-    let r = (h / 2).min(9);
+    let r = (h / 2).min(10);
     canvas.fill_rounded_rect(x, y, pw, h, r, bg_fill, 255);
     if let Some(border) = border_opt {
         canvas.stroke_rounded_rect(x, y, pw, h, r as f32, 1.0, border, 255);
@@ -761,6 +652,67 @@ pub fn draw_badge_pill(
     pw
 }
 
+pub fn draw_sparkle_icon(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u32) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    let r = (rect.w.min(rect.h) as f32) * 0.42;
+    let pts = [
+        (cx, cy - r),
+        (cx + r * 0.28, cy - r * 0.28),
+        (cx + r, cy),
+        (cx + r * 0.28, cy + r * 0.28),
+        (cx, cy + r),
+        (cx - r * 0.28, cy + r * 0.28),
+        (cx - r, cy),
+        (cx - r * 0.28, cy - r * 0.28),
+        (cx, cy - r),
+    ];
+    canvas.stroke_polyline(&pts, 1.5, rgb, 255);
+    canvas.fill_circle(cx, cy, r * 0.26, rgb, 255);
+}
+
+pub fn draw_pr_icon(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u32) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    let lx = cx - 3.2;
+    let rx = cx + 3.2;
+    let ty = cy - 4.0;
+    let by = cy + 4.0;
+    canvas.stroke_polyline(&[(lx, ty + 1.8), (lx, by - 1.8)], 1.35, rgb, 255);
+    canvas.stroke_polyline(&[(rx, ty + 0.5), (rx, by - 1.8)], 1.35, rgb, 255);
+    canvas.stroke_polyline(&[(lx + 1.8, ty + 0.5), (rx, ty + 0.5)], 1.35, rgb, 255);
+    canvas.fill_circle(lx, ty, 1.85, rgb, 255);
+    canvas.fill_circle(lx, by, 1.85, rgb, 255);
+    canvas.fill_circle(rx, by, 1.85, rgb, 255);
+}
+
+pub fn draw_arrow_right(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u32) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    canvas.stroke_polyline(&[(cx - 4.5, cy), (cx + 4.0, cy)], 1.6, rgb, 255);
+    canvas.stroke_polyline(
+        &[(cx + 0.8, cy - 3.4), (cx + 4.2, cy), (cx + 0.8, cy + 3.4)],
+        1.6,
+        rgb,
+        255,
+    );
+}
+
+pub fn draw_copy_icon(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u32) {
+    let x = rect.x + (rect.w - 11) / 2;
+    let y = rect.y + (rect.h - 11) / 2;
+    canvas.stroke_rounded_rect(x + 3, y, 8, 8, 1.8, 1.2, rgb, 200);
+    canvas.stroke_rounded_rect(x, y + 3, 8, 8, 1.8, 1.2, rgb, 255);
+}
+
+pub fn draw_close_x(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u32) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    let d = 3.2;
+    canvas.stroke_polyline(&[(cx - d, cy - d), (cx + d, cy + d)], 1.45, rgb, 255);
+    canvas.stroke_polyline(&[(cx + d, cy - d), (cx - d, cy + d)], 1.45, rgb, 255);
+}
+
 pub fn draw_chevron_left(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u32) {
     let cx = rect.x as f32 + rect.w as f32 * 0.5;
     let cy = rect.y as f32 + rect.h as f32 * 0.5;
@@ -773,6 +725,20 @@ pub fn draw_chevron_right(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u
     let cy = rect.y as f32 + rect.h as f32 * 0.5;
     let pts = [(cx - 2.2, cy - 4.2), (cx + 2.2, cy), (cx - 2.2, cy + 4.2)];
     canvas.stroke_polyline(&pts, 1.6, rgb, 255);
+}
+
+pub fn draw_chevron_down(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u32) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    let pts = [(cx - 3.6, cy - 1.8), (cx, cy + 1.8), (cx + 3.6, cy - 1.8)];
+    canvas.stroke_polyline(&pts, 1.5, rgb, 255);
+}
+
+pub fn draw_chevron_up(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u32) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    let pts = [(cx - 3.6, cy + 1.8), (cx, cy - 1.8), (cx + 3.6, cy + 1.8)];
+    canvas.stroke_polyline(&pts, 1.5, rgb, 255);
 }
 
 pub fn draw_checkmark(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u32) {
@@ -824,56 +790,55 @@ mod tests {
     }
 
     #[test]
-    fn reader_shell_hides_header_in_setup_and_gives_full_width_in_companion() {
+    fn reader_shell_is_chrome_free_in_setup_and_full_width_in_companion() {
         for (w, h) in [(300u32, 400u32), (640, 480), (1280, 900)] {
             let setup = compute_reader_shell(w, h, false, false, false);
             assert!(setup.top_bar.is_none());
             assert!(setup.banner.is_none());
             assert!(setup.questions_drawer.is_none());
-            assert_eq!(setup.body.w, w as i32);
-            assert_eq!(setup.status_bar.h, STATUS_H);
-            assert_non_overlapping(&[setup.body, setup.status_bar]);
+            assert!(setup.status_bar.is_none());
+            assert_eq!(setup.body, UiRect::new(0, 0, w as i32, h as i32));
 
             let companion = compute_reader_shell(w, h, true, true, true);
             assert_eq!(companion.top_bar.unwrap().h, TOP_BAR_H);
             assert_eq!(companion.banner.unwrap().h, BANNER_H);
             assert_eq!(companion.code_area.w, w as i32);
             assert!(companion.questions_drawer.is_some());
+            assert_eq!(companion.status_bar.unwrap().h, STATUS_H);
             assert_non_overlapping(&[
                 companion.top_bar.unwrap(),
                 companion.banner.unwrap(),
                 companion.code_area,
                 companion.questions_drawer.unwrap(),
-                companion.status_bar,
+                companion.status_bar.unwrap(),
             ]);
         }
     }
 
     #[test]
-    fn starter_card_centers_and_fits_all_viewports() {
+    fn starter_hero_centers_and_fits_all_viewports() {
         for (w, h) in [(300u32, 400u32), (640, 480), (1280, 900)] {
             let shell = compute_reader_shell(w, h, false, false, false);
-            let card = compute_starter_card(shell.body, true, true);
-            assert!(card.card.x >= shell.body.x);
-            assert!(card.card.x + card.card.w <= shell.body.x + shell.body.w);
-            assert!(card.card.w <= 540);
-            if w >= 640 {
-                let left_gap = card.card.x - shell.body.x;
-                let right_gap = (shell.body.x + shell.body.w) - (card.card.x + card.card.w);
+            let hero = compute_starter_hero(shell.body, true, true);
+            assert!(hero.composer.x >= shell.body.x);
+            assert!(hero.composer.x + hero.composer.w <= shell.body.x + shell.body.w);
+            assert!(hero.composer.w <= 640);
+            if w >= 700 {
+                let left_gap = hero.composer.x - shell.body.x;
+                let right_gap = (shell.body.x + shell.body.w) - (hero.composer.x + hero.composer.w);
                 assert!((left_gap - right_gap).abs() <= 2);
             }
-            let rows = [
-                card.title,
-                card.subtitle,
-                card.mode_bar,
-                card.files_box.unwrap(),
-                card.pr_panel.unwrap(),
-                card.agent_row,
-                card.prompt_box,
-                card.presets_row,
-                card.actions_row,
+            let inner = [hero.pr_chip_row.unwrap(), hero.prompt_area, hero.toolbar];
+            assert_non_overlapping(&inner);
+            let outer = [
+                hero.hero_badge,
+                hero.hero_title,
+                hero.hero_subtitle,
+                hero.composer,
+                hero.suggestions_row,
+                hero.pr_picker.unwrap(),
             ];
-            assert_non_overlapping(&rows);
+            assert_non_overlapping(&outer);
         }
     }
 

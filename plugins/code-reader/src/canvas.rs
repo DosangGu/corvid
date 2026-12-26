@@ -2,8 +2,8 @@ use cosmic_text::{
     Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
 };
 use tiny_skia::{
-    FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapMut, Rect, Stroke,
-    Transform,
+    FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder, Pixmap,
+    PixmapMut, Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +203,19 @@ impl<'a> OffscreenCanvas<'a> {
         if alpha == 0 {
             return;
         }
+        let mut paint = Paint::default();
+        paint.set_color(bgra_skia_color(rgb, alpha));
+        paint.anti_alias = true;
+        self.paint_path_with_paint(path, bounds, stroke, &paint);
+    }
+
+    fn paint_path_with_paint(
+        &mut self,
+        path: &Path,
+        bounds: PixelClip,
+        stroke: Option<&Stroke>,
+        paint: &Paint<'_>,
+    ) {
         let cx0 = bounds.x0.max(self.clip.x0).max(0);
         let cy0 = bounds.y0.max(self.clip.y0).max(0);
         let cx1 = bounds.x1.min(self.clip.x1).min(self.width);
@@ -210,10 +223,6 @@ impl<'a> OffscreenCanvas<'a> {
         if cx0 >= cx1 || cy0 >= cy1 {
             return;
         }
-
-        let mut paint = Paint::default();
-        paint.set_color(bgra_skia_color(rgb, alpha));
-        paint.anti_alias = true;
 
         let fully_inside_clip = bounds.x0 >= self.clip.x0
             && bounds.y0 >= self.clip.y0
@@ -226,9 +235,9 @@ impl<'a> OffscreenCanvas<'a> {
                 PixmapMut::from_bytes(self.buf, self.width as u32, self.height as u32)
         {
             if let Some(stroke) = stroke {
-                pixmap.stroke_path(path, &paint, stroke, Transform::identity(), None);
+                pixmap.stroke_path(path, paint, stroke, Transform::identity(), None);
             } else {
-                pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(path, paint, FillRule::Winding, Transform::identity(), None);
             }
             return;
         }
@@ -240,9 +249,9 @@ impl<'a> OffscreenCanvas<'a> {
         };
         let transform = Transform::from_translate(-(cx0 as f32), -(cy0 as f32));
         if let Some(stroke) = stroke {
-            scratch.stroke_path(path, &paint, stroke, transform, None);
+            scratch.stroke_path(path, paint, stroke, transform, None);
         } else {
-            scratch.fill_path(path, &paint, FillRule::Winding, transform, None);
+            scratch.fill_path(path, paint, FillRule::Winding, transform, None);
         }
         let data = scratch.data();
         for sy in 0..ch as usize {
@@ -262,6 +271,183 @@ impl<'a> OffscreenCanvas<'a> {
                 }
             }
         }
+    }
+
+    fn paint_shader_path(&mut self, path: &Path, bounds: PixelClip, shader: Shader<'_>) {
+        let paint = Paint {
+            shader,
+            anti_alias: true,
+            ..Paint::default()
+        };
+        self.paint_path_with_paint(path, bounds, None, &paint);
+    }
+
+    /// Paints a smooth elliptical radial glow using `tiny-skia` shaders directly in BGRA8.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_radial_glow(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        rgb: u32,
+        center_alpha: u8,
+    ) {
+        if center_alpha == 0 || rx <= 1.0 || ry <= 1.0 {
+            return;
+        }
+        let Some(rect) = Rect::from_xywh(cx - rx, cy - ry, rx * 2.0, ry * 2.0) else {
+            return;
+        };
+        let path = PathBuilder::from_rect(rect);
+        let stops = vec![
+            GradientStop::new(0.0, bgra_skia_color(rgb, center_alpha)),
+            GradientStop::new(0.55, bgra_skia_color(rgb, center_alpha / 3)),
+            GradientStop::new(1.0, bgra_skia_color(rgb, 0)),
+        ];
+        let transform = Transform::from_row(rx, 0.0, 0.0, ry, cx, cy);
+        let Some(shader) = RadialGradient::new(
+            Point::from_xy(0.0, 0.0),
+            0.0,
+            Point::from_xy(0.0, 0.0),
+            1.0,
+            stops,
+            SpreadMode::Pad,
+            transform,
+        ) else {
+            return;
+        };
+        let bounds = PixelClip {
+            x0: (cx - rx).floor() as i32,
+            y0: (cy - ry).floor() as i32,
+            x1: (cx + rx).ceil() as i32,
+            y1: (cy + ry).ceil() as i32,
+        };
+        self.paint_shader_path(&path, bounds, shader);
+    }
+
+    /// Paints a smooth vertical or horizontal linear gradient inside a rounded rectangle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_linear_gradient_rounded_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: i32,
+        horizontal: bool,
+        start_rgb: u32,
+        start_alpha: u8,
+        end_rgb: u32,
+        end_alpha: u8,
+    ) {
+        if w <= 0 || h <= 0 || (start_alpha == 0 && end_alpha == 0) {
+            return;
+        }
+        let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, r as f32) else {
+            return;
+        };
+        let (p0, p1) = if horizontal {
+            (
+                Point::from_xy(x as f32, y as f32),
+                Point::from_xy((x + w) as f32, y as f32),
+            )
+        } else {
+            (
+                Point::from_xy(x as f32, y as f32),
+                Point::from_xy(x as f32, (y + h) as f32),
+            )
+        };
+        let stops = vec![
+            GradientStop::new(0.0, bgra_skia_color(start_rgb, start_alpha)),
+            GradientStop::new(1.0, bgra_skia_color(end_rgb, end_alpha)),
+        ];
+        let Some(shader) =
+            LinearGradient::new(p0, p1, stops, SpreadMode::Pad, Transform::identity())
+        else {
+            return;
+        };
+        let bounds = PixelClip {
+            x0: x.saturating_sub(1),
+            y0: y.saturating_sub(1),
+            x1: x.saturating_add(w).saturating_add(1),
+            y1: y.saturating_add(h).saturating_add(1),
+        };
+        self.paint_shader_path(&path, bounds, shader);
+    }
+
+    /// Paints a subtle 3-layer soft elevation shadow around a rounded rectangle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_soft_shadow(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: i32,
+        spread: i32,
+        offset_y: i32,
+        rgb: u32,
+        max_alpha: u8,
+    ) {
+        if w <= 0 || h <= 0 || max_alpha == 0 || spread <= 0 {
+            return;
+        }
+        let layers = [
+            (spread, max_alpha / 5),
+            ((spread * 2) / 3, max_alpha / 3),
+            ((spread / 3).max(1), (max_alpha * 2) / 3),
+        ];
+        for (pad, alpha) in layers {
+            if alpha == 0 {
+                continue;
+            }
+            self.fill_rounded_rect(
+                x - pad,
+                y + offset_y - pad / 2,
+                w + pad * 2,
+                h + pad * 2,
+                r + pad,
+                rgb,
+                alpha,
+            );
+        }
+    }
+
+    /// Paints a delicate 1px horizontal specular highlight fading from 0 -> alpha -> 0.
+    pub fn draw_top_specular_edge(&mut self, x: i32, y: i32, w: i32, r: i32, rgb: u32, alpha: u8) {
+        let inset = r.max(2);
+        let ew = w - inset * 2;
+        if ew <= 4 || alpha == 0 {
+            return;
+        }
+        let sx = x + inset;
+        let sy = y + 1;
+        let Some(rect) = Rect::from_xywh(sx as f32, sy as f32, ew as f32, 1.0) else {
+            return;
+        };
+        let path = PathBuilder::from_rect(rect);
+        let stops = vec![
+            GradientStop::new(0.0, bgra_skia_color(rgb, 0)),
+            GradientStop::new(0.5, bgra_skia_color(rgb, alpha)),
+            GradientStop::new(1.0, bgra_skia_color(rgb, 0)),
+        ];
+        let Some(shader) = LinearGradient::new(
+            Point::from_xy(sx as f32, sy as f32),
+            Point::from_xy((sx + ew) as f32, sy as f32),
+            stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) else {
+            return;
+        };
+        let bounds = PixelClip {
+            x0: sx.saturating_sub(1),
+            y0: sy.saturating_sub(1),
+            x1: sx.saturating_add(ew).saturating_add(1),
+            y1: sy.saturating_add(2),
+        };
+        self.paint_shader_path(&path, bounds, shader);
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32, alpha: u8) {
@@ -821,5 +1007,37 @@ mod tests {
         assert_eq!(&buf[outside..outside + 4], &[0x00, 0x00, 0x00, 0xff]);
         let inside = ((18 * width + 18) * 4) as usize;
         assert_eq!(&buf[inside..inside + 4], &[0x00, 0x00, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn gradient_and_glow_preserve_bgra8_order() {
+        let width = 80;
+        let height = 40;
+        let stride = width * 4;
+        let mut buf = vec![0u8; (stride * height) as usize];
+        let mut canvas = OffscreenCanvas::new(&mut buf, width, height, stride);
+        canvas.clear(0x101014);
+
+        // Linear gradient from pure blue (0x0000ff) to pure red (0xff0000).
+        canvas
+            .fill_linear_gradient_rounded_rect(4, 4, 72, 16, 4, true, 0x0000ff, 255, 0xff0000, 255);
+        let left_px = ((12 * width + 6) * 4) as usize;
+        let right_px = ((12 * width + 74) * 4) as usize;
+        assert!(
+            canvas.buf[left_px] > canvas.buf[left_px + 2],
+            "left should be blue-heavy in BGRA8"
+        );
+        assert!(
+            canvas.buf[right_px + 2] > canvas.buf[right_px],
+            "right should be red-heavy in BGRA8"
+        );
+
+        // Radial glow in green (0x00ff00) brightens G channel at center.
+        canvas.clear(0x000000);
+        canvas.fill_radial_glow(40.0, 20.0, 24.0, 16.0, 0x00ff00, 180);
+        let center_px = ((20 * width + 40) * 4) as usize;
+        assert!(buf[center_px + 1] > 100, "center green channel should glow");
+        assert_eq!(buf[center_px], 0);
+        assert_eq!(buf[center_px + 2], 0);
     }
 }

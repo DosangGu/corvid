@@ -21,18 +21,42 @@ use crate::markdown::{MarkdownBlock, parse_safe_markdown};
 use crate::prompts::{PRESET_PROMPTS, build_guided_reading_prompt};
 use crate::syntax::{GrammarPackRegistry, token_color};
 use crate::ui::{
-    ButtonVariant, ReaderShellLayout, UiRect, compute_reader_shell, compute_starter_card,
-    draw_badge_pill, draw_button, draw_checkmark, draw_chevron_left, draw_chevron_right,
-    draw_scrollbar, draw_segmented_pill,
+    ButtonVariant, ReaderShellLayout, UiRect, compute_reader_shell, compute_starter_hero,
+    draw_arrow_right, draw_badge_pill, draw_button, draw_checkmark, draw_chevron_down,
+    draw_chevron_left, draw_chevron_right, draw_chevron_up, draw_close_x, draw_copy_icon,
+    draw_pr_icon, draw_scrollbar, draw_sparkle_icon,
 };
 use crate::viewer::{FileViewerModel, ViewerContent};
 
 pub const CODE_READER_VIEW_KIND: &str = "code_reader";
 const AI_AGENTS_SERVICE_ID: &str = "ai.agents.v1";
-const FOLD_BAR_H: i32 = 28;
+const FOLD_BAR_H: i32 = 30;
 const CODE_LINE_H: i32 = 22;
 const DEFAULT_CONTEXT_LINES: usize = 3;
 const EXPAND_STEP_LINES: usize = 20;
+
+const SUGGESTIONS: &[(&str, &str, bool)] = &[
+    (
+        "Architecture overview",
+        "Map the entry point, core state machine, key invariants, and tests in logical reading order.",
+        false,
+    ),
+    (
+        "Review git diff",
+        "Walk through the current git diff in comprehension order, highlighting behavioral changes, risks, and missing tests.",
+        true,
+    ),
+    (
+        "Trace data flow",
+        "Trace the end-to-end data flow step by step, pointing to exact lines and edge cases.",
+        false,
+    ),
+    (
+        "Audit edge cases",
+        "Walk through error handling, boundary checks, and concurrency paths worth double-checking.",
+        false,
+    ),
+];
 
 fn default_agents() -> Vec<(String, String)> {
     vec![
@@ -40,6 +64,21 @@ fn default_agents() -> Vec<(String, String)> {
         ("codex".to_owned(), "Codex".to_owned()),
         ("antigravity".to_owned(), "Antigravity".to_owned()),
     ]
+}
+
+fn short_agent_label(display_name: &str) -> &str {
+    match display_name {
+        "Claude Code" => "Claude",
+        "Antigravity" => "Agy",
+        other => other,
+    }
+}
+
+fn clean_pr_error_text(raw: &str) -> String {
+    let normalized = raw
+        .replace("loginAlternatively", "login. Alternatively")
+        .replace('\n', " ");
+    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,13 +121,12 @@ pub struct HistoryEntry {
 
 #[derive(Clone, Debug, Default)]
 struct HitMap {
-    // Stage 1: Setup card
-    mode_topic: UiRect,
-    mode_files: UiRect,
-    mode_diff: UiRect,
-    mode_pr: UiRect,
-    files_box: Option<UiRect>,
+    // Stage 1: Hero Composer
     prompt_box: UiRect,
+    pr_toggle: UiRect,
+    pr_chip_detach: Option<UiRect>,
+    pr_picker: Option<UiRect>,
+    pr_picker_close: Option<UiRect>,
     pr_rows: Vec<(UiRect, u64)>,
     agent_pills: Vec<(UiRect, String)>,
     presets: Vec<(UiRect, usize)>,
@@ -150,7 +188,7 @@ pub struct CodeReaderModel {
     pub starter_instruction: String,
     pub starter_provider: String,
     pub available_agents: Vec<(String, String)>,
-    pub starter_focus_files: bool,
+    pub pr_picker_open: bool,
     pub pr_list: Vec<PullRequestSummary>,
     pub selected_pr: Option<u64>,
     pub pr_checks: Vec<PrCheckItem>,
@@ -203,7 +241,7 @@ impl CodeReaderModel {
             starter_instruction: String::new(),
             starter_provider: "claude".to_owned(),
             available_agents: default_agents(),
-            starter_focus_files: false,
+            pr_picker_open: false,
             pr_list: Vec::new(),
             selected_pr: None,
             pr_checks: Vec::new(),
@@ -257,6 +295,7 @@ impl CodeReaderModel {
     }
 
     pub fn transition_after_launch(&mut self, host: &HostClient) {
+        self.pr_picker_open = false;
         self.steps_drawer_open = false;
         self.questions_drawer_open = false;
         self.question_composer_open = false;
@@ -648,8 +687,8 @@ impl CodeReaderModel {
                 }
             }
             Err(err) => {
-                self.pr_error = Some(err.clone());
-                self.notice = Some(format!("PR list unavailable: {err}"));
+                self.pr_error = Some(clean_pr_error_text(&err));
+                self.notice = Some("GitHub CLI not authenticated for PRs".to_owned());
             }
         }
     }
@@ -833,11 +872,7 @@ impl CodeReaderModel {
             PaneInput::ImeCommit { text } => {
                 self.ime_preedit.clear();
                 if self.mode == ReaderMode::Starter {
-                    if self.starter_focus_files && self.starter_scope == StarterScopeKind::Files {
-                        self.starter_files.push_str(&text);
-                    } else {
-                        self.starter_instruction.push_str(&text);
-                    }
+                    self.starter_instruction.push_str(&text);
                     return ReaderAction::Redraw;
                 }
                 if self.question_composer_open || self.questions_drawer_open {
@@ -996,7 +1031,7 @@ impl CodeReaderModel {
             return ReaderAction::Redraw;
         }
 
-        // Fold expansion bars (check small pills before full bar)
+        // Fold expansion bars
         if let Some(all_btn) = self.hits.fold_above_all
             && all_btn.contains(x, y)
         {
@@ -1051,49 +1086,45 @@ impl CodeReaderModel {
     }
 
     fn handle_starter_click(&mut self, x: f32, y: f32) -> ReaderAction {
-        if self.hits.mode_topic.contains(x, y) {
-            self.starter_scope = StarterScopeKind::Topic;
-            self.starter_focus_files = false;
-            return ReaderAction::Redraw;
-        }
-        if self.hits.mode_files.contains(x, y) {
-            self.starter_scope = StarterScopeKind::Files;
-            self.starter_focus_files = true;
-            return ReaderAction::Redraw;
-        }
-        if self.hits.mode_diff.contains(x, y) {
-            self.starter_scope = StarterScopeKind::GitDiff;
-            self.starter_focus_files = false;
-            return ReaderAction::Redraw;
-        }
-        if self.hits.mode_pr.contains(x, y) {
-            self.starter_scope = StarterScopeKind::PullRequest;
-            self.starter_focus_files = false;
-            return ReaderAction::LoadPrList;
-        }
-        if let Some(fb) = self.hits.files_box
-            && fb.contains(x, y)
+        if let Some(detach) = self.hits.pr_chip_detach
+            && detach.contains(x, y)
         {
-            self.starter_focus_files = true;
+            self.selected_pr = None;
+            self.pr_checks.clear();
+            self.pr_ci_rollup = CiRollupStatus::Unknown;
+            self.starter_scope = StarterScopeKind::Topic;
             return ReaderAction::Redraw;
         }
-        if self.hits.prompt_box.contains(x, y) {
-            self.starter_focus_files = false;
+        if let Some(close) = self.hits.pr_picker_close
+            && close.contains(x, y)
+        {
+            self.pr_picker_open = false;
             return ReaderAction::Redraw;
+        }
+        if self.hits.pr_toggle.contains(x, y) {
+            self.pr_picker_open = !self.pr_picker_open;
+            if self.pr_picker_open {
+                return ReaderAction::LoadPrList;
+            }
+            return ReaderAction::Redraw;
+        }
+        if self.pr_picker_open {
+            for (rect, num) in self.hits.pr_rows.clone() {
+                if rect.contains(x, y) {
+                    self.selected_pr = Some(num);
+                    self.starter_scope = StarterScopeKind::PullRequest;
+                    self.pr_picker_open = false;
+                    if let Some(pr) = self.pr_list.iter().find(|p| p.number == num) {
+                        self.pr_ci_rollup = pr.ci_status;
+                    }
+                    return ReaderAction::LoadPrChecks(num);
+                }
+            }
         }
         for (rect, id) in self.hits.agent_pills.clone() {
             if rect.contains(x, y) {
                 self.starter_provider = id;
                 return ReaderAction::Redraw;
-            }
-        }
-        for (rect, num) in self.hits.pr_rows.clone() {
-            if rect.contains(x, y) {
-                self.selected_pr = Some(num);
-                if let Some(pr) = self.pr_list.iter().find(|p| p.number == num) {
-                    self.pr_ci_rollup = pr.ci_status;
-                }
-                return ReaderAction::LoadPrChecks(num);
             }
         }
         if self.hits.launch_agent.contains(x, y) {
@@ -1105,15 +1136,31 @@ impl CodeReaderModel {
         if let Some(back) = self.hits.setup_back
             && back.contains(x, y)
         {
+            self.pr_picker_open = false;
             self.mode = ReaderMode::Walkthrough;
             return ReaderAction::Redraw;
         }
         for (rect, idx) in &self.hits.presets {
             if rect.contains(x, y) {
-                self.starter_instruction = PRESET_PROMPTS[*idx].1.to_owned();
-                self.starter_focus_files = false;
+                let (_, prompt, is_git_diff) = SUGGESTIONS[*idx];
+                self.starter_instruction = prompt.to_owned();
+                if self.selected_pr.is_none() {
+                    self.starter_scope = if is_git_diff {
+                        StarterScopeKind::GitDiff
+                    } else {
+                        StarterScopeKind::Topic
+                    };
+                }
                 return ReaderAction::Redraw;
             }
+        }
+        if self.pr_picker_open
+            && let Some(picker) = self.hits.pr_picker
+            && !picker.contains(x, y)
+            && !self.hits.prompt_box.contains(x, y)
+        {
+            self.pr_picker_open = false;
+            return ReaderAction::Redraw;
         }
         ReaderAction::None
     }
@@ -1136,31 +1183,23 @@ impl CodeReaderModel {
 
         if self.mode == ReaderMode::Starter {
             match key {
+                "escape" if self.pr_picker_open => {
+                    self.pr_picker_open = false;
+                    return ReaderAction::Redraw;
+                }
                 "escape" if self.session.is_some() => {
                     self.mode = ReaderMode::Walkthrough;
                     return ReaderAction::Redraw;
                 }
-                "tab" if self.starter_scope == StarterScopeKind::Files => {
-                    self.starter_focus_files = !self.starter_focus_files;
-                    return ReaderAction::Redraw;
-                }
                 "backspace" => {
-                    if self.starter_focus_files && self.starter_scope == StarterScopeKind::Files {
-                        self.starter_files.pop();
-                    } else {
-                        self.starter_instruction.pop();
-                    }
+                    self.starter_instruction.pop();
                     return ReaderAction::Redraw;
                 }
                 "enter" if !modifiers.shift => {
                     return ReaderAction::LaunchPairedAgent;
                 }
                 "enter" => {
-                    if self.starter_focus_files && self.starter_scope == StarterScopeKind::Files {
-                        self.starter_files.push(',');
-                    } else {
-                        self.starter_instruction.push('\n');
-                    }
+                    self.starter_instruction.push('\n');
                     return ReaderAction::Redraw;
                 }
                 _ => {
@@ -1168,12 +1207,7 @@ impl CodeReaderModel {
                         && !modifiers.ctrl
                         && !modifiers.meta
                     {
-                        if self.starter_focus_files && self.starter_scope == StarterScopeKind::Files
-                        {
-                            self.starter_files.push_str(t);
-                        } else {
-                            self.starter_instruction.push_str(t);
-                        }
+                        self.starter_instruction.push_str(t);
                         return ReaderAction::Redraw;
                     }
                     return ReaderAction::None;
@@ -1286,16 +1320,13 @@ impl CodeReaderModel {
                 return Some(rect);
             }
             let shell = compute_reader_shell(self.width_px, self.height_px, false, false, false);
-            let card = compute_starter_card(
-                shell.body,
-                self.starter_scope == StarterScopeKind::Files,
-                self.starter_scope == StarterScopeKind::PullRequest,
-            );
+            let hero =
+                compute_starter_hero(shell.body, self.selected_pr.is_some(), self.pr_picker_open);
             return Some(PanePixelRect {
-                x: (card.prompt_box.x + 12).max(0) as u32,
-                y: (card.prompt_box.y + 12).max(0) as u32,
+                x: (hero.prompt_area.x + 18).max(0) as u32,
+                y: (hero.prompt_area.y + 14).max(0) as u32,
                 width: 2,
-                height: 18,
+                height: 20,
             });
         }
         if self.question_composer_open || self.questions_drawer_open {
@@ -1379,25 +1410,31 @@ impl CodeReaderModel {
             if let Some(drawer) = shell.questions_drawer {
                 self.render_questions_drawer(&mut canvas, text_renderer, drawer);
             }
+            if let Some(status) = shell.status_bar {
+                canvas.fill_rect(status.x, status.y, status.w, status.h, surface, 255);
+                canvas.draw_hline(status.x, status.y, status.w, border, 255);
+                let status_text = if let Some(notice) = &self.notice {
+                    format!("{notice} · {}", self.status_summary())
+                } else {
+                    format!(
+                        "{} · e full/focus · o steps · q ask · f follow · d dim",
+                        self.status_summary()
+                    )
+                };
+                canvas.with_clip(12, status.y, (status.w - 24).max(0), status.h, |c| {
+                    text_renderer.draw_text(
+                        c,
+                        12,
+                        status.y + 4,
+                        &status_text,
+                        10.5,
+                        16.0,
+                        muted,
+                        false,
+                    );
+                });
+            }
         }
-
-        // Slim status bar
-        let status = shell.status_bar;
-        canvas.fill_rect(status.x, status.y, status.w, status.h, surface, 255);
-        canvas.draw_hline(status.x, status.y, status.w, border, 255);
-        let status_text = if let Some(notice) = &self.notice {
-            format!("{notice} · {}", self.status_summary())
-        } else if is_starter {
-            "Enter start session · Shift+Enter newline".to_owned()
-        } else {
-            format!(
-                "{} · e full/focus · o steps · q ask · f follow · d dim",
-                self.status_summary()
-            )
-        };
-        canvas.with_clip(12, status.y, (status.w - 24).max(0), status.h, |c| {
-            text_renderer.draw_text(c, 12, status.y + 4, &status_text, 10.5, 16.0, muted, false);
-        });
 
         PresentOptions {
             dirty_rects: Vec::new(),
@@ -1419,142 +1456,677 @@ impl CodeReaderModel {
         let bg = self.theme.background_rgb;
         let accent = self.theme.accent_rgb;
         let border = self.theme.border_rgb;
+        let dark = self.theme.dark;
 
-        let show_files = self.starter_scope == StarterScopeKind::Files;
-        let show_pr = self.starter_scope == StarterScopeKind::PullRequest;
-        let layout = compute_starter_card(body, show_files, show_pr);
-        let card = layout.card;
-        let card_bg = mix_rgb(bg, surface, 210);
-        let card_border = mix_rgb(border, fg, 18);
-        canvas.fill_rounded_rect(card.x, card.y, card.w, card.h, 12, card_bg, 255);
-        canvas.stroke_rounded_rect(card.x, card.y, card.w, card.h, 12.0, 1.0, card_border, 255);
+        let has_pr = self.selected_pr.is_some();
+        let show_picker = self.pr_picker_open;
+        let hero = compute_starter_hero(body, has_pr, show_picker);
 
-        text.draw_text_weight(
-            canvas,
-            layout.title.x,
-            layout.title.y,
-            "New Reading Session",
-            17.0,
-            22.0,
-            fg,
-            false,
-            Weight::SEMIBOLD,
+        // Atmospheric aurora radial blooms behind the hero & composer
+        let glow_cx = body.x as f32 + body.w as f32 * 0.5;
+        let glow_cy = hero.composer.y as f32 + 12.0;
+        let primary_alpha = if dark { 42 } else { 24 };
+        let secondary_alpha = if dark { 28 } else { 14 };
+        canvas.fill_radial_glow(
+            glow_cx - (body.w as f32 * 0.08),
+            glow_cy - 34.0,
+            (body.w as f32 * 0.44).clamp(180.0, 520.0),
+            (body.h as f32 * 0.34).clamp(120.0, 320.0),
+            accent,
+            primary_alpha,
         );
+        canvas.fill_radial_glow(
+            glow_cx + (body.w as f32 * 0.14),
+            glow_cy + 38.0,
+            (body.w as f32 * 0.34).clamp(140.0, 420.0),
+            (body.h as f32 * 0.28).clamp(100.0, 260.0),
+            0x6366f1,
+            secondary_alpha,
+        );
+
+        // Optional subtle back link when returning to Setup during an active session
+        if self.session.is_some() {
+            let back_r = UiRect::new(body.x + 16, body.y + 14, 72, 26);
+            canvas.fill_rounded_rect(back_r.x, back_r.y, back_r.w, back_r.h, 7, surface, 180);
+            canvas.stroke_rounded_rect(
+                back_r.x, back_r.y, back_r.w, back_r.h, 7.0, 1.0, border, 200,
+            );
+            draw_chevron_left(
+                canvas,
+                UiRect::new(back_r.x + 8, back_r.y + 6, 14, 14),
+                muted,
+            );
+            text.draw_text_weight(
+                canvas,
+                back_r.x + 26,
+                back_r.y + 6,
+                "Back",
+                11.5,
+                15.0,
+                fg,
+                false,
+                Weight::MEDIUM,
+            );
+            self.hits.setup_back = Some(back_r);
+        }
+
+        // Luminous centered icon badge
+        let b = hero.hero_badge;
+        canvas.draw_soft_shadow(
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            11,
+            10,
+            4,
+            accent,
+            if dark { 42 } else { 20 },
+        );
+        canvas.fill_linear_gradient_rounded_rect(
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            11,
+            false,
+            mix_rgb(surface, accent, 72),
+            255,
+            mix_rgb(surface, bg, 40),
+            255,
+        );
+        canvas.stroke_rounded_rect(
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            11.0,
+            1.0,
+            mix_rgb(border, accent, 145),
+            255,
+        );
+        canvas.draw_top_specular_edge(b.x, b.y, b.w, 10, 0xffffff, if dark { 75 } else { 150 });
+        draw_sparkle_icon(canvas, b.inset(8), accent);
+
+        // Hero headline & subtle 1-line subtitle
+        let headline = "What would you like to read?";
+        let h_size = if body.w < 460 { 19.0 } else { 23.0 };
+        let hw = text.measure_text_weight(headline, h_size, false, Weight::SEMIBOLD);
+        let hx = hero.hero_title.x + ((hero.hero_title.w - hw) / 2).max(0);
+        canvas.with_clip(
+            hero.hero_title.x,
+            hero.hero_title.y,
+            hero.hero_title.w,
+            hero.hero_title.h,
+            |c| {
+                text.draw_text_weight(
+                    c,
+                    hx,
+                    hero.hero_title.y + 2,
+                    headline,
+                    h_size,
+                    28.0,
+                    fg,
+                    false,
+                    Weight::SEMIBOLD,
+                );
+            },
+        );
+
+        let subtitle = "Your AI CLI opens on the left beside a live code view.";
+        let sw = text.measure_text(subtitle, 12.5, false);
+        if sw <= hero.hero_subtitle.w {
+            let sx = hero.hero_subtitle.x + (hero.hero_subtitle.w - sw) / 2;
+            text.draw_text(
+                canvas,
+                sx,
+                hero.hero_subtitle.y + 2,
+                subtitle,
+                12.5,
+                18.0,
+                mix_rgb(muted, bg, 30),
+                false,
+            );
+        } else {
+            text.draw_text_wrapped(
+                canvas,
+                hero.hero_subtitle.x,
+                hero.hero_subtitle.y,
+                hero.hero_subtitle.w as f32,
+                28.0,
+                subtitle,
+                11.5,
+                15.0,
+                mix_rgb(muted, bg, 30),
+                false,
+                Weight::NORMAL,
+            );
+        }
+
+        // Elevated Hero Composer card
+        let c = hero.composer;
+        let c_radius = 16;
+        let c_top = mix_rgb(surface, fg, if dark { 12 } else { 6 });
+        let c_bot = mix_rgb(bg, surface, if dark { 215 } else { 245 });
+        let has_prompt = !self.starter_instruction.is_empty() || !self.ime_preedit.is_empty();
+        let c_border = if has_prompt {
+            mix_rgb(border, accent, 125)
+        } else {
+            mix_rgb(border, fg, if dark { 22 } else { 10 })
+        };
+        canvas.draw_soft_shadow(
+            c.x,
+            c.y,
+            c.w,
+            c.h,
+            c_radius,
+            18,
+            10,
+            0x000000,
+            if dark { 88 } else { 26 },
+        );
+        canvas.fill_linear_gradient_rounded_rect(
+            c.x, c.y, c.w, c.h, c_radius, false, c_top, 255, c_bot, 255,
+        );
+        canvas.stroke_rounded_rect(c.x, c.y, c.w, c.h, c_radius as f32, 1.0, c_border, 255);
+        canvas.draw_top_specular_edge(
+            c.x,
+            c.y,
+            c.w,
+            c_radius,
+            0xffffff,
+            if dark { 42 } else { 120 },
+        );
+
+        // Optional attached PR chip row inside composer
+        if let (Some(chip_row), Some(num)) = (hero.pr_chip_row, self.selected_pr) {
+            let pr_title = self
+                .pr_list
+                .iter()
+                .find(|p| p.number == num)
+                .map(|p| p.title.as_str())
+                .unwrap_or("Pull Request");
+            let dot_col = ci_badge_color(self.pr_ci_rollup, accent, fg, muted);
+            let label = format!("#{num}  {pr_title}");
+            let max_chip_w = (chip_row.w - 4).max(80);
+            let est_w = (text.measure_text_weight(&label, 11.5, false, Weight::MEDIUM) + 58)
+                .min(max_chip_w);
+            let chip = UiRect::new(chip_row.x, chip_row.y + 2, est_w, 24);
+            let chip_bg = mix_rgb(surface, accent, 38);
+            let chip_border = mix_rgb(border, accent, 120);
+            canvas.fill_rounded_rect(chip.x, chip.y, chip.w, chip.h, 12, chip_bg, 255);
+            canvas.stroke_rounded_rect(chip.x, chip.y, chip.w, chip.h, 12.0, 1.0, chip_border, 255);
+            draw_pr_icon(canvas, UiRect::new(chip.x + 7, chip.y + 5, 14, 14), accent);
+            canvas.fill_circle(
+                chip.x as f32 + 27.0,
+                chip.y as f32 + 12.0,
+                2.8,
+                dot_col,
+                255,
+            );
+            let close_r = UiRect::new(chip.x + chip.w - 22, chip.y + 3, 18, 18);
+            canvas.with_clip(
+                chip.x + 34,
+                chip.y,
+                (close_r.x - (chip.x + 36)).max(0),
+                chip.h,
+                |cv| {
+                    text.draw_text_weight(
+                        cv,
+                        chip.x + 34,
+                        chip.y + 5,
+                        &label,
+                        11.5,
+                        15.0,
+                        fg,
+                        false,
+                        Weight::MEDIUM,
+                    );
+                },
+            );
+            draw_close_x(canvas, close_r, muted);
+            self.hits.pr_chip_detach = Some(close_r);
+        }
+
+        // Spacious prompt input area
+        let pa = hero.prompt_area;
+        let inner_x = pa.x + 18;
+        let inner_y = pa.y + 14;
+        let inner_w = (pa.w - 36).max(40);
+        let inner_h = (pa.h - 24).max(20);
+        self.hits.prompt_box = pa;
+
+        let is_placeholder = !has_prompt;
+        let displayed = if is_placeholder {
+            "Describe a feature, file, or diff to explore...".to_owned()
+        } else {
+            format!("{}{}", self.starter_instruction, self.ime_preedit)
+        };
+        let prompt_col = if is_placeholder {
+            mix_rgb(muted, bg, 50)
+        } else {
+            fg
+        };
+        // Thin glowing caret accent indicator
+        if is_placeholder {
+            canvas.fill_rounded_rect(inner_x, inner_y + 2, 2, 18, 1, accent, 210);
+        }
+        let text_x = if is_placeholder { inner_x + 8 } else { inner_x };
+        let text_w = if is_placeholder {
+            (inner_w - 8).max(20)
+        } else {
+            inner_w
+        };
         text.draw_text_wrapped(
             canvas,
-            layout.subtitle.x,
-            layout.subtitle.y,
-            layout.subtitle.w as f32,
-            layout.subtitle.h as f32,
-            "Pick a mode and agent. Your AI CLI opens on the left beside a tab-free code companion.",
-            12.0,
-            16.5,
-            muted,
+            text_x,
+            inner_y,
+            text_w as f32,
+            inner_h as f32,
+            &displayed,
+            13.5,
+            20.0,
+            prompt_col,
             false,
             Weight::NORMAL,
         );
+        self.last_ime_rect = Some(PanePixelRect {
+            x: text_x.max(0) as u32,
+            y: inner_y.max(0) as u32,
+            width: 2,
+            height: 20,
+        });
 
-        let mode_idx = match self.starter_scope {
-            StarterScopeKind::Topic => 0,
-            StarterScopeKind::Files => 1,
-            StarterScopeKind::GitDiff => 2,
-            StarterScopeKind::PullRequest => 3,
-        };
-        let mode_hits = draw_segmented_pill(
-            canvas,
-            text,
-            layout.mode_bar,
-            &["Code", "Files", "Git Diff", "PR"],
-            mode_idx,
-            11.5,
-            &self.theme,
+        // Subtle inner hairline above integrated bottom toolbar
+        let tb = hero.toolbar;
+        canvas.draw_hline(
+            c.x + 14,
+            tb.y,
+            (c.w - 28).max(0),
+            mix_rgb(border, bg, 80),
+            255,
         );
-        if mode_hits.len() == 4 {
-            self.hits.mode_topic = mode_hits[0];
-            self.hits.mode_files = mode_hits[1];
-            self.hits.mode_diff = mode_hits[2];
-            self.hits.mode_pr = mode_hits[3];
-        }
 
-        if let Some(fb) = layout.files_box {
-            let input_bg = mix_rgb(bg, surface, 100);
-            let f_border = if self.starter_focus_files {
-                mix_rgb(border, accent, 140)
-            } else {
-                border
-            };
-            canvas.fill_rounded_rect(fb.x, fb.y, fb.w, fb.h, 7, input_bg, 255);
-            canvas.stroke_rounded_rect(fb.x, fb.y, fb.w, fb.h, 7.0, 1.0, f_border, 255);
-            let is_empty = self.starter_files.is_empty();
-            let displayed = if is_empty {
-                "src/main.rs, src/lib.rs".to_owned()
-            } else if self.starter_focus_files {
-                format!("{}{}", self.starter_files, self.ime_preedit)
-            } else {
-                self.starter_files.clone()
-            };
-            canvas.with_clip(fb.x + 10, fb.y, (fb.w - 20).max(0), fb.h, |c| {
-                text.draw_text(
-                    c,
-                    fb.x + 10,
-                    fb.y + 10,
-                    &displayed,
-                    12.0,
-                    16.0,
-                    if is_empty { muted } else { fg },
-                    true,
-                );
-            });
-            if self.starter_focus_files {
-                self.last_ime_rect = Some(PanePixelRect {
-                    x: (fb.x + 10).max(0) as u32,
-                    y: (fb.y + 9).max(0) as u32,
-                    width: 2,
-                    height: 18,
-                });
+        // Right toolbar actions: Copy + luminous gradient Start ->
+        let start_w = 88;
+        let start_r = UiRect::new(tb.x + tb.w - 12 - start_w, tb.y + 9, start_w, 30);
+        canvas.draw_soft_shadow(
+            start_r.x,
+            start_r.y,
+            start_r.w,
+            start_r.h,
+            9,
+            8,
+            2,
+            accent,
+            if dark { 52 } else { 28 },
+        );
+        let start_top = mix_rgb(accent, 0xffffff, if dark { 42 } else { 24 });
+        let start_bot = mix_rgb(accent, 0x3b82f6, if dark { 60 } else { 40 });
+        canvas.fill_linear_gradient_rounded_rect(
+            start_r.x, start_r.y, start_r.w, start_r.h, 9, false, start_top, 255, start_bot, 255,
+        );
+        canvas.draw_top_specular_edge(start_r.x, start_r.y, start_r.w, 9, 0xffffff, 110);
+        let start_fg = if dark { bg } else { 0xffffff };
+        text.draw_text_weight(
+            canvas,
+            start_r.x + 18,
+            start_r.y + 7,
+            "Start",
+            12.0,
+            16.0,
+            start_fg,
+            false,
+            Weight::SEMIBOLD,
+        );
+        draw_arrow_right(
+            canvas,
+            UiRect::new(start_r.x + start_r.w - 26, start_r.y + 7, 16, 16),
+            start_fg,
+        );
+        self.hits.launch_agent = start_r;
+
+        let show_copy_text = tb.w >= 430;
+        let copy_w = if show_copy_text { 68 } else { 30 };
+        let copy_r = UiRect::new(start_r.x - 8 - copy_w, tb.y + 9, copy_w, 30);
+        canvas.fill_rounded_rect(
+            copy_r.x,
+            copy_r.y,
+            copy_r.w,
+            copy_r.h,
+            8,
+            mix_rgb(surface, fg, 8),
+            180,
+        );
+        if show_copy_text {
+            draw_copy_icon(
+                canvas,
+                UiRect::new(copy_r.x + 9, copy_r.y + 7, 16, 16),
+                muted,
+            );
+            text.draw_text_weight(
+                canvas,
+                copy_r.x + 29,
+                copy_r.y + 8,
+                "Copy",
+                11.5,
+                15.0,
+                muted,
+                false,
+                Weight::MEDIUM,
+            );
+        } else {
+            draw_copy_icon(canvas, copy_r.inset(7), muted);
+        }
+        self.hits.copy_prompt = copy_r;
+
+        // Left toolbar: inline Agent capsule + optional PR attachment button
+        let left_limit = copy_r.x - 8;
+        let mut tx = tb.x + 12;
+        let ty = tb.y + 11;
+        let pill_h = 26;
+
+        let agents = self.available_agents.clone();
+        for (id, display) in agents {
+            let label = short_agent_label(&display);
+            let selected = self.starter_provider == id;
+            let dot_w = if selected { 11 } else { 0 };
+            let tw = text.measure_text_weight(
+                label,
+                11.5,
+                false,
+                if selected {
+                    Weight::SEMIBOLD
+                } else {
+                    Weight::MEDIUM
+                },
+            );
+            let pw = tw + dot_w + 18;
+            if tx + pw > left_limit - 54 {
+                break;
             }
-            self.hits.files_box = Some(fb);
+            let r = UiRect::new(tx, ty, pw, pill_h);
+            if selected {
+                let active_bg = mix_rgb(surface, accent, 38);
+                let active_border = mix_rgb(border, accent, 110);
+                canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 13, active_bg, 255);
+                canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 13.0, 1.0, active_border, 255);
+                canvas.fill_circle(r.x as f32 + 11.0, r.y as f32 + 13.0, 3.0, accent, 255);
+            }
+            text.draw_text_weight(
+                canvas,
+                r.x + 9 + dot_w,
+                r.y + 6,
+                label,
+                11.5,
+                15.0,
+                if selected { fg } else { muted },
+                false,
+                if selected {
+                    Weight::SEMIBOLD
+                } else {
+                    Weight::MEDIUM
+                },
+            );
+            self.hits.agent_pills.push((r, id));
+            tx += pw + 2;
         }
 
-        if let Some(panel) = layout.pr_panel {
-            let panel_bg = mix_rgb(bg, surface, 110);
-            canvas.fill_rounded_rect(panel.x, panel.y, panel.w, panel.h, 8, panel_bg, 255);
-            canvas.stroke_rounded_rect(panel.x, panel.y, panel.w, panel.h, 8.0, 1.0, border, 255);
-            let inner = panel.inset(10);
-            let mut ry = inner.y;
-            let content_h = (inner.h - if self.can_post_pr_comment { 0 } else { 18 }).max(16);
+        // Subtle vertical separator before PR pill
+        if tx + 56 <= left_limit {
+            canvas.draw_vline(tx + 4, ty + 6, 14, border, 180);
+            tx += 12;
+            let pr_active = self.pr_picker_open || self.selected_pr.is_some();
+            let pr_label = if let Some(num) = self.selected_pr {
+                format!("#{num}")
+            } else {
+                "PR".to_owned()
+            };
+            let pr_tw = text.measure_text_weight(&pr_label, 11.5, false, Weight::MEDIUM);
+            let pr_w = pr_tw + 30;
+            if tx + pr_w <= left_limit {
+                let pr_r = UiRect::new(tx, ty, pr_w, pill_h);
+                if pr_active {
+                    canvas.fill_rounded_rect(
+                        pr_r.x,
+                        pr_r.y,
+                        pr_r.w,
+                        pr_r.h,
+                        13,
+                        mix_rgb(surface, accent, 38),
+                        255,
+                    );
+                    canvas.stroke_rounded_rect(
+                        pr_r.x,
+                        pr_r.y,
+                        pr_r.w,
+                        pr_r.h,
+                        13.0,
+                        1.0,
+                        mix_rgb(border, accent, 115),
+                        255,
+                    );
+                } else {
+                    canvas.fill_rounded_rect(
+                        pr_r.x,
+                        pr_r.y,
+                        pr_r.w,
+                        pr_r.h,
+                        13,
+                        mix_rgb(surface, fg, 6),
+                        160,
+                    );
+                }
+                draw_pr_icon(
+                    canvas,
+                    UiRect::new(pr_r.x + 8, pr_r.y + 6, 14, 14),
+                    if pr_active { accent } else { muted },
+                );
+                text.draw_text_weight(
+                    canvas,
+                    pr_r.x + 24,
+                    pr_r.y + 6,
+                    &pr_label,
+                    11.5,
+                    15.0,
+                    if pr_active { accent } else { muted },
+                    false,
+                    Weight::MEDIUM,
+                );
+                self.hits.pr_toggle = pr_r;
+            }
+        }
+
+        // Centered airy floating suggestion pills beneath composer
+        let sr = hero.suggestions_row;
+        let mut chip_widths = Vec::with_capacity(SUGGESTIONS.len());
+        let mut total_w = 0;
+        let gap = 8;
+        for (label, _, _) in SUGGESTIONS {
+            let w = text.measure_text_weight(label, 11.0, false, Weight::MEDIUM) + 28;
+            if total_w + w > sr.w && !chip_widths.is_empty() {
+                break;
+            }
+            chip_widths.push(w);
+            total_w += w + gap;
+        }
+        total_w = (total_w - gap).max(0);
+        let mut sx = sr.x + ((sr.w - total_w) / 2).max(0);
+        for (idx, pw) in chip_widths.into_iter().enumerate() {
+            let (label, _, is_diff) = SUGGESTIONS[idx];
+            let r = UiRect::new(sx, sr.y + 2, pw, 26);
+            let pill_bg = mix_rgb(bg, surface, if dark { 150 } else { 220 });
+            let pill_border = mix_rgb(border, bg, if dark { 95 } else { 50 });
+            canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 13, pill_bg, 220);
+            canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 13.0, 1.0, pill_border, 210);
+            let dot_col = if is_diff {
+                accent
+            } else {
+                mix_rgb(muted, accent, 90)
+            };
+            canvas.fill_circle(r.x as f32 + 11.0, r.y as f32 + 13.0, 2.3, dot_col, 220);
+            text.draw_text_weight(
+                canvas,
+                r.x + 19,
+                r.y + 6,
+                label,
+                11.0,
+                15.0,
+                mix_rgb(muted, fg, 60),
+                false,
+                Weight::MEDIUM,
+            );
+            self.hits.presets.push((r, idx));
+            sx += pw + gap;
+        }
+
+        // Optional floating PR Picker drawer directly below suggestions
+        if let Some(picker) = hero.pr_picker {
+            self.hits.pr_picker = Some(picker);
+            canvas.draw_soft_shadow(
+                picker.x,
+                picker.y,
+                picker.w,
+                picker.h,
+                12,
+                14,
+                8,
+                0x000000,
+                if dark { 92 } else { 28 },
+            );
+            canvas.fill_linear_gradient_rounded_rect(
+                picker.x,
+                picker.y,
+                picker.w,
+                picker.h,
+                12,
+                false,
+                mix_rgb(surface, fg, 8),
+                255,
+                mix_rgb(bg, surface, 220),
+                255,
+            );
+            canvas.stroke_rounded_rect(
+                picker.x,
+                picker.y,
+                picker.w,
+                picker.h,
+                12.0,
+                1.0,
+                mix_rgb(border, accent, 70),
+                255,
+            );
+            canvas.draw_top_specular_edge(
+                picker.x,
+                picker.y,
+                picker.w,
+                12,
+                0xffffff,
+                if dark { 38 } else { 110 },
+            );
+
+            // Picker header
+            draw_pr_icon(
+                canvas,
+                UiRect::new(picker.x + 14, picker.y + 11, 14, 14),
+                accent,
+            );
+            let h_w = text.draw_text_weight(
+                canvas,
+                picker.x + 34,
+                picker.y + 10,
+                "Pull Requests",
+                12.0,
+                16.0,
+                fg,
+                false,
+                Weight::SEMIBOLD,
+            );
+            if !self.can_post_pr_comment {
+                draw_badge_pill(
+                    canvas,
+                    text,
+                    picker.x + 42 + h_w,
+                    picker.y + 8,
+                    19,
+                    "Read-only",
+                    None,
+                    muted,
+                    mix_rgb(surface, bg, 80),
+                    Some(border),
+                    false,
+                );
+            }
+            let close_r = UiRect::new(picker.x + picker.w - 30, picker.y + 7, 22, 22);
+            draw_close_x(canvas, close_r, muted);
+            self.hits.pr_picker_close = Some(close_r);
+            canvas.draw_hline(
+                picker.x + 12,
+                picker.y + 35,
+                picker.w - 24,
+                mix_rgb(border, bg, 80),
+                255,
+            );
+
+            // Picker body
+            let content = UiRect::new(
+                picker.x + 12,
+                picker.y + 44,
+                (picker.w - 24).max(40),
+                (picker.h - 54).max(20),
+            );
             if let Some(err) = &self.pr_error {
-                let err_col = if self.theme.dark { 0xfca5a5 } else { 0xb91c1c };
+                let err_tint = if dark { 0x3b1d24 } else { 0xfee2e2 };
+                let err_col = if dark { 0xfca5a5 } else { 0xb91c1c };
+                let err_border = if dark { 0x7f1d1d } else { 0xfca5a5 };
+                canvas.fill_rounded_rect(
+                    content.x,
+                    content.y,
+                    content.w,
+                    content.h.min(78),
+                    8,
+                    err_tint,
+                    210,
+                );
+                canvas.stroke_rounded_rect(
+                    content.x,
+                    content.y,
+                    content.w,
+                    content.h.min(78),
+                    8.0,
+                    1.0,
+                    err_border,
+                    180,
+                );
+                let cleaned = clean_pr_error_text(err);
                 text.draw_text_wrapped(
                     canvas,
-                    inner.x,
-                    ry,
-                    inner.w as f32,
-                    content_h as f32,
-                    err,
+                    content.x + 12,
+                    content.y + 10,
+                    (content.w - 24).max(20) as f32,
+                    (content.h.min(78) - 20).max(16) as f32,
+                    &cleaned,
                     11.0,
-                    15.5,
+                    16.0,
                     err_col,
                     false,
                     Weight::NORMAL,
                 );
             } else if self.pr_list.is_empty() {
-                text.draw_text_wrapped(
+                text.draw_text(
                     canvas,
-                    inner.x,
-                    ry,
-                    inner.w as f32,
-                    content_h as f32,
-                    "No open pull requests loaded from scm.pr.v1.",
-                    11.5,
+                    content.x + 4,
+                    content.y + 12,
+                    "No open pull requests found for this workspace.",
+                    12.0,
                     16.0,
                     muted,
                     false,
-                    Weight::NORMAL,
                 );
             } else {
+                let mut ry = content.y;
                 for pr in self.pr_list.iter().take(3) {
-                    let row = UiRect::new(panel.x + 6, ry, (panel.w - 12).max(40), 24);
+                    let row = UiRect::new(content.x, ry, content.w, 30);
                     let selected = self.selected_pr == Some(pr.number);
                     if selected {
                         canvas.fill_rounded_rect(
@@ -1562,237 +2134,83 @@ impl CodeReaderModel {
                             row.y,
                             row.w,
                             row.h,
-                            6,
-                            mix_rgb(surface, accent, 48),
+                            7,
+                            mix_rgb(surface, accent, 42),
                             255,
                         );
                     }
                     let dot_col = ci_badge_color(pr.ci_status, accent, fg, muted);
-                    canvas.fill_circle(row.x as f32 + 10.0, row.y as f32 + 12.0, 3.2, dot_col, 255);
-                    let draft = if pr.is_draft { " (draft)" } else { "" };
-                    let num_label = format!("#{}{draft}", pr.number);
-                    canvas.with_clip(row.x + 20, row.y, (row.w - 28).max(0), row.h, |c| {
-                        let nw = text.draw_text_weight(
-                            c,
-                            row.x + 20,
-                            row.y + 4,
-                            &num_label,
-                            11.5,
-                            16.0,
-                            if selected { accent } else { muted },
-                            true,
-                            Weight::MEDIUM,
-                        );
+                    canvas.fill_circle(row.x as f32 + 12.0, row.y as f32 + 15.0, 3.3, dot_col, 255);
+                    let num_s = format!("#{}", pr.number);
+                    let nw = text.draw_text_weight(
+                        canvas,
+                        row.x + 24,
+                        row.y + 7,
+                        &num_s,
+                        11.5,
+                        16.0,
+                        if selected { accent } else { muted },
+                        true,
+                        Weight::MEDIUM,
+                    );
+                    let ref_s = format!("{} → {}", pr.head_ref, pr.base_ref);
+                    let ref_w = text.measure_text(&ref_s, 10.5, true);
+                    let show_ref = row.w > nw + ref_w + 180;
+                    let title_right = if show_ref {
                         text.draw_text(
-                            c,
-                            row.x + 26 + nw,
-                            row.y + 4,
-                            &pr.title,
-                            11.5,
-                            16.0,
-                            fg,
-                            false,
+                            canvas,
+                            row.x + row.w - ref_w - 10,
+                            row.y + 8,
+                            &ref_s,
+                            10.5,
+                            14.0,
+                            muted,
+                            true,
                         );
-                    });
+                        row.x + row.w - ref_w - 20
+                    } else {
+                        row.x + row.w - 10
+                    };
+                    let title_x = row.x + 32 + nw;
+                    canvas.with_clip(
+                        title_x,
+                        row.y,
+                        (title_right - title_x).max(0),
+                        row.h,
+                        |cv| {
+                            text.draw_text_weight(
+                                cv,
+                                title_x,
+                                row.y + 7,
+                                &pr.title,
+                                12.0,
+                                16.0,
+                                fg,
+                                false,
+                                Weight::MEDIUM,
+                            );
+                        },
+                    );
                     self.hits.pr_rows.push((row, pr.number));
-                    ry += 26;
+                    ry += 32;
                 }
             }
-            if !self.can_post_pr_comment {
-                canvas.with_clip(inner.x, panel.y + panel.h - 22, inner.w, 16, |c| {
-                    text.draw_text(
-                        c,
-                        inner.x,
-                        panel.y + panel.h - 22,
-                        "Read-only PR mode (opt-in write.pr_comment not granted)",
-                        10.5,
-                        14.0,
-                        muted,
-                        false,
-                    );
-                });
-            }
         }
 
-        // Agent selector pills
-        let mut ax = layout.agent_row.x;
-        let ay = layout.agent_row.y;
-        let a_right = layout.agent_row.x + layout.agent_row.w;
-        ax += text.draw_text_weight(
-            canvas,
-            ax,
-            ay + 7,
-            "Agent",
-            11.5,
-            16.0,
-            muted,
-            false,
-            Weight::MEDIUM,
-        ) + 12;
-        for (id, label) in self.available_agents.clone() {
-            let selected = self.starter_provider == id;
-            let est_w = text.measure_text_weight(&label, 11.0, false, Weight::MEDIUM) + 28;
-            if ax + est_w > a_right {
-                break;
-            }
-            let bg_fill = if selected {
-                mix_rgb(surface, accent, 48)
+        // Minimal floating footer hint directly on canvas (no heavy status bar box)
+        let footer_text = self.notice.clone().unwrap_or_else(|| {
+            "Enter to start  ·  Shift+Enter newline  ·  PR to attach a pull request".to_owned()
+        });
+        let fw = text.measure_text(&footer_text, 11.0, false);
+        let fy = body.y + body.h - 28;
+        if fw <= body.w - 32 && fy > hero.suggestions_row.y + 30 && !show_picker {
+            let fx = body.x + (body.w - fw) / 2;
+            let f_col = if self.notice.is_some() {
+                accent
             } else {
-                mix_rgb(surface, bg, 65)
+                mix_rgb(muted, bg, if dark { 95 } else { 50 })
             };
-            let stroke = if selected {
-                mix_rgb(border, accent, 140)
-            } else {
-                mix_rgb(border, surface, 70)
-            };
-            let dot = selected.then_some(accent);
-            let pw = draw_badge_pill(
-                canvas,
-                text,
-                ax,
-                ay + 2,
-                26,
-                &label,
-                dot,
-                if selected { fg } else { muted },
-                bg_fill,
-                Some(stroke),
-                false,
-            );
-            self.hits
-                .agent_pills
-                .push((UiRect::new(ax, ay + 2, pw, 26), id));
-            ax += pw + 6;
-        }
-
-        // Goal / instruction box
-        let prompt_box = layout.prompt_box;
-        let input_bg = mix_rgb(bg, surface, 100);
-        let prompt_focused = !self.starter_focus_files || !show_files;
-        let p_border = if prompt_focused
-            && (!self.starter_instruction.is_empty() || !self.ime_preedit.is_empty())
-        {
-            mix_rgb(border, accent, 140)
-        } else {
-            border
-        };
-        canvas.fill_rounded_rect(
-            prompt_box.x,
-            prompt_box.y,
-            prompt_box.w,
-            prompt_box.h,
-            8,
-            input_bg,
-            255,
-        );
-        canvas.stroke_rounded_rect(
-            prompt_box.x,
-            prompt_box.y,
-            prompt_box.w,
-            prompt_box.h,
-            8.0,
-            1.0,
-            p_border,
-            255,
-        );
-        let p_inner = prompt_box.inset(12);
-        let is_placeholder = self.starter_instruction.is_empty() && self.ime_preedit.is_empty();
-        let displayed = if is_placeholder {
-            "Goal: e.g. Walk through how resume tokens are validated...".to_owned()
-        } else {
-            format!("{}{}", self.starter_instruction, self.ime_preedit)
-        };
-        text.draw_text_wrapped(
-            canvas,
-            p_inner.x,
-            p_inner.y,
-            p_inner.w as f32,
-            p_inner.h as f32,
-            &displayed,
-            12.5,
-            18.0,
-            if is_placeholder { muted } else { fg },
-            false,
-            Weight::NORMAL,
-        );
-        if prompt_focused {
-            self.last_ime_rect = Some(PanePixelRect {
-                x: p_inner.x.max(0) as u32,
-                y: p_inner.y.max(0) as u32,
-                width: 2,
-                height: 18,
-            });
-        }
-        self.hits.prompt_box = prompt_box;
-
-        // Preset prompt chips
-        let mut px = layout.presets_row.x;
-        let py = layout.presets_row.y;
-        let p_right = layout.presets_row.x + layout.presets_row.w;
-        for (idx, (label, _)) in PRESET_PROMPTS.iter().enumerate() {
-            let est_w = text.measure_text_weight(label, 11.0, false, Weight::MEDIUM) + 16;
-            if px + est_w > p_right {
-                break;
-            }
-            let pw = draw_badge_pill(
-                canvas,
-                text,
-                px,
-                py,
-                24,
-                label,
-                None,
-                muted,
-                mix_rgb(surface, bg, 60),
-                Some(mix_rgb(border, surface, 80)),
-                false,
-            );
-            self.hits.presets.push((UiRect::new(px, py, pw, 24), idx));
-            px += pw + 6;
-        }
-
-        draw_button(
-            canvas,
-            text,
-            layout.launch_btn,
-            "Start Session",
-            12.5,
-            ButtonVariant::Primary,
-            &self.theme,
-        );
-        self.hits.launch_agent = layout.launch_btn;
-
-        draw_button(
-            canvas,
-            text,
-            layout.copy_btn,
-            "Copy Prompt",
-            12.0,
-            ButtonVariant::Secondary,
-            &self.theme,
-        );
-        self.hits.copy_prompt = layout.copy_btn;
-
-        if self.session.is_some()
-            && layout.copy_btn.x + layout.copy_btn.w + 76
-                <= layout.actions_row.x + layout.actions_row.w
-        {
-            let back_r = UiRect::new(
-                layout.actions_row.x + layout.actions_row.w - 64,
-                layout.actions_row.y,
-                64,
-                36,
-            );
-            draw_button(
-                canvas,
-                text,
-                back_r,
-                "Back",
-                12.0,
-                ButtonVariant::Ghost,
-                &self.theme,
-            );
-            self.hits.setup_back = Some(back_r);
+            text.draw_text(canvas, fx, fy, &footer_text, 11.0, 15.0, f_col, false);
         }
     }
 
@@ -1809,22 +2227,34 @@ impl CodeReaderModel {
         let muted = self.theme.muted_rgb;
         let accent = self.theme.accent_rgb;
         let border = self.theme.border_rgb;
+        let dark = self.theme.dark;
 
-        canvas.fill_rect(top_bar.x, top_bar.y, top_bar.w, top_bar.h, surface, 255);
+        canvas.fill_linear_gradient_rounded_rect(
+            top_bar.x,
+            top_bar.y,
+            top_bar.w,
+            top_bar.h,
+            0,
+            false,
+            mix_rgb(surface, fg, if dark { 6 } else { 2 }),
+            255,
+            surface,
+            255,
+        );
         canvas.draw_hline(top_bar.x, top_bar.y + top_bar.h - 1, top_bar.w, border, 255);
 
         // Leave breathing room on the right for Desktop's floating hover close (`×`) button.
         let mut rx = top_bar.x + top_bar.w - 34;
-        let btn_y = top_bar.y + 8;
+        let btn_y = top_bar.y + 10;
         let btn_h = 24;
 
         if top_bar.w >= 580 {
-            let setup_r = UiRect::new(rx - 52, btn_y, 52, btn_h);
+            let setup_r = UiRect::new(rx - 44, btn_y, 44, btn_h);
             draw_button(
                 canvas,
                 text,
                 setup_r,
-                "Setup",
+                "New",
                 11.0,
                 ButtonVariant::Ghost,
                 &self.theme,
@@ -1871,18 +2301,20 @@ impl CodeReaderModel {
         rx = q_r.x - 6;
 
         if top_bar.w >= 500 {
-            let fwd_r = UiRect::new(rx - 24, btn_y, 24, btn_h);
-            let back_r = UiRect::new(fwd_r.x - 27, btn_y, 24, btn_h);
-            let nav_bg = mix_rgb(surface, bg, 45);
-            for nav_r in [back_r, fwd_r] {
-                canvas.fill_rounded_rect(nav_r.x, nav_r.y, nav_r.w, nav_r.h, 6, nav_bg, 255);
-                canvas
-                    .stroke_rounded_rect(nav_r.x, nav_r.y, nav_r.w, nav_r.h, 6.0, 1.0, border, 255);
-            }
+            let fwd_r = UiRect::new(rx - 22, btn_y, 22, btn_h);
+            let back_r = UiRect::new(fwd_r.x - 24, btn_y, 22, btn_h);
             let can_back = !self.history.is_empty() && self.history_idx > 0;
             let can_fwd = self.history_idx + 1 < self.history.len();
-            draw_chevron_left(canvas, back_r, if can_back { fg } else { muted });
-            draw_chevron_right(canvas, fwd_r, if can_fwd { fg } else { muted });
+            draw_chevron_left(
+                canvas,
+                back_r,
+                if can_back { fg } else { mix_rgb(muted, bg, 70) },
+            );
+            draw_chevron_right(
+                canvas,
+                fwd_r,
+                if can_fwd { fg } else { mix_rgb(muted, bg, 70) },
+            );
             self.hits.history_back = back_r;
             self.hits.history_fwd = fwd_r;
             rx = back_r.x - 6;
@@ -1900,6 +2332,15 @@ impl CodeReaderModel {
         };
         let follow_w = text.measure_text_weight(follow_label, 11.0, false, Weight::MEDIUM) + 28;
         let follow_r = UiRect::new(rx - follow_w, btn_y, follow_w, btn_h);
+        if self.following_agent {
+            canvas.fill_circle(
+                follow_r.x as f32 + 10.0,
+                follow_r.y as f32 + 12.0,
+                5.5,
+                dot_col,
+                44,
+            );
+        }
         draw_badge_pill(
             canvas,
             text,
@@ -1910,12 +2351,12 @@ impl CodeReaderModel {
             Some(dot_col),
             if self.following_agent { fg } else { muted },
             if self.following_agent {
-                mix_rgb(surface, accent, 38)
+                mix_rgb(surface, accent, 34)
             } else {
                 mix_rgb(surface, bg, 50)
             },
             Some(if self.following_agent {
-                mix_rgb(border, accent, 120)
+                mix_rgb(border, accent, 115)
             } else {
                 border
             }),
@@ -1997,36 +2438,58 @@ impl CodeReaderModel {
             && rx > 160
         {
             let done = session.steps.iter().filter(|s| s.completed).count();
-            let s_label = format!("{done}/{} Steps", session.steps.len());
-            let sw = text.measure_text_weight(&s_label, 11.0, true, Weight::MEDIUM) + 18;
+            let s_label = format!("{done}/{}", session.steps.len());
+            let sw = text.measure_text_weight(&s_label, 11.0, true, Weight::MEDIUM) + 32;
             let s_r = UiRect::new(rx - sw, btn_y, sw, btn_h);
             let active = self.steps_drawer_open;
-            draw_badge_pill(
-                canvas,
-                text,
+            canvas.fill_rounded_rect(
                 s_r.x,
                 s_r.y,
+                s_r.w,
                 s_r.h,
-                &s_label,
-                None,
-                if active { accent } else { fg },
+                10,
                 if active {
                     mix_rgb(surface, accent, 48)
                 } else {
                     mix_rgb(surface, bg, 50)
                 },
-                Some(if active {
+                255,
+            );
+            canvas.stroke_rounded_rect(
+                s_r.x,
+                s_r.y,
+                s_r.w,
+                s_r.h,
+                10.0,
+                1.0,
+                if active {
                     mix_rgb(border, accent, 130)
                 } else {
                     border
-                }),
+                },
+                255,
+            );
+            text.draw_text_weight(
+                canvas,
+                s_r.x + 10,
+                s_r.y + 5,
+                &s_label,
+                11.0,
+                14.0,
+                if active { accent } else { fg },
                 true,
+                Weight::MEDIUM,
+            );
+            draw_chevron_down(
+                canvas,
+                UiRect::new(s_r.x + s_r.w - 20, s_r.y + 5, 14, 14),
+                if active { accent } else { muted },
             );
             self.hits.steps_toggle = s_r;
             rx = s_r.x - 8;
         }
 
-        // Left: file path + syntax badge pill
+        // Left: parent/ (muted) + filename (bright semibold) + soft language pill
         let path_label = self
             .viewer
             .state
@@ -2034,7 +2497,7 @@ impl CodeReaderModel {
             .map(|s| s.path.as_str())
             .unwrap_or("No file");
         let syntax_badge = grammars.badge_for_path(path_label);
-        let badge_w = text.measure_text_weight(&syntax_badge, 11.0, true, Weight::MEDIUM) + 16;
+        let badge_w = text.measure_text_weight(&syntax_badge, 10.5, true, Weight::MEDIUM) + 14;
         let left_avail = (rx - 14).max(0);
         if left_avail > 24 {
             let show_badge = self.viewer.state.is_some() && left_avail > badge_w + 90;
@@ -2045,18 +2508,34 @@ impl CodeReaderModel {
             };
             let mut tx = 14;
             canvas.with_clip(tx, top_bar.y, path_max_w.max(0), top_bar.h, |c| {
-                let adv = text.draw_text_weight(
-                    c,
-                    tx,
-                    top_bar.y + 12,
-                    path_label,
-                    12.0,
-                    16.0,
-                    accent,
-                    true,
-                    Weight::MEDIUM,
-                );
-                tx += adv;
+                if let Some(pos) = path_label.rfind('/') {
+                    let parent = &path_label[..=pos];
+                    let file = &path_label[pos + 1..];
+                    tx += text.draw_text(c, tx, top_bar.y + 14, parent, 12.0, 16.0, muted, true);
+                    tx += text.draw_text_weight(
+                        c,
+                        tx,
+                        top_bar.y + 14,
+                        file,
+                        12.0,
+                        16.0,
+                        fg,
+                        true,
+                        Weight::SEMIBOLD,
+                    );
+                } else {
+                    tx += text.draw_text_weight(
+                        c,
+                        tx,
+                        top_bar.y + 14,
+                        path_label,
+                        12.0,
+                        16.0,
+                        fg,
+                        true,
+                        Weight::SEMIBOLD,
+                    );
+                }
             });
             if show_badge {
                 let bx = (tx + 8).min(rx - badge_w);
@@ -2064,12 +2543,12 @@ impl CodeReaderModel {
                     canvas,
                     text,
                     bx,
-                    top_bar.y + 10,
+                    top_bar.y + 12,
                     20,
                     &syntax_badge,
                     None,
                     accent,
-                    mix_rgb(surface, accent, 34),
+                    mix_rgb(surface, accent, 32),
                     None,
                     true,
                 );
@@ -2161,41 +2640,52 @@ impl CodeReaderModel {
         let accent = self.theme.accent_rgb;
         let border = self.theme.border_rgb;
 
-        let bar_bg = mix_rgb(bg, surface, 125);
+        let bar_bg = mix_rgb(bg, surface, 120);
         canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bar_bg, 255);
         if is_above {
-            canvas.draw_hline(rect.x, rect.y + rect.h - 1, rect.w, border, 255);
+            canvas.draw_hline(rect.x, rect.y + rect.h - 1, rect.w, border, 220);
         } else {
-            canvas.draw_hline(rect.x, rect.y, rect.w, border, 255);
+            canvas.draw_hline(rect.x, rect.y, rect.w, border, 220);
+        }
+
+        let icon_r = UiRect::new(rect.x + 12, rect.y + 8, 14, 14);
+        if is_above {
+            draw_chevron_up(canvas, icon_r, mix_rgb(muted, accent, 80));
+        } else {
+            draw_chevron_down(canvas, icon_r, mix_rgb(muted, accent, 80));
         }
 
         let dir = if is_above { "above" } else { "below" };
-        let label = format!("···  {hidden_count} lines {dir}");
-        let all_btn = UiRect::new(rect.x + rect.w - 46, rect.y + 4, 36, 20);
-        let plus_btn = UiRect::new(all_btn.x - 46, rect.y + 4, 40, 20);
+        let label = format!("{hidden_count} lines {dir}");
+        let all_btn = UiRect::new(rect.x + rect.w - 46, rect.y + 5, 36, 20);
+        let plus_btn = UiRect::new(all_btn.x - 46, rect.y + 5, 40, 20);
 
         canvas.with_clip(
-            rect.x + 14,
+            rect.x + 32,
             rect.y,
-            (plus_btn.x - (rect.x + 22)).max(0),
+            (plus_btn.x - (rect.x + 40)).max(0),
             rect.h,
             |c| {
-                text.draw_text(c, rect.x + 14, rect.y + 6, &label, 11.0, 16.0, muted, true);
+                text.draw_text(c, rect.x + 32, rect.y + 7, &label, 11.0, 16.0, muted, true);
             },
         );
-        let pill_bg = mix_rgb(surface, accent, 30);
-        let pill_border = mix_rgb(border, accent, 90);
         canvas.fill_rounded_rect(
-            plus_btn.x, plus_btn.y, plus_btn.w, plus_btn.h, 5, pill_bg, 255,
+            plus_btn.x,
+            plus_btn.y,
+            plus_btn.w,
+            plus_btn.h,
+            6,
+            mix_rgb(surface, accent, 30),
+            255,
         );
         canvas.stroke_rounded_rect(
             plus_btn.x,
             plus_btn.y,
             plus_btn.w,
             plus_btn.h,
-            5.0,
+            6.0,
             1.0,
-            pill_border,
+            mix_rgb(border, accent, 90),
             255,
         );
         let pw = text.measure_text_weight("+20", 10.5, true, Weight::MEDIUM);
@@ -2211,9 +2701,9 @@ impl CodeReaderModel {
             Weight::MEDIUM,
         );
 
-        canvas.fill_rounded_rect(all_btn.x, all_btn.y, all_btn.w, all_btn.h, 5, surface, 255);
+        canvas.fill_rounded_rect(all_btn.x, all_btn.y, all_btn.w, all_btn.h, 6, surface, 255);
         canvas.stroke_rounded_rect(
-            all_btn.x, all_btn.y, all_btn.w, all_btn.h, 5.0, 1.0, border, 255,
+            all_btn.x, all_btn.y, all_btn.w, all_btn.h, 6.0, 1.0, border, 255,
         );
         let aw = text.measure_text_weight("All", 10.5, true, Weight::MEDIUM);
         text.draw_text_weight(
@@ -2264,15 +2754,45 @@ impl CodeReaderModel {
 
         let ViewerContent::Text { lines, .. } = &self.viewer.content else {
             let card_w = (area.w - 40).clamp(160, 420);
-            let card_h = 104;
+            let card_h = 108;
             let card_x = area.x + ((area.w - card_w) / 2).max(16);
             let card_y = area.y + ((area.h - card_h) / 2).max(16);
-            canvas.fill_rounded_rect(card_x, card_y, card_w, card_h, 10, surface, 255);
-            canvas.stroke_rounded_rect(card_x, card_y, card_w, card_h, 10.0, 1.0, border, 255);
+            canvas.draw_soft_shadow(
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                12,
+                12,
+                6,
+                0x000000,
+                if dark { 64 } else { 20 },
+            );
+            canvas.fill_linear_gradient_rounded_rect(
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                12,
+                false,
+                mix_rgb(surface, fg, 6),
+                255,
+                surface,
+                255,
+            );
+            canvas.stroke_rounded_rect(card_x, card_y, card_w, card_h, 12.0, 1.0, border, 255);
+            canvas.draw_top_specular_edge(
+                card_x,
+                card_y,
+                card_w,
+                12,
+                0xffffff,
+                if dark { 32 } else { 90 },
+            );
             text.draw_text_weight(
                 canvas,
                 card_x + 20,
-                card_y + 20,
+                card_y + 22,
                 "Waiting for agent",
                 14.5,
                 20.0,
@@ -2283,7 +2803,7 @@ impl CodeReaderModel {
             text.draw_text_wrapped(
                 canvas,
                 card_x + 20,
-                card_y + 46,
+                card_y + 48,
                 (card_w - 40) as f32,
                 40.0,
                 "Focused code appears here automatically when your AI CLI calls focus-code.",
@@ -2340,15 +2860,19 @@ impl CodeReaderModel {
                 let line_no = (idx + 1) as u32;
                 let focused = idx >= focus_s && idx <= focus_e;
                 if focused {
-                    canvas.fill_rect(
+                    canvas.fill_linear_gradient_rounded_rect(
                         area.x,
                         cy,
                         area.w,
                         CODE_LINE_H,
-                        mix_rgb(bg, accent, 42),
+                        0,
+                        true,
+                        mix_rgb(bg, accent, if dark { 48 } else { 32 }),
+                        255,
+                        mix_rgb(bg, accent, if dark { 14 } else { 10 }),
                         255,
                     );
-                    canvas.fill_rect(area.x, cy, 3, CODE_LINE_H, accent, 255);
+                    canvas.fill_rounded_rect(area.x, cy, 3, CODE_LINE_H, 1, accent, 255);
                 }
                 let num_str = line_no.to_string();
                 let nw = text.measure_text(&num_str, 12.0, true);
@@ -2433,15 +2957,19 @@ impl CodeReaderModel {
                 _ => false,
             };
             if focused {
-                canvas.fill_rect(
+                canvas.fill_linear_gradient_rounded_rect(
                     area.x,
                     cy,
                     area.w,
                     CODE_LINE_H,
-                    mix_rgb(bg, accent, 42),
+                    0,
+                    true,
+                    mix_rgb(bg, accent, if dark { 48 } else { 32 }),
+                    255,
+                    mix_rgb(bg, accent, if dark { 14 } else { 10 }),
                     255,
                 );
-                canvas.fill_rect(area.x, cy, 3, CODE_LINE_H, accent, 255);
+                canvas.fill_rounded_rect(area.x, cy, 3, CODE_LINE_H, 1, accent, 255);
             }
             let num_str = line_no.to_string();
             let nw = text.measure_text(&num_str, 12.0, true);
@@ -2507,6 +3035,7 @@ impl CodeReaderModel {
         let bg = self.theme.background_rgb;
         let accent = self.theme.accent_rgb;
         let border = self.theme.border_rgb;
+        let dark = self.theme.dark;
 
         let pop_w = (shell.code_area.w - 24).clamp(180, 340);
         let pop_h = (shell.code_area.h - 20).clamp(120, 360);
@@ -2515,18 +3044,46 @@ impl CodeReaderModel {
         let pop = UiRect::new(pop_x, pop_y, pop_w, pop_h);
         self.hits.steps_popover = Some(pop);
 
-        // Subtle drop shadow + rounded elevated card
-        canvas.fill_rounded_rect(pop.x + 2, pop.y + 4, pop.w, pop.h, 10, 0x000000, 95);
-        canvas.fill_rounded_rect(pop.x, pop.y, pop.w, pop.h, 10, surface, 255);
+        canvas.draw_soft_shadow(
+            pop.x,
+            pop.y,
+            pop.w,
+            pop.h,
+            12,
+            16,
+            8,
+            0x000000,
+            if dark { 110 } else { 32 },
+        );
+        canvas.fill_linear_gradient_rounded_rect(
+            pop.x,
+            pop.y,
+            pop.w,
+            pop.h,
+            12,
+            false,
+            mix_rgb(surface, fg, if dark { 8 } else { 2 }),
+            255,
+            mix_rgb(bg, surface, 225),
+            255,
+        );
         canvas.stroke_rounded_rect(
             pop.x,
             pop.y,
             pop.w,
             pop.h,
-            10.0,
+            12.0,
             1.0,
             mix_rgb(border, accent, 80),
             255,
+        );
+        canvas.draw_top_specular_edge(
+            pop.x,
+            pop.y,
+            pop.w,
+            12,
+            0xffffff,
+            if dark { 38 } else { 110 },
         );
 
         let mut y = pop.y + 12;
@@ -2875,14 +3432,34 @@ impl CodeReaderModel {
         let bg = self.theme.background_rgb;
         let accent = self.theme.accent_rgb;
         let border = self.theme.border_rgb;
+        let dark = self.theme.dark;
 
-        canvas.fill_rect(drawer.x, drawer.y, drawer.w, drawer.h, surface, 255);
+        canvas.fill_linear_gradient_rounded_rect(
+            drawer.x,
+            drawer.y,
+            drawer.w,
+            drawer.h,
+            0,
+            false,
+            mix_rgb(surface, fg, if dark { 6 } else { 2 }),
+            255,
+            surface,
+            255,
+        );
         canvas.draw_hline(
             drawer.x,
             drawer.y,
             drawer.w,
             mix_rgb(border, accent, 80),
             255,
+        );
+        canvas.draw_top_specular_edge(
+            drawer.x,
+            drawer.y,
+            drawer.w,
+            8,
+            0xffffff,
+            if dark { 28 } else { 80 },
         );
 
         let mut y = drawer.y + 10;
@@ -3144,7 +3721,6 @@ mod tests {
         assert!(model.pending_spotlight.is_none());
         assert_eq!(model.viewer.state.as_ref().unwrap().path, "c.rs");
 
-        // Question drawer opens on 'q', exposes IME rect, and closes on Escape.
         let _ = model.handle_input(
             PaneInput::Key {
                 pressed: true,
@@ -3186,7 +3762,6 @@ mod tests {
             truncated: false,
         };
 
-        // Initial fold: 3 lines before (25 -> idx 24, vis_start 21), 3 lines after (28 -> idx 27, vis_end 31).
         assert_eq!(model.folded_window(60), Some((21, 31, 24, 27)));
 
         let mut text = TextRenderer::new();
@@ -3194,7 +3769,6 @@ mod tests {
         let mut buf = vec![0u8; 640 * 600 * 4];
         model.render(&mut buf, 640 * 4, &mut text, &grammars);
 
-        // Click '+20' above pill.
         let plus_above = model.hits.fold_above_plus.expect("fold above +20 pill");
         model.handle_click(plus_above.x as f32 + 2.0, plus_above.y as f32 + 2.0, None);
         assert_eq!(
@@ -3203,7 +3777,6 @@ mod tests {
         );
         assert_eq!(model.folded_window(60), Some((1, 31, 24, 27)));
 
-        // Click '+20' below pill.
         let plus_below = model.hits.fold_below_plus.expect("fold below +20 pill");
         model.handle_click(plus_below.x as f32 + 2.0, plus_below.y as f32 + 2.0, None);
         assert_eq!(
@@ -3212,7 +3785,6 @@ mod tests {
         );
         assert_eq!(model.folded_window(60), Some((1, 51, 24, 27)));
 
-        // Press 'e' to expand to full file and again to return to folded view.
         let _ = model.handle_input(
             PaneInput::Key {
                 pressed: true,
@@ -3237,21 +3809,32 @@ mod tests {
         );
         assert!(model.focus_context_folded);
 
-        // Opening a new pointer resets context margins.
         model.open_pointer("src/main.rs", 10, 12, Some("s2".into()), None);
         assert_eq!(model.context_before, DEFAULT_CONTEXT_LINES);
         assert_eq!(model.context_after, DEFAULT_CONTEXT_LINES);
     }
 
     #[test]
-    fn agent_selector_and_steps_popover_toggle_correctly() {
+    fn pr_attachment_suggestion_diff_and_agent_selection_work() {
         let ws = Uuid::new_v4();
-        let mut model = CodeReaderModel::new(None, ws, test_theme(), 720, 560, 1.0);
+        let mut model = CodeReaderModel::new(None, ws, test_theme(), 900, 680, 1.0);
+        model.pr_list = vec![PullRequestSummary {
+            number: 1085,
+            title: "Add PR picker".into(),
+            author: "octocat".into(),
+            head_ref: "feature/guided-code-reader".into(),
+            base_ref: "main".into(),
+            state: "OPEN".into(),
+            is_draft: false,
+            ci_status: CiRollupStatus::Pass,
+        }];
+
         let mut text = TextRenderer::new();
         let grammars = GrammarPackRegistry::default();
-        let mut buf = vec![0u8; 720 * 560 * 4];
-        model.render(&mut buf, 720 * 4, &mut text, &grammars);
+        let mut buf = vec![0u8; 900 * 680 * 4];
+        model.render(&mut buf, 900 * 4, &mut text, &grammars);
 
+        // Select Codex agent pill
         let codex = model
             .hits
             .agent_pills
@@ -3261,70 +3844,36 @@ mod tests {
             .expect("codex pill");
         model.handle_click(codex.x as f32 + 4.0, codex.y as f32 + 4.0, None);
         assert_eq!(model.starter_provider, "codex");
-        assert_eq!(
-            model.build_reading_request_payload().provider_id.as_deref(),
-            Some("codex")
-        );
 
-        model.session = Some(ReadingSession {
-            session_id: Uuid::new_v4(),
-            workspace_id: ws,
-            title: "Tour".into(),
-            scope: ReadingScope::Topic {
-                query: "tour".into(),
-            },
-            summary: None,
-            steps: vec![WalkthroughStep {
-                id: "s1".into(),
-                order: 1,
-                chapter: None,
-                title: "Entry".into(),
-                markdown: "See [src/main.rs:1]".into(),
-                primary_target: CodePointer {
-                    relative_path: "src/main.rs".into(),
-                    start_line: 1,
-                    end_line: 2,
-                    anchor_text: None,
-                    label: None,
-                    git_ref: None,
-                    drifted: false,
-                    snap_delta: 0,
-                    file_modified: false,
-                },
-                secondary_targets: Vec::new(),
-                callouts: Vec::new(),
-                completed: false,
-            }],
-            spotlight: None,
-            questions: Vec::new(),
-            updated_unix_ms: 1,
-        });
-        model.mode = ReaderMode::Walkthrough;
-        let _ = model.handle_input(
-            PaneInput::Key {
-                pressed: true,
-                repeat: false,
-                key: "o".into(),
-                text: Some("o".into()),
-                modifiers: PaneModifiers::default(),
-            },
-            None,
-        );
-        assert!(model.steps_drawer_open);
-        model.render(&mut buf, 720 * 4, &mut text, &grammars);
-        assert!(model.hits.steps_popover.is_some());
+        // Click "Review git diff" suggestion chip -> sets GitDiff scope
+        let diff_chip = model.hits.presets[1].0;
+        model.handle_click(diff_chip.x as f32 + 4.0, diff_chip.y as f32 + 4.0, None);
+        assert_eq!(model.starter_scope, StarterScopeKind::GitDiff);
 
-        let _ = model.handle_input(
-            PaneInput::Key {
-                pressed: true,
-                repeat: false,
-                key: "escape".into(),
-                text: None,
-                modifiers: PaneModifiers::default(),
-            },
-            None,
-        );
-        assert!(!model.steps_drawer_open);
+        // Click PR pill to open drawer
+        let pr_btn = model.hits.pr_toggle;
+        assert!(matches!(
+            model.handle_click(pr_btn.x as f32 + 4.0, pr_btn.y as f32 + 4.0, None),
+            ReaderAction::LoadPrList
+        ));
+        assert!(model.pr_picker_open);
+
+        // Render drawer & click PR row -> attaches chip & closes drawer
+        model.render(&mut buf, 900 * 4, &mut text, &grammars);
+        let row = model.hits.pr_rows[0].0;
+        model.handle_click(row.x as f32 + 4.0, row.y as f32 + 4.0, None);
+        assert!(!model.pr_picker_open);
+        assert_eq!(model.selected_pr, Some(1085));
+        assert_eq!(model.starter_scope, StarterScopeKind::PullRequest);
+        assert_eq!(model.status_summary(), "Code Reader · Starter (PR #1085)");
+
+        // Render with attached PR chip & click close × -> detaches back to Topic
+        model.render(&mut buf, 900 * 4, &mut text, &grammars);
+        let detach = model.hits.pr_chip_detach.expect("pr chip detach button");
+        model.handle_click(detach.x as f32 + 4.0, detach.y as f32 + 4.0, None);
+        assert_eq!(model.selected_pr, None);
+        assert_eq!(model.starter_scope, StarterScopeKind::Topic);
+        assert_eq!(model.status_summary(), "Code Reader · Starter");
     }
 
     #[test]
