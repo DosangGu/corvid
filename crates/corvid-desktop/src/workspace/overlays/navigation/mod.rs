@@ -76,6 +76,8 @@ pub(in crate::workspace) enum Command {
     PreviousPrompt,
     CopyLastOutput,
     Zoom,
+    FlipSplitOrientation,
+    SwapPanes,
 }
 
 impl Command {
@@ -89,7 +91,10 @@ impl Command {
             | Self::PreviousTab
             | Self::NextTab
             | Self::RenameTab => "Tab",
-            Self::Workspace(WorkspaceCommand::Panes) | Self::Zoom => "Pane",
+            Self::Workspace(WorkspaceCommand::Panes)
+            | Self::Zoom
+            | Self::FlipSplitOrientation
+            | Self::SwapPanes => "Pane",
             Self::Workspace(WorkspaceCommand::Commands)
             | Self::NewWindow
             | Self::CloseWindow
@@ -121,6 +126,8 @@ impl Command {
             Self::PreviousPrompt => "Previous command",
             Self::CopyLastOutput => "Copy last command output",
             Self::Zoom => "Expand or restore active pane",
+            Self::FlipSplitOrientation => "Flip split orientation",
+            Self::SwapPanes => "Swap panes",
         }
     }
 
@@ -148,6 +155,8 @@ impl Command {
             Self::PreviousPrompt => "core:previous-prompt".into(),
             Self::CopyLastOutput => "core:copy-last-output".into(),
             Self::Zoom => "core:zoom".into(),
+            Self::FlipSplitOrientation => "core:flip-split-orientation".into(),
+            Self::SwapPanes => "core:swap-panes".into(),
         }
     }
 

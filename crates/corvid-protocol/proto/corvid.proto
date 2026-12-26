@@ -85,6 +85,10 @@ message Envelope {
     TuiAction tui_action = 158;
     UpdatePluginPane update_plugin_pane = 159;
     PluginPaneUpdated plugin_pane_updated = 160;
+    RearrangeTabPanes rearrange_tab_panes = 161;
+    TabPanesRearranged tab_panes_rearranged = 162;
+    SetTabAutoTitle set_tab_auto_title = 163;
+    TabAutoTitleUpdated tab_auto_title_updated = 164;
 
     // Hub service (tags 200..=229)
     SubscribeHubEvents subscribe_hub_events = 200;
@@ -1640,7 +1644,72 @@ message PaneHostRequest {
   oneof action {
     PaneSetClipboard set_clipboard = 2;
     PaneUpdateMeta update_meta = 3;
+    PaneSetTabAutoTitle set_tab_auto_title = 4;
+    PaneArrangeTab arrange_tab = 5;
   }
 }
 
 message PaneHostResponse {}
+
+enum PaneArrangeEdge {
+  PANE_ARRANGE_EDGE_UNSPECIFIED = 0;
+  PANE_ARRANGE_EDGE_SWAP = 1;
+  PANE_ARRANGE_EDGE_LEFT = 2;
+  PANE_ARRANGE_EDGE_RIGHT = 3;
+  PANE_ARRANGE_EDGE_TOP = 4;
+  PANE_ARRANGE_EDGE_BOTTOM = 5;
+}
+
+message FlipSplitAxis {
+  string pane_id = 1;
+}
+
+message SwapTabPanes {
+  string pane_a_id = 1;
+  string pane_b_id = 2;
+}
+
+message MoveTabPane {
+  string source_pane_id = 1;
+  string target_pane_id = 2;
+  PaneArrangeEdge edge = 3;
+}
+
+message RearrangeTabPanes {
+  optional uint64 expected_view_revision = 1;
+  string workspace_id = 2;
+  string tab_id = 3;
+  oneof operation {
+    FlipSplitAxis flip_split_axis = 4;
+    SwapTabPanes swap_panes = 5;
+    MoveTabPane move_pane = 6;
+  }
+}
+
+message TabPanesRearranged {
+  uint64 commit_sequence = 1;
+}
+
+message SetTabAutoTitle {
+  optional uint64 expected_view_revision = 1;
+  ViewSelection location = 2;
+  optional string title = 3;
+  bool clear = 4;
+}
+
+message TabAutoTitleUpdated {}
+
+enum PaneTabArrangeAction {
+  PANE_TAB_ARRANGE_ACTION_UNSPECIFIED = 0;
+  PANE_TAB_ARRANGE_ACTION_FLIP_AXIS = 1;
+  PANE_TAB_ARRANGE_ACTION_SWAP_PANES = 2;
+}
+
+message PaneSetTabAutoTitle {
+  optional string title = 1;
+  bool clear = 2;
+}
+
+message PaneArrangeTab {
+  PaneTabArrangeAction action = 1;
+}

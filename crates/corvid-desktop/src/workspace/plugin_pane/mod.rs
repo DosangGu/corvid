@@ -605,6 +605,58 @@ impl PluginPaneView {
                 });
                 cx.notify();
             }
+            Some(PaneHostAction::SetTabAutoTitle(auto_title)) => {
+                self.session
+                    .set_tab_auto_title(corvid_protocol::wire::SetTabAutoTitle {
+                        expected_view_revision: None,
+                        location: Some(self.selection.clone()),
+                        title: auto_title.title,
+                        clear: auto_title.clear,
+                    });
+                cx.notify();
+            }
+            Some(PaneHostAction::ArrangeTab(arrange)) => {
+                use corvid_protocol::wire::rearrange_tab_panes::Operation;
+                use corvid_protocol::wire::{
+                    FlipSplitAxis, PaneTabArrangeAction, RearrangeTabPanes, SwapTabPanes,
+                };
+                let operation = match PaneTabArrangeAction::try_from(arrange.action) {
+                    Ok(PaneTabArrangeAction::FlipAxis) => {
+                        Some(Operation::FlipSplitAxis(FlipSplitAxis {
+                            pane_id: self.selection.pane_id.clone(),
+                        }))
+                    }
+                    Ok(PaneTabArrangeAction::SwapPanes) => self
+                        .session
+                        .ui()
+                        .inventory
+                        .as_deref()
+                        .and_then(|inv| {
+                            crate::workspace::layout::find_swap_partner_pane(
+                                inv,
+                                &self.selection.workspace_id,
+                                &self.selection.tab_id,
+                                &self.selection.pane_id,
+                            )
+                        })
+                        .map(|partner| {
+                            Operation::SwapPanes(SwapTabPanes {
+                                pane_a_id: self.selection.pane_id.clone(),
+                                pane_b_id: partner,
+                            })
+                        }),
+                    _ => None,
+                };
+                if let Some(op) = operation {
+                    self.session.rearrange_tab_panes(RearrangeTabPanes {
+                        expected_view_revision: None,
+                        workspace_id: self.selection.workspace_id.clone(),
+                        tab_id: self.selection.tab_id.clone(),
+                        operation: Some(op),
+                    });
+                    cx.notify();
+                }
+            }
             None => {}
         }
     }

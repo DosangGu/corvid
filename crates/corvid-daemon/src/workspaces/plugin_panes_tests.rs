@@ -5,7 +5,8 @@ use corvid_core::layout::{Axis, CloseTarget, Layout, PluginPaneSpec};
 use corvid_core::{KEY_LEADER, Viewport};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    Attach, AttachRole, CreateView, InputChunk, PluginPaneCreate, RouteToken, SplitAxis,
+    Attach, AttachRole, CreateView, FlipSplitAxis, InputChunk, MoveTabPane, PaneArrangeEdge,
+    PluginPaneCreate, RearrangeTabPanes, RouteToken, SetTabAutoTitle, SplitAxis, SwapTabPanes,
     UpdatePluginPane, ViewSelection, Viewport as WireViewport,
 };
 use corvid_protocol::{
@@ -630,6 +631,127 @@ async fn tui_server_plugin_pane_wire_flow_renders_fallback_and_rejects_stale_inp
             .and_then(|s| s.status_summary.as_deref()),
         Some("Reading AGENTS.md")
     );
+
+    // SetTabAutoTitle sets tab auto_name and keeps owner pane.
+    send_req(
+        &mut writer,
+        &session,
+        "auto-title-1",
+        Body::SetTabAutoTitle(SetTabAutoTitle {
+            expected_view_revision: Some(plugin_route.view_revision),
+            location: Some(plugin_sel.clone()),
+            title: Some("Read: PR #1094 · fix".to_owned()),
+            clear: false,
+        }),
+    )
+    .await;
+    match next_structured(&mut reader).await.body {
+        Some(Body::TabAutoTitleUpdated(_)) => {}
+        other => panic!("expected TabAutoTitleUpdated, got {other:?}"),
+    }
+    let current_tab = &metadata.layout().workspaces[0].tabs[0];
+    assert_eq!(
+        current_tab.auto_name.as_deref(),
+        Some("Read: PR #1094 · fix")
+    );
+    assert_eq!(
+        current_tab.auto_name_owner,
+        Some(Uuid::parse_str(&plugin_sel.pane_id).unwrap())
+    );
+
+    // RearrangeTabPanes supports FlipSplitAxis, SwapPanes, and MovePane.
+    send_req(
+        &mut writer,
+        &session,
+        "flip-axis-1",
+        Body::RearrangeTabPanes(RearrangeTabPanes {
+            expected_view_revision: Some(plugin_route.view_revision),
+            workspace_id: plugin_sel.workspace_id.clone(),
+            tab_id: plugin_sel.tab_id.clone(),
+            operation: Some(
+                corvid_protocol::wire::rearrange_tab_panes::Operation::FlipSplitAxis(
+                    FlipSplitAxis {
+                        pane_id: plugin_sel.pane_id.clone(),
+                    },
+                ),
+            ),
+        }),
+    )
+    .await;
+    match next_structured(&mut reader).await.body {
+        Some(Body::TabPanesRearranged(_)) => {}
+        other => panic!("expected TabPanesRearranged for flip, got {other:?}"),
+    }
+    assert!(matches!(
+        metadata.layout().workspaces[0].tabs[0].root,
+        corvid_core::layout::Node::Split {
+            axis: Axis::Vertical,
+            ..
+        }
+    ));
+
+    let other_pane_id = metadata
+        .layout()
+        .panes(
+            Uuid::parse_str(&plugin_sel.workspace_id).unwrap(),
+            Uuid::parse_str(&plugin_sel.tab_id).unwrap(),
+        )
+        .into_iter()
+        .find(|loc| loc.pane.to_string() != plugin_sel.pane_id)
+        .unwrap()
+        .pane
+        .to_string();
+    send_req(
+        &mut writer,
+        &session,
+        "swap-panes-1",
+        Body::RearrangeTabPanes(RearrangeTabPanes {
+            expected_view_revision: Some(plugin_route.view_revision),
+            workspace_id: plugin_sel.workspace_id.clone(),
+            tab_id: plugin_sel.tab_id.clone(),
+            operation: Some(
+                corvid_protocol::wire::rearrange_tab_panes::Operation::SwapPanes(SwapTabPanes {
+                    pane_a_id: plugin_sel.pane_id.clone(),
+                    pane_b_id: other_pane_id.clone(),
+                }),
+            ),
+        }),
+    )
+    .await;
+    match next_structured(&mut reader).await.body {
+        Some(Body::TabPanesRearranged(_)) => {}
+        other => panic!("expected TabPanesRearranged for swap, got {other:?}"),
+    }
+
+    send_req(
+        &mut writer,
+        &session,
+        "move-pane-1",
+        Body::RearrangeTabPanes(RearrangeTabPanes {
+            expected_view_revision: Some(plugin_route.view_revision),
+            workspace_id: plugin_sel.workspace_id.clone(),
+            tab_id: plugin_sel.tab_id.clone(),
+            operation: Some(
+                corvid_protocol::wire::rearrange_tab_panes::Operation::MovePane(MoveTabPane {
+                    source_pane_id: plugin_sel.pane_id.clone(),
+                    target_pane_id: other_pane_id,
+                    edge: PaneArrangeEdge::Right as i32,
+                }),
+            ),
+        }),
+    )
+    .await;
+    match next_structured(&mut reader).await.body {
+        Some(Body::TabPanesRearranged(_)) => {}
+        other => panic!("expected TabPanesRearranged for move, got {other:?}"),
+    }
+    assert!(matches!(
+        metadata.layout().workspaces[0].tabs[0].root,
+        corvid_core::layout::Node::Split {
+            axis: Axis::Horizontal,
+            ..
+        }
+    ));
 
     // Ctrl+] q detaches cleanly from the plugin pane.
     send_req(

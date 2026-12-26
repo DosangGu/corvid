@@ -778,6 +778,8 @@ pub(super) enum Action {
         reply: oneshot::Sender<Result<ViewSelection, corvid_protocol::ProtocolFault>>,
     },
     UpdatePluginPane(corvid_protocol::wire::UpdatePluginPane),
+    RearrangeTabPanes(corvid_protocol::wire::RearrangeTabPanes),
+    SetTabAutoTitle(corvid_protocol::wire::SetTabAutoTitle),
     Close(CloseView),
     RestartTerminal(ViewSelection),
     FocusTerminal(FocusRequest),

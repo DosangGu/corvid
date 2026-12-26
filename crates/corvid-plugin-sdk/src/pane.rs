@@ -4,11 +4,12 @@ use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::pane_host_request::Action as WireHostAction;
 use corvid_protocol::wire::pane_input_event::Kind as WireInputKind;
 use corvid_protocol::wire::{
-    AttachPluginPane, ConfigurePaneSurface, OpenPluginPane, PaneCursorShape as WireCursorShape,
-    PaneHostRequest, PaneOpenTarget as WireOpenTarget, PanePixelRect as WirePixelRect,
-    PanePointerButton as WirePointerButton, PanePointerKind as WirePointerKind, PaneSetClipboard,
-    PaneSurfaceAttached, PaneSurfaceTransport as WireTransport, PaneThemePalette as WireTheme,
-    PaneUpdateMeta, PresentPaneFrame,
+    AttachPluginPane, ConfigurePaneSurface, OpenPluginPane, PaneArrangeTab,
+    PaneCursorShape as WireCursorShape, PaneHostRequest, PaneOpenTarget as WireOpenTarget,
+    PanePixelRect as WirePixelRect, PanePointerButton as WirePointerButton,
+    PanePointerKind as WirePointerKind, PaneSetClipboard, PaneSetTabAutoTitle, PaneSurfaceAttached,
+    PaneSurfaceTransport as WireTransport, PaneTabArrangeAction as WireTabArrangeAction,
+    PaneThemePalette as WireTheme, PaneUpdateMeta, PresentPaneFrame,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -20,6 +21,13 @@ pub const PANE_MOD_SHIFT: u32 = 1 << 0;
 pub const PANE_MOD_CTRL: u32 = 1 << 1;
 pub const PANE_MOD_ALT: u32 = 1 << 2;
 pub const PANE_MOD_META: u32 = 1 << 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneTabArrangeAction {
+    FlipAxis,
+    SwapPanes,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -625,6 +633,79 @@ impl HostClient {
     ) -> Result<(), SdkError> {
         self.call_rpc_async(
             Self::update_meta_body(instance_id, title, state_json, status_summary),
+            decode_pane_host_response,
+        )
+        .await
+    }
+
+    fn set_tab_auto_title_body(instance_id: Uuid, title: Option<String>) -> Body {
+        let (title, clear) = match title {
+            Some(t) => (Some(t), false),
+            None => (None, true),
+        };
+        Body::PaneHostRequest(PaneHostRequest {
+            instance_id: instance_id.to_string(),
+            action: Some(WireHostAction::SetTabAutoTitle(PaneSetTabAutoTitle {
+                title,
+                clear,
+            })),
+        })
+    }
+
+    pub fn set_pane_tab_auto_title(
+        &self,
+        instance_id: Uuid,
+        title: Option<String>,
+    ) -> Result<(), SdkError> {
+        self.call_rpc_sync(
+            Self::set_tab_auto_title_body(instance_id, title),
+            decode_pane_host_response,
+        )
+    }
+
+    pub async fn set_pane_tab_auto_title_async(
+        &self,
+        instance_id: Uuid,
+        title: Option<String>,
+    ) -> Result<(), SdkError> {
+        self.call_rpc_async(
+            Self::set_tab_auto_title_body(instance_id, title),
+            decode_pane_host_response,
+        )
+        .await
+    }
+
+    fn arrange_pane_tab_body(instance_id: Uuid, action: PaneTabArrangeAction) -> Body {
+        let wire_action = match action {
+            PaneTabArrangeAction::FlipAxis => WireTabArrangeAction::FlipAxis,
+            PaneTabArrangeAction::SwapPanes => WireTabArrangeAction::SwapPanes,
+        };
+        Body::PaneHostRequest(PaneHostRequest {
+            instance_id: instance_id.to_string(),
+            action: Some(WireHostAction::ArrangeTab(PaneArrangeTab {
+                action: wire_action as i32,
+            })),
+        })
+    }
+
+    pub fn arrange_pane_tab(
+        &self,
+        instance_id: Uuid,
+        action: PaneTabArrangeAction,
+    ) -> Result<(), SdkError> {
+        self.call_rpc_sync(
+            Self::arrange_pane_tab_body(instance_id, action),
+            decode_pane_host_response,
+        )
+    }
+
+    pub async fn arrange_pane_tab_async(
+        &self,
+        instance_id: Uuid,
+        action: PaneTabArrangeAction,
+    ) -> Result<(), SdkError> {
+        self.call_rpc_async(
+            Self::arrange_pane_tab_body(instance_id, action),
             decode_pane_host_response,
         )
         .await

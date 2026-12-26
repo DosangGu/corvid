@@ -81,6 +81,8 @@ impl DirectWorkspace {
             tab_id,
             label: "Shell 1".into(),
             manual_name: None,
+            auto_name: None,
+            auto_name_owner: None,
             layout: DirectLayout::Leaf { pane_id },
         });
         Ok(workspace)
@@ -130,6 +132,8 @@ impl DirectWorkspace {
                     tab_id: tab_id.clone(),
                     label,
                     manual_name: None,
+                    auto_name: None,
+                    auto_name_owner: None,
                     layout: DirectLayout::Leaf {
                         pane_id: pane_id.clone(),
                     },
@@ -214,6 +218,8 @@ impl DirectWorkspace {
                     tab_id: tab_id.clone(),
                     label,
                     manual_name: None,
+                    auto_name: None,
+                    auto_name_owner: None,
                     layout: DirectLayout::Leaf {
                         pane_id: pane_id.clone(),
                     },
@@ -335,6 +341,9 @@ impl DirectWorkspace {
                 let empty = self.tabs[tab_index].layout.remove_pane(pane_id);
                 if empty {
                     self.tabs.remove(tab_index);
+                } else if self.tabs[tab_index].auto_name_owner.as_deref() == Some(pane_id) {
+                    self.tabs[tab_index].auto_name = None;
+                    self.tabs[tab_index].auto_name_owner = None;
                 }
                 break;
             }
@@ -423,7 +432,11 @@ impl DirectWorkspace {
                 .to_wire(&self.panes, &self.plugin_panes, &mut nodes);
             tabs.push(TabState {
                 tab_id: tab.tab_id.clone(),
-                label: tab.label.clone(),
+                label: if tab.manual_name.is_none() {
+                    tab.auto_name.clone().unwrap_or_else(|| tab.label.clone())
+                } else {
+                    tab.label.clone()
+                },
                 manual_name: tab.manual_name.clone(),
                 nodes,
             });
@@ -990,6 +1003,73 @@ fn handle_driver_action(
                 shared.update_ui_releasing(Some(reservation), |ui| ui.changing = false);
             }
         }
+        Action::RearrangeTabPanes(cmd) => {
+            let changed = if cmd.workspace_id == workspace.workspace_id
+                && let Some(tab) = workspace.tabs.iter_mut().find(|t| t.tab_id == cmd.tab_id)
+            {
+                use corvid_protocol::wire::rearrange_tab_panes::Operation;
+                match cmd.operation {
+                    Some(Operation::FlipSplitAxis(op)) => tab.layout.flip_parent_axis(&op.pane_id),
+                    Some(Operation::SwapPanes(op)) => {
+                        tab.layout.swap_panes(&op.pane_a_id, &op.pane_b_id)
+                    }
+                    Some(Operation::MovePane(op)) => {
+                        let edge = corvid_protocol::wire::PaneArrangeEdge::try_from(op.edge)
+                            .unwrap_or(corvid_protocol::wire::PaneArrangeEdge::Unspecified);
+                        tab.layout
+                            .rearrange_pane(&op.source_pane_id, &op.target_pane_id, edge)
+                    }
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if changed {
+                shared.update_inventory_releasing(
+                    workspace.inventory(),
+                    Vec::new(),
+                    reservation.take(),
+                );
+            } else if let Some(reservation) = reservation.take() {
+                shared.update_ui_releasing(Some(reservation), |ui| ui.changing = false);
+            }
+        }
+        Action::SetTabAutoTitle(cmd) => {
+            let changed = if let Some(loc) = cmd.location
+                && loc.workspace_id == workspace.workspace_id
+                && let Some(tab) = workspace.tabs.iter_mut().find(|t| t.tab_id == loc.tab_id)
+                && tab.layout.contains(&loc.pane_id)
+            {
+                if cmd.clear {
+                    let had = tab.auto_name.is_some() || tab.auto_name_owner.is_some();
+                    tab.auto_name = None;
+                    tab.auto_name_owner = None;
+                    had
+                } else if let Some(title) = cmd.title
+                    && corvid_protocol::valid_plugin_pane_title(&title)
+                {
+                    let next_owner = Some(loc.pane_id);
+                    let diff = tab.auto_name.as_deref() != Some(title.as_str())
+                        || tab.auto_name_owner != next_owner;
+                    tab.auto_name = Some(title);
+                    tab.auto_name_owner = next_owner;
+                    diff
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                shared.update_inventory_releasing(
+                    workspace.inventory(),
+                    Vec::new(),
+                    reservation.take(),
+                );
+            } else if let Some(reservation) = reservation.take() {
+                shared.update_ui_releasing(Some(reservation), |ui| ui.changing = false);
+            }
+        }
         Action::Select(selection, _) => {
             action_select(
                 workspace,
@@ -1400,6 +1480,8 @@ mod tests {
                     tab_id: "t1".into(),
                     label: "Shell 1".into(),
                     manual_name: None,
+                    auto_name: None,
+                    auto_name_owner: None,
                     layout: DirectLayout::Leaf {
                         pane_id: "p1".into(),
                     },
@@ -1408,6 +1490,8 @@ mod tests {
                     tab_id: "t2".into(),
                     label: "Shell 2".into(),
                     manual_name: None,
+                    auto_name: None,
+                    auto_name_owner: None,
                     layout: DirectLayout::Split {
                         axis: SplitAxis::Horizontal,
                         children: vec![
@@ -1424,6 +1508,8 @@ mod tests {
                     tab_id: "t3".into(),
                     label: "Shell 3".into(),
                     manual_name: None,
+                    auto_name: None,
+                    auto_name_owner: None,
                     layout: DirectLayout::Leaf {
                         pane_id: "p4".into(),
                     },
@@ -1477,6 +1563,8 @@ mod tests {
                 tab_id: "t1".into(),
                 label: "Shell 1".into(),
                 manual_name: None,
+                auto_name: None,
+                auto_name_owner: None,
                 layout: DirectLayout::Leaf {
                     pane_id: "p1".into(),
                 },

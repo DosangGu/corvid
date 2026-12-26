@@ -4,12 +4,14 @@ use crate::runtime::executor::time::timeout;
 use crate::runtime::platform::{FrameWriter, Stream, WriteHalf};
 use anyhow::Result;
 use corvid_async::{Semaphore, SemaphoreGuard, oneshot};
-use corvid_core::layout::{CloseTarget, Location, TabPlacement};
+use corvid_core::layout::{CloseTarget, Location, PanePlacement, TabPlacement};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    Attached, ClipboardWrite, Envelope, FocusViewTerminal, MoveTab, PluginPaneUpdated, Pong,
-    RenderHeader, ReorderTab, TabMoved, TabReordered, TabStep, TerminalExited, UpdatePluginPane,
-    ViewChanged, Viewport as WireViewport, WorkspaceClientsDisconnected, WorkspaceRestored,
+    Attached, ClipboardWrite, Envelope, FocusViewTerminal, MoveTab, PaneArrangeEdge,
+    PluginPaneUpdated, Pong, RearrangeTabPanes, RenderHeader, ReorderTab, SetTabAutoTitle,
+    TabAutoTitleUpdated, TabMoved, TabPanesRearranged, TabReordered, TabStep, TerminalExited,
+    UpdatePluginPane, ViewChanged, Viewport as WireViewport, WorkspaceClientsDisconnected,
+    WorkspaceRestored,
 };
 use corvid_protocol::{
     CLIPBOARD_WRITE_CAPABILITY, CLOSE_VIEW_CAPABILITY, COMMAND_HISTORY_CAPABILITY, COMMAND_TIMEOUT,
@@ -25,7 +27,8 @@ use crate::server::incoming::Incoming;
 use crate::sync::projection::selection;
 use crate::terminal::{Action, Event};
 use crate::workspaces::{
-    Active, AttachFailure, ClientRoute, Closed, Destination, FocusRecovery, Workspaces,
+    Active, AttachFailure, ClientRoute, Closed, Destination, FocusRecovery, TabPaneRearrange,
+    Workspaces,
 };
 
 const CAPABILITIES: &[&str] = &[
@@ -444,6 +447,12 @@ impl TuiConnection<'_> {
             }
             Body::MoveTab(command) => self.handle_move_tab(command, request_id).await?,
             Body::ReorderTab(command) => self.handle_reorder_tab(command, request_id).await?,
+            Body::RearrangeTabPanes(command) => {
+                self.handle_rearrange_tab_panes(command, request_id).await?;
+            }
+            Body::SetTabAutoTitle(command) => {
+                self.handle_set_tab_auto_title(command, request_id).await?;
+            }
             Body::UpdatePluginPane(update) => {
                 self.handle_update_plugin_pane(update, request_id).await?;
             }
@@ -732,6 +741,114 @@ impl TuiConnection<'_> {
     ) -> Result<()> {
         match self.reorder_tab(command).await {
             Ok(reordered) => self.send(request_id, Body::TabReordered(reordered)).await,
+            Err(fault) => self.fault(request_id, fault).await,
+        }
+    }
+
+    async fn handle_rearrange_tab_panes(
+        &mut self,
+        command: &RearrangeTabPanes,
+        request_id: Option<String>,
+    ) -> Result<()> {
+        match self.rearrange_tab_panes(command).await {
+            Ok(rearranged) => {
+                self.send(request_id, Body::TabPanesRearranged(rearranged))
+                    .await
+            }
+            Err(fault) => self.fault(request_id, fault).await,
+        }
+    }
+
+    async fn rearrange_tab_panes(
+        &self,
+        command: &RearrangeTabPanes,
+    ) -> Result<TabPanesRearranged, ProtocolFault> {
+        use corvid_protocol::wire::rearrange_tab_panes::Operation;
+
+        let route = self.active.route;
+        require_view(command.expected_view_revision, route.view_revision)?;
+        let workspace = parse_id(&command.workspace_id)?;
+        let tab = parse_id(&command.tab_id)?;
+        let operation = match &command.operation {
+            Some(Operation::FlipSplitAxis(op)) => {
+                TabPaneRearrange::FlipSplitAxis(parse_id(&op.pane_id)?)
+            }
+            Some(Operation::SwapPanes(op)) => {
+                TabPaneRearrange::SwapPanes(parse_id(&op.pane_a_id)?, parse_id(&op.pane_b_id)?)
+            }
+            Some(Operation::MovePane(op)) => {
+                let placement = match PaneArrangeEdge::try_from(op.edge) {
+                    Ok(PaneArrangeEdge::Swap) => PanePlacement::Swap,
+                    Ok(PaneArrangeEdge::Left) => PanePlacement::Left,
+                    Ok(PaneArrangeEdge::Right) => PanePlacement::Right,
+                    Ok(PaneArrangeEdge::Top) => PanePlacement::Top,
+                    Ok(PaneArrangeEdge::Bottom) => PanePlacement::Bottom,
+                    _ => return Err(invalid("invalid pane arrange edge")),
+                };
+                TabPaneRearrange::MovePane {
+                    source: parse_id(&op.source_pane_id)?,
+                    target: parse_id(&op.target_pane_id)?,
+                    placement,
+                }
+            }
+            None => return Err(invalid("missing tab pane rearrange operation")),
+        };
+        let commit_sequence = self
+            .workspaces
+            .rearrange_tab_panes(route, workspace, tab, operation)
+            .await?;
+        Ok(TabPanesRearranged { commit_sequence })
+    }
+
+    async fn handle_set_tab_auto_title(
+        &mut self,
+        command: &SetTabAutoTitle,
+        request_id: Option<String>,
+    ) -> Result<()> {
+        let parsed = (|| -> Result<_, ProtocolFault> {
+            require_view(
+                command.expected_view_revision,
+                self.active.route.view_revision,
+            )?;
+            let location = command
+                .location
+                .as_ref()
+                .ok_or_else(|| invalid("missing tab auto title location"))
+                .and_then(parse_selection)?;
+            let title = if command.clear {
+                None
+            } else {
+                let raw = command
+                    .title
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing tab auto title"))?;
+                if !corvid_protocol::valid_plugin_pane_title(raw) {
+                    return Err(ProtocolFault::new(
+                        "InvalidArgument",
+                        "invalid tab auto title",
+                    ));
+                }
+                Some(raw.to_owned())
+            };
+            Ok((location, title))
+        })();
+        match parsed {
+            Ok((location, title)) => {
+                match self
+                    .workspaces
+                    .set_tab_auto_title(&self.active, location, title)
+                    .await
+                {
+                    Ok(()) => {
+                        self.send(
+                            request_id,
+                            Body::TabAutoTitleUpdated(TabAutoTitleUpdated {}),
+                        )
+                        .await
+                    }
+                    Err(fault) => self.fault(request_id, fault).await,
+                }
+            }
             Err(fault) => self.fault(request_id, fault).await,
         }
     }

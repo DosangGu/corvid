@@ -225,6 +225,8 @@ enum Operation {
     View,
     CreatePluginPane(Option<oneshot::Sender<Result<ViewSelection, ProtocolFault>>>),
     UpdatePluginPane,
+    RearrangeTabPanes,
+    SetTabAutoTitle,
     Close,
     RestartTerminal(ViewSelection),
     Resize { requested_cell_size: bool },
@@ -739,6 +741,8 @@ impl Client<'_> {
                         | Action::Create(..)
                         | Action::CreatePluginPane { .. }
                         | Action::UpdatePluginPane(..)
+                        | Action::RearrangeTabPanes(..)
+                        | Action::SetTabAutoTitle(..)
                         | Action::Close(_)
                         | Action::RestartTerminal(_)
                 ) {
@@ -768,6 +772,8 @@ impl Client<'_> {
                     | Action::Create(..)
                     | Action::CreatePluginPane { .. }
                     | Action::UpdatePluginPane(..)
+                    | Action::RearrangeTabPanes(..)
+                    | Action::SetTabAutoTitle(..)
                     | Action::Close(_)
                     | Action::RestartTerminal(_)
             ) {
@@ -888,6 +894,25 @@ impl Client<'_> {
                 self.create_plugin_pane(target, plugin_pane, reply).await?;
             }
             Action::UpdatePluginPane(update) => self.update_plugin_pane(update).await?,
+            Action::RearrangeTabPanes(mut cmd) => {
+                if cmd.expected_view_revision.is_none() {
+                    cmd.expected_view_revision = Some(self.route.view_revision);
+                }
+                self.request(Body::RearrangeTabPanes(cmd), Operation::RearrangeTabPanes)
+                    .await?;
+            }
+            Action::SetTabAutoTitle(mut cmd) => {
+                if !self.shared.snapshot().ui.plugin_panes_supported {
+                    self.shared
+                        .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
+                    return Ok(());
+                }
+                if cmd.expected_view_revision.is_none() {
+                    cmd.expected_view_revision = Some(self.route.view_revision);
+                }
+                self.request(Body::SetTabAutoTitle(cmd), Operation::SetTabAutoTitle)
+                    .await?;
+            }
             Action::Close(target) => {
                 self.request(Body::CloseView(target), Operation::Close)
                     .await?
@@ -1227,6 +1252,8 @@ impl Client<'_> {
             Body::TerminalDndRequest(request) => self.receive_dnd_request(request),
             Body::ViewRenamed(_) => self.receive_view_renamed(id.as_deref())?,
             Body::PluginPaneUpdated(_) => self.receive_plugin_pane_updated(id.as_deref())?,
+            Body::TabPanesRearranged(_) => self.receive_tab_panes_rearranged(id.as_deref())?,
+            Body::TabAutoTitleUpdated(_) => self.receive_tab_auto_title_updated(id.as_deref())?,
             Body::ViewChanged(view) => self.receive_view_changed(id.as_deref(), view).await?,
             Body::Pong(_) => {
                 if id.is_some() && id == self.preview_tab_req {
@@ -1328,6 +1355,34 @@ impl Client<'_> {
         ensure!(
             id == Some(&pending.id) && matches!(pending.kind, Operation::UpdatePluginPane),
             "plugin pane update result targets another request"
+        );
+        self.shared
+            .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
+        Ok(())
+    }
+
+    fn receive_tab_panes_rearranged(&mut self, id: Option<&str>) -> Result<()> {
+        let pending = self
+            .pending
+            .take()
+            .context("unexpected tab panes rearrange result")?;
+        ensure!(
+            id == Some(&pending.id) && matches!(pending.kind, Operation::RearrangeTabPanes),
+            "tab panes rearrange result targets another request"
+        );
+        self.shared
+            .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
+        Ok(())
+    }
+
+    fn receive_tab_auto_title_updated(&mut self, id: Option<&str>) -> Result<()> {
+        let pending = self
+            .pending
+            .take()
+            .context("unexpected tab auto title result")?;
+        ensure!(
+            id == Some(&pending.id) && matches!(pending.kind, Operation::SetTabAutoTitle),
+            "tab auto title result targets another request"
         );
         self.shared
             .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
@@ -1755,6 +1810,16 @@ fn restamp_change_revision(
         | Action::RestartTerminal(_) => true,
         Action::UpdatePluginPane(update) => restamp_expected_revision(
             &mut update.expected_view_revision,
+            resize_base_revision,
+            current_revision,
+        ),
+        Action::RearrangeTabPanes(cmd) => restamp_expected_revision(
+            &mut cmd.expected_view_revision,
+            resize_base_revision,
+            current_revision,
+        ),
+        Action::SetTabAutoTitle(cmd) => restamp_expected_revision(
+            &mut cmd.expected_view_revision,
             resize_base_revision,
             current_revision,
         ),

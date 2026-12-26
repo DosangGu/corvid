@@ -130,6 +130,109 @@ impl DirectLayout {
         children.is_empty()
     }
 
+    pub(super) fn flip_parent_axis(&mut self, target: &str) -> bool {
+        let Self::Split { axis, children } = self else {
+            return false;
+        };
+        if children
+            .iter()
+            .any(|child| matches!(child, Self::Leaf { pane_id } if pane_id == target))
+        {
+            *axis = match *axis {
+                SplitAxis::Horizontal => SplitAxis::Vertical,
+                SplitAxis::Vertical => SplitAxis::Horizontal,
+                _ => SplitAxis::Vertical,
+            };
+            return true;
+        }
+        children
+            .iter_mut()
+            .any(|child| child.flip_parent_axis(target))
+    }
+
+    fn replace_leaf(&mut self, target: &str, replacement: Self) -> Option<Self> {
+        match self {
+            Self::Leaf { pane_id } if pane_id == target => {
+                Some(std::mem::replace(self, replacement))
+            }
+            Self::Leaf { .. } => None,
+            Self::Split { children, .. } => {
+                for child in children {
+                    if let Some(old) = child.replace_leaf(target, replacement.clone()) {
+                        return Some(old);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    pub(super) fn swap_panes(&mut self, a: &str, b: &str) -> bool {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return false;
+        }
+        let mut candidate = self.clone();
+        let placeholder = Self::Leaf {
+            pane_id: "__corvid_swap__".into(),
+        };
+        let Some(node_a) = candidate.replace_leaf(a, placeholder) else {
+            return false;
+        };
+        let Some(node_b) = candidate.replace_leaf(b, node_a) else {
+            return false;
+        };
+        if candidate.replace_leaf("__corvid_swap__", node_b).is_none() {
+            return false;
+        }
+        *self = candidate;
+        true
+    }
+
+    pub(super) fn rearrange_pane(
+        &mut self,
+        source: &str,
+        target: &str,
+        edge: corvid_protocol::wire::PaneArrangeEdge,
+    ) -> bool {
+        use corvid_protocol::wire::PaneArrangeEdge;
+        if source == target || !self.contains(source) || !self.contains(target) {
+            return false;
+        }
+        if edge == PaneArrangeEdge::Swap {
+            return self.swap_panes(source, target);
+        }
+        let (axis, before) = match edge {
+            PaneArrangeEdge::Left => (SplitAxis::Horizontal, true),
+            PaneArrangeEdge::Right => (SplitAxis::Horizontal, false),
+            PaneArrangeEdge::Top => (SplitAxis::Vertical, true),
+            PaneArrangeEdge::Bottom => (SplitAxis::Vertical, false),
+            _ => return false,
+        };
+        let mut candidate = self.clone();
+        if candidate.remove_pane(source) {
+            return false;
+        }
+        let added = Self::Leaf {
+            pane_id: source.to_owned(),
+        };
+        let existing = Self::Leaf {
+            pane_id: target.to_owned(),
+        };
+        let children = if before {
+            vec![added, existing]
+        } else {
+            vec![existing, added]
+        };
+        if candidate
+            .replace_leaf(target, Self::Split { axis, children })
+            .is_none()
+        {
+            return false;
+        }
+        *self = candidate;
+        true
+    }
+
     pub(super) fn to_wire(
         &self,
         panes: &HashMap<String, DirectPane>,
@@ -196,6 +299,8 @@ pub(super) struct DirectTab {
     pub(super) tab_id: String,
     pub(super) label: String,
     pub(super) manual_name: Option<String>,
+    pub(super) auto_name: Option<String>,
+    pub(super) auto_name_owner: Option<String>,
     pub(super) layout: DirectLayout,
 }
 
@@ -262,6 +367,40 @@ mod tests {
                 assert_eq!(children[1].first_pane(), Some("reader"));
             }
             _ => panic!("expected split layout"),
+        }
+    }
+
+    #[test]
+    fn direct_layout_flips_swaps_and_rearranges_panes() {
+        let mut layout = DirectLayout::Split {
+            axis: SplitAxis::Horizontal,
+            children: vec![
+                DirectLayout::Leaf {
+                    pane_id: "a".into(),
+                },
+                DirectLayout::Leaf {
+                    pane_id: "b".into(),
+                },
+            ],
+        };
+        assert!(layout.flip_parent_axis("a"));
+        assert!(matches!(
+            layout,
+            DirectLayout::Split {
+                axis: SplitAxis::Vertical,
+                ..
+            }
+        ));
+        assert!(layout.swap_panes("a", "b"));
+        assert_eq!(layout.first_pane(), Some("b"));
+        assert!(layout.rearrange_pane("a", "b", corvid_protocol::wire::PaneArrangeEdge::Left));
+        match layout {
+            DirectLayout::Split { axis, children } => {
+                assert_eq!(axis, SplitAxis::Horizontal);
+                assert_eq!(children[0].first_pane(), Some("a"));
+                assert_eq!(children[1].first_pane(), Some("b"));
+            }
+            _ => panic!("expected horizontal split"),
         }
     }
 }

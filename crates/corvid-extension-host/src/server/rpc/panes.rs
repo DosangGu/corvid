@@ -5,7 +5,7 @@ use corvid_protocol::wire::pane_host_request::Action as PaneHostAction;
 use corvid_protocol::wire::{
     AttachPluginPane, ConfigurePaneSurface, DetachPluginPane, OpenPluginPane, PaneCursorShape,
     PaneFrameAck, PaneHostRequest, PaneHostResponse, PaneInputEvent, PaneOpenTarget,
-    PaneSurfaceAttached, Pong, PresentPaneFrame,
+    PaneSurfaceAttached, PaneTabArrangeAction, Pong, PresentPaneFrame,
 };
 use corvid_protocol::{
     MAX_PLUGIN_PANE_DIRTY_RECTS, ProtocolFault, valid_clipboard_text, valid_pane_pixel_rect,
@@ -550,6 +550,30 @@ pub(super) fn pane_host_request(ctx: &RpcContext<'_>, req: PaneHostRequest) -> O
                 return Some(fault_body(
                     "InvalidArgument",
                     "invalid PaneUpdateMeta payload",
+                ));
+            }
+        }
+        Some(PaneHostAction::SetTabAutoTitle(auto_title)) => {
+            if !auto_title.clear
+                && auto_title
+                    .title
+                    .as_deref()
+                    .is_none_or(|t| !valid_plugin_pane_title(t))
+            {
+                return Some(fault_body(
+                    "InvalidArgument",
+                    "invalid PaneSetTabAutoTitle payload",
+                ));
+            }
+        }
+        Some(PaneHostAction::ArrangeTab(arrange)) => {
+            if !matches!(
+                PaneTabArrangeAction::try_from(arrange.action),
+                Ok(PaneTabArrangeAction::FlipAxis | PaneTabArrangeAction::SwapPanes)
+            ) {
+                return Some(fault_body(
+                    "InvalidArgument",
+                    "invalid PaneArrangeTab action",
                 ));
             }
         }

@@ -13,7 +13,8 @@ pub use pane::{
     FILE_VIEWER_VIEW_KIND, FileViewerState, OpenPluginPaneRequest, OpenedPluginPane, PANE_MOD_ALT,
     PANE_MOD_CTRL, PANE_MOD_META, PANE_MOD_SHIFT, PaneAttachInfo, PaneCursorShape, PaneHostEvent,
     PaneInput, PaneModifiers, PaneOpenTarget, PanePixelRect, PanePointerButton, PanePointerKind,
-    PaneSurface, PaneSurfaceConfig, PaneSurfaceTransport, PaneThemePalette, PresentOptions,
+    PaneSurface, PaneSurfaceConfig, PaneSurfaceTransport, PaneTabArrangeAction, PaneThemePalette,
+    PresentOptions,
 };
 pub use types::{
     CapabilityBoundary, ExecutionContextEntrySummary, FocusTarget, HostConnection, HostEvent,

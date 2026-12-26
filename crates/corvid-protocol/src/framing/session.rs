@@ -373,6 +373,8 @@ impl Session {
                 | Body::ReadTerminalHistory(_)
                 | Body::DisconnectWorkspaceClients(_)
                 | Body::MoveTab(_)
+                | Body::RearrangeTabPanes(_)
+                | Body::SetTabAutoTitle(_)
                 | Body::RedrawView(_)
                 | Body::GracefulDetach(_)
                 | Body::FrameApplied(_)

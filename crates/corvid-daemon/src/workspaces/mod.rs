@@ -18,7 +18,19 @@ use crate::runtime::executor::Task;
 use crate::runtime::executor::time::timeout;
 use anyhow::{Context, Result};
 use corvid_async::{mpsc, oneshot};
-use corvid_core::layout::{CloseTarget, CwdObservation, CwdSource, Layout, Location, TabPlacement};
+use corvid_core::layout::{
+    CloseTarget, CwdObservation, CwdSource, Layout, Location, PanePlacement, TabPlacement,
+};
+
+pub(crate) enum TabPaneRearrange {
+    FlipSplitAxis(Uuid),
+    SwapPanes(Uuid, Uuid),
+    MovePane {
+        source: Uuid,
+        target: Uuid,
+        placement: PanePlacement,
+    },
+}
 use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::wire::snapshot_entity::Body as EntityBody;
 use corvid_protocol::wire::{
@@ -615,6 +627,44 @@ impl Workspaces {
                 registry.publish_layout(layout, Vec::new());
                 Ok(())
             })
+            .await
+    }
+
+    pub(crate) async fn set_tab_auto_title(
+        &self,
+        active: &Active,
+        location: Location,
+        title: Option<String>,
+    ) -> Reply<()> {
+        let active = active.view();
+        self.registry
+            .request(move |registry| {
+                registry.require_route(active.route)?;
+                registry.require_workspace_control(active.route.client_id, active.location)?;
+                if location.workspace != active.location.workspace {
+                    return Err(writer_required());
+                }
+                let mut layout = registry.metadata.layout();
+                if Arc::make_mut(&mut layout)
+                    .set_tab_auto_name(location, title)
+                    .map_err(|_| invalid_layout())?
+                {
+                    registry.publish_layout(layout, Vec::new());
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub(crate) async fn rearrange_tab_panes(
+        &self,
+        route: ClientRoute,
+        workspace: Uuid,
+        tab: Uuid,
+        operation: TabPaneRearrange,
+    ) -> Reply<u64> {
+        self.registry
+            .request(move |registry| registry.rearrange_tab_panes(route, workspace, tab, operation))
             .await
     }
 
@@ -1776,6 +1826,61 @@ impl Registry {
             .reorder_tab(tab, placement)
             .map_err(|_| target_gone())?
         {
+            self.publish_layout(layout, Vec::new());
+        }
+        self.publication.sequence()
+    }
+
+    pub(crate) fn rearrange_tab_panes(
+        &mut self,
+        route: ClientRoute,
+        workspace: Uuid,
+        tab: Uuid,
+        operation: TabPaneRearrange,
+    ) -> Reply<u64> {
+        self.require_route(route)?;
+        let active = self.clients[&route.client_id]
+            .view
+            .as_ref()
+            .expect("validated route");
+        if workspace != active.location.workspace {
+            return Err(writer_required());
+        }
+        self.require_workspace_control(route.client_id, active.location)?;
+        self.require_publication()?;
+
+        if self.closing.iter().any(|target| {
+            target.workspace() == workspace
+                && match target {
+                    CloseTarget::Workspace(_) => true,
+                    CloseTarget::Tab { tab: closing, .. } => *closing == tab,
+                    CloseTarget::Pane(location) => location.tab == tab,
+                }
+        }) {
+            return Err(input_busy());
+        }
+
+        let mut layout = self.metadata.layout();
+        let changed = match operation {
+            TabPaneRearrange::FlipSplitAxis(pane) => Arc::make_mut(&mut layout)
+                .flip_split_axis(Location {
+                    workspace,
+                    tab,
+                    pane,
+                })
+                .map_err(|_| target_gone())?,
+            TabPaneRearrange::SwapPanes(pane_a, pane_b) => Arc::make_mut(&mut layout)
+                .swap_panes(workspace, tab, pane_a, pane_b)
+                .map_err(|_| target_gone())?,
+            TabPaneRearrange::MovePane {
+                source,
+                target,
+                placement,
+            } => Arc::make_mut(&mut layout)
+                .rearrange_pane(workspace, tab, source, target, placement)
+                .map_err(|_| target_gone())?,
+        };
+        if changed {
             self.publish_layout(layout, Vec::new());
         }
         self.publication.sequence()

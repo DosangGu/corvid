@@ -785,6 +785,14 @@ impl Session {
         self.change(Action::UpdatePluginPane(update));
     }
 
+    pub fn rearrange_tab_panes(&self, command: corvid_protocol::wire::RearrangeTabPanes) {
+        self.change(Action::RearrangeTabPanes(command));
+    }
+
+    pub fn set_tab_auto_title(&self, command: corvid_protocol::wire::SetTabAutoTitle) {
+        self.change(Action::SetTabAutoTitle(command));
+    }
+
     pub fn view_revision(&self) -> u64 {
         self.shared.snapshot().revision
     }
