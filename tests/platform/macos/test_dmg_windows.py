@@ -118,14 +118,14 @@ def check_window(binaries, directory, environment, log):
             if screenshot := os.environ.get("CORVID_DESKTOP_MACOS_SCREENSHOT"):
                 subprocess.run(["screencapture", "-x", "-l", window[1], screenshot],
                                timeout=10, check=False)
-            deck_window = open_deck_from_desktop(ui, desktop, window)
+            deck = binaries.parent / "Helpers/Corvid Agent Deck.app/Contents/MacOS/corvid-agent-deck"
+            with ui.ascii_input_source():
+                deck_window = open_deck_from_desktop(ui, desktop, window, deck_executable=deck)
             try:
                 panel_id = check_panel_placement(query, int(deck_window[0]))
                 if screenshot := os.environ.get("CORVID_AGENT_DECK_MACOS_SCREENSHOT"):
+                    # Capture only the target panel window, never the full display.
                     subprocess.run(["screencapture", "-x", "-l", panel_id, screenshot],
-                                   timeout=10, check=False)
-                    preview = Path(screenshot).with_name("agent-deck-macos-menu-bar.png")
-                    subprocess.run(["screencapture", "-x", "-D", "1", preview],
                                    timeout=10, check=False)
             finally:
                 terminate_process_tree(int(deck_window[0]))

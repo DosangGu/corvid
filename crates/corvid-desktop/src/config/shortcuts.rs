@@ -42,20 +42,50 @@ pub fn ime_key(text: &str) -> &str {
     dubeolsik_key(text).unwrap_or(text)
 }
 
-/// Cancel any in-progress Windows IME composition string without changing the input mode.
+/// Cancel any in-progress IME composition string without changing the input mode.
 pub fn cancel_ime_composition(window: &Window, cx: &App) {
     #[cfg(windows)]
     notify_ime_composition(window, cx, windows_sys::Win32::UI::Input::Ime::CPS_CANCEL);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        discard_macos_ime_marked_text(window);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let (_, _) = (window, cx);
 }
 
-/// Complete any in-progress Windows IME composition string without changing the input mode.
+/// Complete any in-progress IME composition string without changing the input mode.
 pub fn complete_ime_composition(window: &Window, cx: &App) {
     #[cfg(windows)]
     notify_ime_composition(window, cx, windows_sys::Win32::UI::Input::Ime::CPS_COMPLETE);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        discard_macos_ime_marked_text(window);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let (_, _) = (window, cx);
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn corvid_desktop_discard_ime_marked_text(view: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+fn discard_macos_ime_marked_text(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: GPUI executes window handlers on the AppKit main thread, and the
+    // Objective-C helper captures a weak NSView reference before dispatching async.
+    unsafe { corvid_desktop_discard_ime_marked_text(handle.ns_view.as_ptr()) };
 }
 
 #[cfg(windows)]

@@ -266,9 +266,8 @@ the native build workflow. Desktop packages bundle all five standalone daemon ta
 Managed remote installs keep the existing on-disk filename so an older client
 can still find the daemon it installed. The client accepts version banners
 from both executables.
-The native workflow caches Cargo dependencies and build outputs separately for
-Linux Runtime and Linux Desktop, and uses a single unified job and cache per
-target on Windows and macOS. Commits with the same lockfile,
+The native workflow uses a single unified job and cache per target across
+Linux, Windows, and macOS. Commits with the same lockfile,
 toolchain, and CI build configuration can share the cache.
 
 The version preparation PR runs live daemon, PTY, SSH, Desktop, and native

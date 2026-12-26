@@ -124,7 +124,8 @@ fn listing(query: BrowseDirectories) -> Result<DirectoryListing, ProtocolFault> 
     let directory = dunce::canonicalize(directory).map_err(|error| inaccessible(&error))?;
     validate(&directory)?;
     let mut listing = description(&directory)?;
-    let mut bytes = 0;
+    let prefix_lower = prefix.to_lowercase();
+    let mut matches: Vec<(u8, String, DirectoryEntry)> = Vec::new();
     let mut entries = fs::read_dir(&directory).map_err(|error| inaccessible(&error))?;
     for entry in entries.by_ref().take(MAX_SCAN) {
         let entry = entry.map_err(|error| inaccessible(&error))?;
@@ -135,9 +136,32 @@ fn listing(query: BrowseDirectories) -> Result<DirectoryListing, ProtocolFault> 
         else {
             continue;
         };
-        if !matches_prefix(name, prefix) {
+        let name_lower = if prefix.is_empty() {
+            name.to_lowercase()
+        } else {
+            let lower = name.to_lowercase();
+            let Some(rank) = match_rank_lower(name, &lower, prefix, &prefix_lower) else {
+                continue;
+            };
+            let kind = entry.file_type().map_err(|error| inaccessible(&error))?;
+            if !query.show_hidden && !prefix.starts_with('.') && hidden(name, &entry) {
+                continue;
+            }
+            let path = entry.path();
+            if !(kind.is_dir() || kind.is_symlink() && path.is_dir()) {
+                continue;
+            }
+            let Ok(path) = text_path(&path) else { continue };
+            matches.push((
+                rank,
+                lower,
+                DirectoryEntry {
+                    name: name.to_owned(),
+                    path,
+                },
+            ));
             continue;
-        }
+        };
         let kind = entry.file_type().map_err(|error| inaccessible(&error))?;
         if !query.show_hidden && !prefix.starts_with('.') && hidden(name, &entry) {
             continue;
@@ -147,18 +171,31 @@ fn listing(query: BrowseDirectories) -> Result<DirectoryListing, ProtocolFault> 
             continue;
         }
         let Ok(path) = text_path(&path) else { continue };
-        bytes += path.len() + name.len() + 16;
+        matches.push((
+            0,
+            name_lower,
+            DirectoryEntry {
+                name: name.to_owned(),
+                path,
+            },
+        ));
+    }
+    let scan_truncated = entries.next().is_some();
+    matches.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.name.cmp(&b.2.name))
+    });
+    let mut bytes = 0;
+    for (_, _, entry) in matches {
+        bytes += entry.path.len() + entry.name.len() + 16;
         if listing.entries.len() == MAX_ENTRIES || bytes > MAX_RESULT_BYTES {
             listing.truncated = true;
             break;
         }
-        listing.entries.push(DirectoryEntry {
-            name: name.to_owned(),
-            path,
-        });
+        listing.entries.push(entry);
     }
-    listing.truncated |= entries.next().is_some();
-    listing.entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    listing.truncated |= scan_truncated;
     Ok(listing)
 }
 
@@ -190,12 +227,26 @@ fn description(directory: &Path) -> Result<DirectoryListing, ProtocolFault> {
     })
 }
 
-fn matches_prefix(name: &str, prefix: &str) -> bool {
-    if cfg!(windows) {
-        name.to_lowercase().starts_with(&prefix.to_lowercase())
+fn match_rank_lower(name: &str, name_lower: &str, prefix: &str, prefix_lower: &str) -> Option<u8> {
+    if prefix.is_empty() || name.starts_with(prefix) {
+        Some(0)
+    } else if name_lower.starts_with(prefix_lower) {
+        Some(1)
+    } else if name_lower.contains(prefix_lower) {
+        Some(2)
     } else {
-        name.starts_with(prefix)
+        None
     }
+}
+
+#[cfg(test)]
+fn match_rank(name: &str, prefix: &str) -> Option<u8> {
+    if prefix.is_empty() {
+        return Some(0);
+    }
+    let name_lower = name.to_lowercase();
+    let prefix_lower = prefix.to_lowercase();
+    match_rank_lower(name, &name_lower, prefix, &prefix_lower)
 }
 
 fn text_path(path: &Path) -> Result<String, ProtocolFault> {
@@ -233,4 +284,137 @@ fn inaccessible(error: &std::io::Error) -> ProtocolFault {
         ),
     };
     ProtocolFault::new(code, detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(listing: &DirectoryListing) -> Vec<&str> {
+        listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn ranks_exact_prefix_then_case_insensitive_prefix_then_substring() {
+        assert_eq!(match_rank("corvid", ""), Some(0));
+        assert_eq!(match_rank("corvid", "cor"), Some(0));
+        assert_eq!(match_rank("Corvid", "cor"), Some(1));
+        assert_eq!(match_rank("my-corvid-app", "cor"), Some(2));
+        assert_eq!(match_rank("unrelated", "cor"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "zebra",
+            "corvid-main",
+            "Corvid-wt",
+            "my-corvid",
+            "alpha-Corvid",
+            "cor-tools",
+        ] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let result = listing(BrowseDirectories {
+            path: dir.path().join("cor").to_string_lossy().into_owned(),
+            complete: true,
+            show_hidden: false,
+            validate_only: false,
+        })
+        .unwrap();
+        assert_eq!(
+            names(&result),
+            vec![
+                "cor-tools",
+                "corvid-main",
+                "Corvid-wt",
+                "alpha-Corvid",
+                "my-corvid",
+            ]
+        );
+    }
+
+    #[test]
+    fn sorts_matches_before_truncating_to_max_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..(MAX_ENTRIES + 25) {
+            fs::create_dir(dir.path().join(format!("dir-{i:03}"))).unwrap();
+        }
+        fs::create_dir(dir.path().join("aaa-first")).unwrap();
+        fs::create_dir(dir.path().join("zzz-last")).unwrap();
+
+        let result = listing(BrowseDirectories {
+            path: dir.path().to_string_lossy().into_owned(),
+            complete: false,
+            show_hidden: false,
+            validate_only: false,
+        })
+        .unwrap();
+
+        assert!(result.truncated);
+        assert_eq!(result.entries.len(), MAX_ENTRIES);
+        assert_eq!(result.entries[0].name, "aaa-first");
+        assert!(!result.entries.iter().any(|entry| entry.name == "zzz-last"));
+    }
+
+    #[test]
+    fn hidden_folders_follow_show_hidden_and_dot_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".hidden")).unwrap();
+        fs::create_dir(dir.path().join("visible")).unwrap();
+
+        let default_list = listing(BrowseDirectories {
+            path: dir.path().to_string_lossy().into_owned(),
+            complete: false,
+            show_hidden: false,
+            validate_only: false,
+        })
+        .unwrap();
+        assert_eq!(names(&default_list), vec!["visible"]);
+
+        let shown = listing(BrowseDirectories {
+            path: dir.path().to_string_lossy().into_owned(),
+            complete: false,
+            show_hidden: true,
+            validate_only: false,
+        })
+        .unwrap();
+        assert_eq!(names(&shown), vec![".hidden", "visible"]);
+
+        let dot_prefix = listing(BrowseDirectories {
+            path: dir.path().join(".h").to_string_lossy().into_owned(),
+            complete: true,
+            show_hidden: false,
+            validate_only: false,
+        })
+        .unwrap();
+        assert_eq!(names(&dot_prefix), vec![".hidden"]);
+    }
+
+    #[test]
+    fn trailing_separator_lists_directory_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("parent");
+        fs::create_dir(&child).unwrap();
+        fs::create_dir(child.join("beta")).unwrap();
+        fs::create_dir(child.join("alpha")).unwrap();
+
+        let mut path = child.to_string_lossy().into_owned();
+        path.push(std::path::MAIN_SEPARATOR);
+        let result = listing(BrowseDirectories {
+            path,
+            complete: true,
+            show_hidden: false,
+            validate_only: false,
+        })
+        .unwrap();
+
+        assert_eq!(names(&result), vec!["alpha", "beta"]);
+        assert_eq!(
+            result.directory,
+            dunce::canonicalize(&child).unwrap().to_str().unwrap()
+        );
+    }
 }

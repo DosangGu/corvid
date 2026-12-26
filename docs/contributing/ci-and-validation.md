@@ -7,23 +7,29 @@ or `release/**` and verifies whitespace, Rust formatting, Python script syntax
 and undefined names (`pyflakes3`), workspace version consistency, shared icons,
 package manifests, and installer shell syntax.
 
-PRs targeting `feature/**` run **Checks / Feature**, which detects changed
-components and runs the matching Linux and native (`macos-latest`,
-`windows-latest`) checks in a unified workflow, alongside **Checks / Advisories**
-when dependency manifests change.
+PRs targeting `feature/**` run **Checks / Feature** when changed files match its
+explicit `paths` allowlist, detecting changed components and running the
+matching Linux and native (`macos-latest`, `windows-latest`) checks in a unified
+workflow, alongside **Checks / Advisories** when dependency manifests change.
 
 PRs targeting `main` (from any branch, including single-PR tasks and final
 `feature/<name>` → `main` PRs) or `release/**` run full release qualification
-(**Checks / Release**) for all non-documentation changes,
-alongside **Checks / Advisories** when dependency manifests change. A
-documentation-only PR to `main` or `release/**` runs **Checks / Basics**.
+(**Checks / Release**) when changed files match its explicit `paths` allowlist,
+alongside **Checks / Advisories** when dependency manifests change. PRs that
+only touch docs, tools, or unrelated maintenance workflows run **Checks /
+Basics**.
+
+GitHub Actions workflows must use explicit `paths` allowlists instead of
+`paths-ignore` so newly added directories or maintenance files do not
+inadvertently trigger heavy CI runs. **Checks / Basics** rejects any
+`paths-ignore:` key in `.github/workflows/*.yml`.
 
 | Workflow | Scope on a matching PR |
 | --- | --- |
 | **Checks / Basics** (`main`, `feature/**`, `release/**` PRs) | Whitespace, Rust formatting, Python syntax/`pyflakes3`, workspace version consistency, shared icons, manifest and packaging fixtures, and installer shell syntax. |
 | **Checks / Feature** (`feature/**` PRs) | Path-filtered Linux and native (`macos-latest`, `windows-latest`) checks across Core/daemon (`corvid-async`, `corvid-core`, `corvid-protocol`, `corvid-vt`, `corvid-daemon`, `corvid-update`, Compio-only protocol build, Tokio dependency graph), TUI (`corvid-client`, `corvid-tui` integration and `pty_interactive.py --tty-only`), Desktop (unit/IPC fixtures, `desktop_symbols`, standalone daemon attach, macOS/Windows native font checks (`windows_text`), macOS `control`, Windows `windows_daemon` and `terminal::session::direct` ConPTY), Agent Deck (`corvid-agent-deck-ui` including `--features platform-tests` clippy, `corvid-ai-agents`), Plugin Platform (`corvid-hub`, `corvid-extension-host`, `corvid-plugin-sdk`, `corvid-sandbox`), and automatic per-OS platform suites when `tests/platform/**` or `plugins/agent-deck/tests/platform/**` changes (also manually dispatchable via `workflow_dispatch` with `platform`/`suite`/`case`). |
 | **Checks / Advisories** (`main`, `feature/**`, `release/**` PRs) | RustSec vulnerability audit, license allowlist, crate source restrictions, and crate bans (`cargo-deny`) when dependency manifests, `Cargo.lock`, or `deny.toml` change (also runs daily on `main`). |
-| **Checks / Release** (`main`, `release/**` non-doc PRs) | Full five-target release builds, runtime/workspace tests and Clippy (including `corvid-agent-deck-ui --features platform-tests`), cross-platform Desktop platform suites (`desktop-lifecycle` and `desktop-direct` on Linux x64/ARM64, Windows x64, and macOS) reusing the built release binaries, Linux SSH/Agent Deck platform suites, Windows x64 Agent Deck platform suites (`deck-focus`, `deck-tray`, `deck-ui`), five-target packaged platform smoke tests, macOS DMG/Dock tests, Windows Setup tests, Alpine WSL 2 probe and Desktop/daemon upgrade lifecycle test on Windows x64, and Cargo source package verification. |
+| **Checks / Release** (`main`, `release/**` allowlisted PRs) | Full five-target release builds, runtime/workspace tests and Clippy (including `corvid-agent-deck-ui --features platform-tests`), cross-platform Desktop platform suites (`desktop-lifecycle` and `desktop-direct` on Linux x64/ARM64, Windows x64, and macOS) reusing the built release binaries, Linux SSH/Agent Deck platform suites, Windows x64 Agent Deck platform suites (`deck-focus`, `deck-tray`, `deck-ui`), five-target packaged platform smoke tests, macOS DMG/Dock tests, Windows Setup tests, Alpine WSL 2 probe and Desktop/daemon upgrade lifecycle test on Windows x64, and Cargo source package verification. |
 
 Workspace manifest, lockfile, and Rust toolchain changes trigger the matching
 workflows for the target branch. Basics runs on every PR to `main`,
@@ -70,16 +76,33 @@ external fork PRs (`head.repo.fork == true` or
 `head.repo.full_name != github.repository`), macOS jobs continue using
 GitHub-hosted `macos-latest`.
 
+#### Self-hosted macOS runner isolation and privacy
+
+- **Window-only screenshots**: macOS UI and DMG tests must capture only target
+  application windows via `screencapture -x -l <window_id>`
+  (`target/desktop-macos.png`, `target/agent-deck-macos.png`, and failure
+  captures). Do not use full-display captures (`screencapture -D` or omitting
+  `-l`), because uploaded CI preview and failure artifacts are public and jobs
+  may execute on a personal self-hosted Mac.
+- **Minimal host diagnostics**: assertion failures should report only
+  fixture/`Corvid` matches and aggregate counts rather than dumping unrelated
+  host state (such as all pinned user Dock items).
+- **Host environment isolation**: macOS platform tests must tolerate
+  pre-existing `/Applications/Corvid.app` installs, pinned `Corvid` Dock tiles,
+  and non-ASCII input sources (for example Korean 2-Set IME, switching and
+  restoring via `ascii_input_source()`), and must target Desktop and Agent
+  Deck processes by exact fixture executable path.
+
 ## Release qualification
 
-**Checks / Release** runs automatically on all non-documentation PRs targeting
-`main` or `release/**`, on `main` pushes that update lockfile, toolchain, or
-build configuration (skipped when `deploy/release-notes.md` changes to avoid
-overlapping with an immediate release tag push), on manual dispatch, and via
-**Publish Corvid Release** when pushing a `v*` tag. It builds and tests release
-packages for Linux and Windows x64 and ARM64 and for Apple Silicon macOS, runs
-all runtime, workspace, Clippy, Linux SSH, and Desktop/Agent Deck UI suites, and
-verifies Cargo source packages on Linux, Windows, and macOS.
+**Checks / Release** runs automatically on PRs targeting `main` or `release/**`
+whose changes match its explicit `paths` allowlist, on `main` pushes that update
+lockfile, toolchain, or build configuration (skipped when `deploy/release-notes.md`
+changes to avoid overlapping with an immediate release tag push), on manual
+dispatch, and via **Publish Corvid Release** when pushing a `v*` tag. It builds
+and tests release packages for Linux and Windows x64 and ARM64 and for Apple
+Silicon macOS, runs all runtime, workspace, Clippy, Linux SSH, and Desktop/Agent
+Deck UI suites, and verifies Cargo source packages on Linux, Windows, and macOS.
 
 The workflows use `ubuntu-latest`, `windows-latest`, and `macos-latest` for the
 default images. Linux and Windows ARM64 use `ubuntu-26.04-arm` and
@@ -192,7 +215,9 @@ and pinning the Deck. The hosted ARM64 runner did not expose the Deck tray windo
   in the compact and expanded Deck with Desktop behind Finder and minimized.
   The driver checks pane selection, the foreground process, window restoration,
   and keyboard input, including with two Desktop processes. Use a dedicated
-  GUI session for these tests.
+  GUI session for these tests. Screenshots must capture only target application
+  windows with `screencapture -x -l <window_id>`; see
+  [Self-hosted macOS runner isolation and privacy](#self-hosted-macos-runner-isolation-and-privacy).
 
 In GitHub Actions, platform tests run automatically on matching PRs via
 **Checks / Feature** (`feature/**` branches) and **Checks / Release** (`main` and
@@ -298,3 +323,37 @@ including patches, receive individual PRs for review.
 Dependency PRs run the existing packaging and workspace CI and require review
 before manual merging. Dependabot security updates are controlled separately
 in the repository's security settings.
+
+## Self-hosted macOS runner
+
+[`tools/corvid-macos-runner`](../../tools/corvid-macos-runner) manages the
+on-demand ephemeral self-hosted macOS runner (`MACOS_SELF_HOSTED_ENABLED`).
+The default max total TTL remains `60m` (`--ttl`,
+`CORVID_RUNNER_DEFAULT_TTL`). You can also enable an optional idle timeout via
+`--idle-timeout <dur>` / `--idle <dur>` (`CORVID_RUNNER_DEFAULT_IDLE_TIMEOUT`,
+default `0` / disabled), disable idle shutdown with `--no-idle-timeout`,
+disable both limits with `--no-limit`, or adjust it live with
+`set-idle <dur|0>`. Running or completing a job resets the idle timer, and
+whichever limit triggers first drains any active job before stopping. By
+default, starting a session also launches `caffeinate -d -i -w <pid>` to
+prevent idle display sleep, screen savers, and automatic locking while the
+session runs, and stops it cleanly on exit, expiry, or Ctrl+C.
+
+```sh
+tools/corvid-macos-runner start                               # default 60m max TTL, idle timeout off
+tools/corvid-macos-runner start --ttl 3h --idle-timeout 1h    # 3h max cap, stop after 1h idle
+tools/corvid-macos-runner start --ttl 2h --no-caffeinate
+tools/corvid-macos-runner start --no-idle-timeout
+tools/corvid-macos-runner start --no-limit
+tools/corvid-macos-runner extend 30m                          # preserves/extends caffeinate
+tools/corvid-macos-runner extend 30m --caffeinate             # or --no-caffeinate
+tools/corvid-macos-runner set-ttl 1h --no-caffeinate
+tools/corvid-macos-runner set-idle 30m                        # or 0 to disable
+tools/corvid-macos-runner caffeinate off                      # on | off | status
+tools/corvid-macos-runner status
+tools/corvid-macos-runner stop                                # graceful drain (keeps caffeinate until done)
+```
+
+`caffeinate -d -i` only keeps an **already-unlocked** display session awake;
+macOS does not allow software or CLI tools to unlock a screen that is already
+locked, nor to override manual locking or closing a MacBook lid.

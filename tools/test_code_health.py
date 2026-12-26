@@ -4,6 +4,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 import code_health
 
@@ -207,6 +208,48 @@ class CodeHealthTests(unittest.TestCase):
         self.assertIn("22222222", data_rows[1])
         self.assertNotIn("11111111", inner)
         self.assertIn("# Summary 3", body3)
+
+    def test_run_coverage_passes_show_env_to_report_commands(self):
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            raw_dir = Path(tmp) / "raw"
+            repo.mkdir()
+            raw_dir.mkdir()
+            cov_target = repo / "target" / "llvm-cov-target"
+            show_env_out = (
+                "export CARGO_LLVM_COV_SHOW_ENV=1\n"
+                f"export CARGO_LLVM_COV_TARGET_DIR='{cov_target}'\n"
+            )
+            report_envs = []
+
+            def fake_run_cmd(cmd, cwd, env, stdout_path=None, combine_stderr=False):
+                if cmd[:3] == ["cargo", "llvm-cov", "show-env"]:
+                    return 0, show_env_out, ""
+                if cmd[:3] == ["cargo", "llvm-cov", "report"]:
+                    report_envs.append((tuple(cmd), env.copy()))
+                    if "--output-path" in cmd:
+                        out_path = Path(cmd[cmd.index("--output-path") + 1])
+                        out_path.write_text("{}", encoding="utf-8")
+                return 0, "", ""
+
+            with (
+                mock.patch.object(code_health, "run_cmd", side_effect=fake_run_cmd),
+                mock.patch.object(code_health, "prepare_short_tmpdir", return_value=tmp),
+                mock.patch.object(
+                    code_health,
+                    "parse_coverage_json",
+                    return_value=({"test_run": {}}, {}),
+                ),
+            ):
+                cov_data, _ = code_health.run_coverage(
+                    repo, raw_dir, {}, {}, {}, {}, use_xvfb=False
+                )
+
+            self.assertEqual(cov_data["test_run"]["exit_code"], 0)
+            self.assertEqual(len(report_envs), 2)
+            for _, env in report_envs:
+                self.assertEqual(env.get("CARGO_LLVM_COV_SHOW_ENV"), "1")
+                self.assertEqual(env.get("CARGO_LLVM_COV_TARGET_DIR"), str(cov_target))
 
 
 if __name__ == "__main__":

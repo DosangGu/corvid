@@ -31,6 +31,7 @@ pub struct TextInputOptions {
     pub trim_on_paste: bool,
     pub clearable: bool,
     pub consume_horizontal_arrows: bool,
+    pub bubble_right_at_end: bool,
     pub tab_stop: bool,
     pub read_only: bool,
     pub height: Option<Rems>,
@@ -46,6 +47,7 @@ impl Default for TextInputOptions {
             trim_on_paste: false,
             clearable: false,
             consume_horizontal_arrows: true,
+            bubble_right_at_end: false,
             tab_stop: false,
             read_only: false,
             height: None,
@@ -310,6 +312,13 @@ impl TextInput {
                 cx.stop_propagation();
             }
             "right" if no_cmd_mods && self.options.consume_horizontal_arrows => {
+                if !mods.shift
+                    && self.options.bubble_right_at_end
+                    && self.buffer.selection().is_empty()
+                    && self.buffer.cursor() == self.buffer.text().len()
+                {
+                    return;
+                }
                 self.buffer.move_right(mods.shift);
                 window.invalidate_character_coordinates();
                 cx.notify();

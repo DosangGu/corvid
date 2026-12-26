@@ -24,9 +24,9 @@ env:
   PYTHONUNBUFFERED: '1'
 
 jobs:
-  linux-runtime:
-    name: Linux Runtime (${{ matrix.runner }})
-    strategy: &linux-targets
+  linux:
+    name: Linux (${{ matrix.runner }})
+    strategy:
       fail-fast: false
       matrix:
         include:
@@ -42,139 +42,39 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/install-zig
-      - name: Install Linux build tools
+      - name: Install Linux build and Desktop dependencies
         uses: ./.github/actions/apt-install
         with:
-          packages: "${{ matrix.runtime == 'aarch64-unknown-linux-musl' && inputs.qualify && 'ncurses-bin binutils musl-tools openssh-server protobuf-compiler zsh gdb' || 'ncurses-bin binutils musl-tools openssh-server protobuf-compiler zsh' }}"
-      - name: Prepare private test directory
+          packages: "${{ matrix.runtime == 'aarch64-unknown-linux-musl' && inputs.qualify && 'build-essential ncurses-bin binutils musl-tools libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev libvulkan1 mesa-vulkan-drivers xvfb xauth x11-utils xdotool xclip openbox openssh-server protobuf-compiler scrot fonts-dejavu-core fonts-noto-color-emoji zsh gdb' || 'build-essential ncurses-bin binutils musl-tools libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev libvulkan1 mesa-vulkan-drivers xvfb xauth x11-utils xdotool xclip openbox openssh-server protobuf-compiler scrot fonts-dejavu-core fonts-noto-color-emoji zsh' }}"
+      - name: Prepare Linux test environment
         run: |
+          sudo mkdir -p /run/sshd
           mkdir -p "$HOME/.corvid-tests"
           chmod 700 "$HOME/.corvid-tests"
           echo "TMPDIR=$HOME/.corvid-tests" >> "$GITHUB_ENV"
       - name: Linux musl linker
         run: |
-          echo "CC=musl-gcc" >> "$GITHUB_ENV"
           target_key=$(echo '${{ matrix.runtime }}' | tr '[:lower:]-' '[:upper:]_')
           echo "CARGO_TARGET_${target_key}_LINKER=musl-gcc" >> "$GITHUB_ENV"
       - name: Install Rust toolchain
         run: rustup toolchain install --no-self-update
-      - run: rustup target add ${{ matrix.runtime }}
+      - run: rustup target add ${{ matrix.runtime }} ${{ matrix.desktop }}
       - uses: ./.github/actions/rust-cache/restore
         id: rust-cache
-        with: &runtime-cache
-          target-path: &runtime-cache-paths |
+        with:
+          target-path: &linux-cache-paths |
             target/release
             target/${{ matrix.runtime }}/release
-          target-key: rust-${{ matrix.runner }}-${{ matrix.runtime }}-v4-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-${{ hashFiles('Cargo.lock') }}
-          target-restore-keys: rust-${{ matrix.runner }}-${{ matrix.runtime }}-v4-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-
-      - name: Build runtime and launchers
-        run: cargo build --locked --release --target ${{ matrix.runtime }} -p corvid-tui -p corvid-daemon -p corvid-update -p corvid-ai-agents
-      - name: Runtime tests
-        if: inputs.qualify
-        env:
-          TARGET: ${{ matrix.runtime }}
-          CORVID_TEST_ROUTING_DIAGNOSTICS: ${{ matrix.runtime == 'aarch64-unknown-linux-musl' && '1' || '0' }}
-          RUST_BACKTRACE: ${{ matrix.runtime == 'aarch64-unknown-linux-musl' && '1' || '0' }}
-          RUST_TEST_NOCAPTURE: ${{ matrix.runtime == 'aarch64-unknown-linux-musl' && '1' || '0' }}
-        shell: bash
-        run: |
-          tests=(cargo test --locked --release --target "$TARGET" -p corvid-tui -p corvid-daemon -p corvid-client -p corvid-update)
-          if [[ "$TARGET" == aarch64-unknown-linux-musl ]]; then
-            bash .github/scripts/linux-routing-backtrace.sh "${tests[@]}"
-          else
-            "${tests[@]}"
-          fi
-      - name: Linux interactive TTY and shell lifecycle
-        if: inputs.qualify
-        timeout-minutes: 10
-        run: python3 tests/platform/linux/run.py --build target/${{ matrix.runtime }}/release --case tui-pty-full
-      - name: Linux cross-version daemon compatibility and handoff
-        if: inputs.qualify
-        timeout-minutes: 5
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tests/platform/linux/run.py --build target/${{ matrix.runtime }}/release --case tui-cross-version-compat
-      - name: Prepare isolated Linux SSH lifecycle fixture
-        if: inputs.qualify
-        run: |
-          sudo mkdir -p /run/sshd
-          sudo loginctl enable-linger "$USER"
-          sudo systemctl start "user@$(id -u).service"
-          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
-          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
-      - name: Linux SSH disconnect and reconnect
-        if: inputs.qualify
-        timeout-minutes: 10
-        run: python3 tests/platform/linux/run.py --build target/${{ matrix.runtime }}/release --case tui-ssh-lifecycle
-      - name: Runtime manifest
-        if: inputs.package
-        run: python deploy/package.py runtime --target ${{ matrix.runtime }} --binary target/${{ matrix.runtime }}/release/corvid --daemon target/${{ matrix.runtime }}/release/corvidd --ai-agents target/${{ matrix.runtime }}/release/corvid-ai-agents --output target/runtime
-      - name: Stage standalone daemon release asset
-        if: inputs.package
-        run: python deploy/package.py daemon-asset --target ${{ matrix.runtime }} --binary target/${{ matrix.runtime }}/release/corvidd --output target/dist
-      - name: Package TUI
-        if: inputs.package
-        run: python deploy/package.py package --product tui --target ${{ matrix.runtime }} --runtime target/runtime --build target/${{ matrix.runtime }}/release --output target/dist
-      - name: Validate installation and daemon lifecycle
-        if: inputs.package && inputs.qualify
-        run: python tests/platform/common/test_install.py --assets target/dist --binary target/${{ matrix.runtime }}/release/corvid
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.package
-        with:
-          name: runtime-${{ matrix.runtime }}
-          path: target/runtime/
-          retention-days: 3
-          if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: inputs.package
-        with:
-          name: tui-${{ matrix.runtime }}
-          path: target/dist/
-          retention-days: 3
-          if-no-files-found: error
-      - uses: ./.github/actions/rust-cache/save
-        if: success()
-        with:
-          target-path: *runtime-cache-paths
-          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
-          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
-          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
-          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
-          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
-          save-target: ${{ github.ref == 'refs/heads/main' }}
-          profile-dirs: target/release target/${{ matrix.runtime }}/release
-
-  linux-desktop:
-    name: Linux Desktop (${{ matrix.runner }})
-    strategy: *linux-targets
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/install-zig
-      - name: Install Linux Desktop dependencies
-        uses: ./.github/actions/apt-install
-        with:
-          packages: build-essential ncurses-bin libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev libvulkan1 mesa-vulkan-drivers xvfb xauth x11-utils xdotool xclip openbox openssh-server protobuf-compiler scrot fonts-dejavu-core fonts-noto-color-emoji
-      - name: Prepare Linux Desktop test environment
-        run: |
-          sudo mkdir -p /run/sshd
-          mkdir -p "$HOME/.corvid-tests"
-          chmod 700 "$HOME/.corvid-tests"
-          echo "TMPDIR=$HOME/.corvid-tests" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/rust-cache/restore
-        id: rust-cache
-        with: &desktop-cache
-          target-path: &desktop-cache-paths |
-            target/release
             target/${{ matrix.desktop }}/release
-          target-key: desktop-${{ matrix.runner }}-${{ matrix.desktop }}-v4-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-${{ hashFiles('Cargo.lock') }}
-          target-restore-keys: desktop-${{ matrix.runner }}-${{ matrix.desktop }}-v4-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-
-      - name: Install Rust toolchain
-        run: rustup toolchain install --no-self-update
-      - run: rustup target add ${{ matrix.desktop }}
+          target-key: linux-${{ matrix.runner }}-${{ matrix.runtime }}-${{ matrix.desktop }}-v4-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-${{ hashFiles('Cargo.lock') }}
+          target-restore-keys: linux-${{ matrix.runner }}-${{ matrix.runtime }}-${{ matrix.desktop }}-v4-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/native.yml', 'deploy/macos/prepare-build.sh') }}-
+      - name: Build runtime and launchers
+        id: build-runtime
+        env:
+          CC: musl-gcc
+        run: cargo build --locked --release --target ${{ matrix.runtime }} -p corvid-tui -p corvid-daemon -p corvid-update -p corvid-ai-agents
       - name: Build Desktop and plugins
+        id: build-desktop
         run: cargo build --locked --release --target ${{ matrix.desktop }} -p corvid-tui -p corvid-daemon -p corvid-desktop -p corvid-agent-deck-ui -p corvid-ai-agents
       - name: Verify the Compio-only build and Linux dependency graphs
         if: inputs.qualify
@@ -198,6 +98,22 @@ jobs:
             echo "corvid-desktop links the daemon or vt100" >&2
             exit 1
           fi
+      - name: Runtime tests
+        if: inputs.qualify
+        env:
+          CC: musl-gcc
+          TARGET: ${{ matrix.runtime }}
+          CORVID_TEST_ROUTING_DIAGNOSTICS: ${{ matrix.runtime == 'aarch64-unknown-linux-musl' && '1' || '0' }}
+          RUST_BACKTRACE: ${{ matrix.runtime == 'aarch64-unknown-linux-musl' && '1' || '0' }}
+          RUST_TEST_NOCAPTURE: ${{ matrix.runtime == 'aarch64-unknown-linux-musl' && '1' || '0' }}
+        shell: bash
+        run: |
+          tests=(cargo test --locked --release --target "$TARGET" -p corvid-tui -p corvid-daemon -p corvid-client -p corvid-update)
+          if [[ "$TARGET" == aarch64-unknown-linux-musl ]]; then
+            bash .github/scripts/linux-routing-backtrace.sh "${tests[@]}"
+          else
+            "${tests[@]}"
+          fi
       - name: Workspace tests
         if: inputs.qualify
         run: xvfb-run -a cargo test --locked --release --target ${{ matrix.desktop }} --workspace --exclude corvid-tui --exclude corvid-daemon --exclude corvid-client --exclude corvid-update
@@ -206,83 +122,34 @@ jobs:
         run: |
           cargo clippy --locked --release --target ${{ matrix.desktop }} --workspace --all-targets -- -D warnings
           cargo clippy --locked --release --target ${{ matrix.desktop }} -p corvid-agent-deck-ui --features platform-tests --all-targets -- -D warnings
-      - name: Stage Linux UI binaries
+      - name: Linux interactive TTY and shell lifecycle
         if: inputs.qualify
-        shell: bash
-        run: |
-          mkdir -p target/linux-ui-binaries
-          cp target/${{ matrix.desktop }}/release/{corvid,corvidd,corvid-desktop,corvid-agent-deck,corvid-ai-agents} target/linux-ui-binaries/
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        timeout-minutes: 10
+        run: python3 tests/platform/linux/run.py --build target/${{ matrix.runtime }}/release --case tui-pty-full
+      - name: Linux cross-version daemon compatibility and handoff
         if: inputs.qualify
-        with:
-          name: linux-ui-binaries-${{ matrix.desktop }}
-          path: target/linux-ui-binaries/
-          retention-days: 1
-          if-no-files-found: error
-      - name: Stage binaries for Desktop integration
-        if: inputs.package
-        shell: bash
+        timeout-minutes: 5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tests/platform/linux/run.py --build target/${{ matrix.runtime }}/release --case tui-cross-version-compat
+      - name: Prepare isolated Linux SSH lifecycle fixture
+        if: inputs.qualify
         run: |
-          mkdir -p target/desktop-binaries
-          cp target/${{ matrix.desktop }}/release/{corvid-desktop,corvid-agent-deck,corvid-ai-agents} target/desktop-binaries/
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: inputs.package
-        with:
-          name: binaries-desktop-${{ matrix.desktop }}
-          path: target/desktop-binaries/
-          retention-days: 3
-          if-no-files-found: error
-      - uses: ./.github/actions/rust-cache/save
-        if: success()
-        with:
-          target-path: *desktop-cache-paths
-          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
-          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
-          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
-          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
-          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
-          save-target: ${{ github.ref == 'refs/heads/main' || inputs.qualify }}
-          profile-dirs: target/release target/${{ matrix.desktop }}/release
-
-  linux-desktop-ui:
-    name: Linux Platform Tests (${{ matrix.runner }})
-    if: inputs.qualify
-    needs: linux-desktop
-    strategy: *linux-targets
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/install-zig
-      - name: Install Linux Desktop dependencies
-        uses: ./.github/actions/apt-install
-        with:
-          packages: build-essential ncurses-bin libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev libvulkan1 mesa-vulkan-drivers xvfb xauth x11-utils xdotool xclip openbox openssh-server protobuf-compiler scrot fonts-dejavu-core fonts-noto-color-emoji
-      - name: Prepare Linux Desktop test environment
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+      - name: Linux SSH disconnect and reconnect
+        if: inputs.qualify
+        timeout-minutes: 10
         run: |
-          sudo mkdir -p /run/sshd
-          mkdir -p "$HOME/.corvid-tests"
-          chmod 700 "$HOME/.corvid-tests"
-          echo "TMPDIR=$HOME/.corvid-tests" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/rust-cache/restore
-        with: *desktop-cache
-      - name: Install Rust toolchain
-        run: rustup toolchain install --no-self-update
-      - run: rustup target add ${{ matrix.desktop }}
-      - name: Ensure Cargo sources are fetched
-        run: cargo fetch --locked --target ${{ matrix.desktop }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: linux-ui-binaries-${{ matrix.desktop }}
-          path: target/${{ matrix.desktop }}/release
-      - name: Make downloaded UI binaries executable
-        shell: bash
-        run: chmod +x target/${{ matrix.desktop }}/release/{corvid,corvidd,corvid-desktop,corvid-agent-deck,corvid-ai-agents}
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" \
+          DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
+          python3 tests/platform/linux/run.py --build target/${{ matrix.runtime }}/release --case tui-ssh-lifecycle
       - name: Linux Desktop title synchronization over SSH
+        if: inputs.qualify
         timeout-minutes: 10
         run: python3 tests/platform/linux/run.py --build target/${{ matrix.desktop }}/release --target ${{ matrix.desktop }} --release --case desktop-title-ssh
       - name: Linux Desktop UI interactions
+        if: inputs.qualify
         timeout-minutes: 10
         env:
           CORVID_WORKSPACE_SCREENSHOT: target/workspace-directory.png
@@ -292,38 +159,46 @@ jobs:
           CORVID_SCROLL_PREVIEW_DIR: target
         run: python3 tests/platform/linux/run.py --build target/${{ matrix.desktop }}/release --case desktop-lifecycle
       - name: Linux Desktop Direct mode
+        if: inputs.qualify
         timeout-minutes: 5
         run: python3 tests/platform/linux/run.py --build target/${{ matrix.desktop }}/release --case desktop-direct
       - name: Attach Desktop and TUI to the same standalone daemon
+        if: inputs.qualify
         timeout-minutes: 5
         run: python3 tests/platform/linux/run.py --build target/${{ matrix.desktop }}/release --case desktop-standalone-daemon
       - name: Connected managed SSH updates
+        if: inputs.qualify
         timeout-minutes: 10
         env:
           CORVID_REMOTE_UPDATE_SCREENSHOT: target/remote-update-prompt.png
         run: python3 tests/platform/linux/run.py --build target/${{ matrix.desktop }}/release --target ${{ matrix.desktop }} --release --case desktop-remote-update
       - name: Linux Agent Deck window
+        if: inputs.qualify
         timeout-minutes: 5
         env:
           CORVID_AGENT_DECK_SCREENSHOT: target/agent-deck-ready.png
           CORVID_AGENT_DECK_SETTINGS_SCREENSHOT: target/agent-deck-settings.png
         run: python3 tests/platform/linux/run.py --build target/${{ matrix.desktop }}/release --case deck-window
       - name: Linux Agent Deck card focus
+        if: inputs.qualify
         timeout-minutes: 5
         env:
           CORVID_DECK_TOOLTIP_SCREENSHOT: target/agent-deck-tooltip.png
         run: python3 tests/platform/linux/run.py --build target/${{ matrix.desktop }}/release --case deck-focus
       - name: Linux Agent Deck UI tests
+        if: inputs.qualify
         timeout-minutes: 5
         env:
           CORVID_MULTI_HOST_GRID_SCREENSHOT: ${{ github.workspace }}/target/agent-deck-multi-host.png
         run: python3 tests/platform/linux/run.py --build target/${{ matrix.desktop }}/release --target ${{ matrix.desktop }} --release --case deck-ui
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.qualify
         with:
           name: remote-update-preview-${{ matrix.desktop }}
           path: target/remote-update-prompt.png
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.qualify
         with:
           name: agent-deck-preview-${{ matrix.desktop }}
           path: |
@@ -333,6 +208,7 @@ jobs:
             target/agent-deck-tooltip.png
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.qualify
         with:
           name: workspace-directory-preview-${{ matrix.desktop }}
           path: |
@@ -352,6 +228,56 @@ jobs:
           name: native-ui-failure-${{ matrix.desktop }}
           path: target/platform-tests/
           if-no-files-found: ignore
+      - name: Runtime manifest
+        if: inputs.package
+        run: python deploy/package.py runtime --target ${{ matrix.runtime }} --binary target/${{ matrix.runtime }}/release/corvid --daemon target/${{ matrix.runtime }}/release/corvidd --ai-agents target/${{ matrix.runtime }}/release/corvid-ai-agents --output target/runtime
+      - name: Stage standalone daemon release asset
+        if: inputs.package
+        run: python deploy/package.py daemon-asset --target ${{ matrix.runtime }} --binary target/${{ matrix.runtime }}/release/corvidd --output target/dist
+      - name: Package TUI
+        if: inputs.package
+        run: python deploy/package.py package --product tui --target ${{ matrix.runtime }} --runtime target/runtime --build target/${{ matrix.runtime }}/release --output target/dist
+      - name: Validate installation and daemon lifecycle
+        if: inputs.package && inputs.qualify
+        run: python tests/platform/common/test_install.py --assets target/dist --binary target/${{ matrix.runtime }}/release/corvid
+      - name: Stage binaries for Desktop integration
+        if: inputs.package
+        shell: bash
+        run: |
+          mkdir -p target/desktop-binaries
+          cp target/${{ matrix.desktop }}/release/{corvid-desktop,corvid-agent-deck,corvid-ai-agents} target/desktop-binaries/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.package
+        with:
+          name: runtime-${{ matrix.runtime }}
+          path: target/runtime/
+          retention-days: 3
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.package
+        with:
+          name: tui-${{ matrix.runtime }}
+          path: target/dist/
+          retention-days: 3
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.package
+        with:
+          name: binaries-desktop-${{ matrix.desktop }}
+          path: target/desktop-binaries/
+          retention-days: 3
+          if-no-files-found: error
+      - uses: ./.github/actions/rust-cache/save
+        if: ${{ !cancelled() && steps.build-runtime.outcome == 'success' && steps.build-desktop.outcome == 'success' }}
+        with:
+          target-path: *linux-cache-paths
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: ${{ github.ref == 'refs/heads/main' }}
+          profile-dirs: target/release target/${{ matrix.runtime }}/release target/${{ matrix.desktop }}/release
 
   windows:
     name: Windows (${{ matrix.runner }})

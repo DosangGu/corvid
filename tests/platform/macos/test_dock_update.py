@@ -28,40 +28,15 @@ def run(*args, **kwargs):
     return subprocess.check_output([str(arg) for arg in args], text=True, timeout=120, **kwargs).strip()
 
 
-def launch_dock_tile(dock, app, alias, tile):
+def launch_dock_tile(dock, app, alias, tile, *, baseline_corvid=0):
     run(dock, "resolve", app, alias, tile)
-    check_dock_tiles(app, dock, alias, expected=1)
-    script = """
-on run argv
-    set appName to item 1 of argv
-    tell application "System Events"
-        if not (exists process "Dock") then return "waiting for Dock"
-        tell process "Dock"
-            if not (exists list 1) then return "waiting for Dock items"
-            set entries to UI elements of list 1
-            repeat with entry in entries
-                if name of entry is appName then
-                    perform action "AXPress" of entry
-                    return "pressed"
-                end if
-            end repeat
-            repeat with entry in entries
-                if name of entry is "Corvid" then
-                    perform action "AXPress" of entry
-                    return "pressed"
-                end if
-            end repeat
-        end tell
-    end tell
-    return "missing"
-end run
-"""
+    check_dock_tiles(app, dock, alias, expected=1, baseline_corvid=baseline_corvid)
     for _ in range(20):
-        if run("/usr/bin/osascript", "-e", script, app.stem) == "pressed":
+        if run(dock, "press-tile", app, alias) == "pressed":
             run(dock, "running", app, alias)
             return
-        time.sleep(0.3)
-    raise AssertionError("Could not find Corvid's existing Dock tile")
+        time.sleep(0.25)
+    raise AssertionError(f"Could not find pinned Dock tile for {app}")
 
 
 @contextmanager
@@ -202,69 +177,84 @@ def check_running_relaunch(app, directory, dock, alias, entry, *, fail_first_ope
         raise AssertionError(f"The relaunched Desktop did not reclaim window {window}")
 
 
-def check_dock_tiles(app, dock, alias, *, expected):
-    script = """
-set dockEntries to {}
-tell application "System Events"
-    if not (exists process "Dock") then return "waiting for Dock"
-    tell process "Dock"
-        if not (exists list 1) then return "waiting for Dock"
-        repeat with entry in UI elements of list 1
-            set itemName to name of entry as text
-            set itemAddress to ""
-            set itemRole to ""
-            set itemDescription to ""
-            try
-                set itemAddress to value of attribute "AXURL" of entry as text
-            end try
-            try
-                set itemRole to value of attribute "AXSubrole" of entry as text
-                set itemDescription to description of entry as text
-            end try
-            set end of dockEntries to itemName & tab & itemAddress & tab & itemRole & tab & itemDescription
-        end repeat
-    end tell
-end tell
-if dockEntries is {} then return "waiting for Dock"
-set AppleScript's text item delimiters to linefeed
-return dockEntries as text
-"""
+def read_dock_entries(dock, app, alias):
+    return run(dock, "dock-items", app, alias).splitlines()
+
+
+def partition_dock_matches(entries, app):
+    fixture_matches = []
+    corvid_matches = []
+    for entry in entries:
+        name, _, details = entry.partition("\t")
+        address, _, _ = details.partition("\t")
+        url = urlsplit(address)
+        if url.scheme == "file" and url.netloc in ("", "localhost"):
+            if Path(unquote(url.path)).resolve().is_relative_to(app):
+                fixture_matches.append(entry)
+            elif name == "Corvid":
+                corvid_matches.append(entry)
+        elif name == app.stem:
+            fixture_matches.append(entry)
+        elif name == "Corvid":
+            corvid_matches.append(entry)
+    return fixture_matches, corvid_matches
+
+
+def check_dock_tiles(app, dock, alias, *, expected, baseline_corvid=0):
     app = app.resolve()
     deadline = time.monotonic() + 10
     previous = None
     while True:
-        entries = run("/usr/bin/osascript", "-e", script).splitlines()
-        matches = []
-        for entry in entries:
-            name, _, details = entry.partition("\t")
-            address, _, _ = details.partition("\t")
-            url = urlsplit(address)
-            if url.scheme == "file" and url.netloc in ("", "localhost"):
-                matches_app = Path(unquote(url.path)).resolve().is_relative_to(app)
-            else:
-                matches_app = name in (app.stem, "Corvid")
-            if matches_app:
-                matches.append(entry)
-        # The Dock updates independently of the application's startup receipt.
-        # Require the same single item on consecutive observations.
-        if entries != ["waiting for Dock"] and len(matches) == expected and matches == previous:
-            return
-        previous = matches if entries != ["waiting for Dock"] else None
+        entries = read_dock_entries(dock, app, alias)
+        if entries != ["waiting for Dock"]:
+            fixture_matches, corvid_matches = partition_dock_matches(entries, app)
+            observed = (fixture_matches, corvid_matches)
+            # The Dock updates independently of the application's startup receipt.
+            # Require the same fixture and Corvid item counts on consecutive observations.
+            if (
+                len(fixture_matches) == expected
+                and len(corvid_matches) == baseline_corvid
+                and observed == previous
+            ):
+                return
+            previous = observed
+        else:
+            fixture_matches = []
+            corvid_matches = []
+            previous = None
         if time.monotonic() >= deadline:
             related = run(dock, "inspect", app, alias)
             raise AssertionError(
-                f"Expected {expected} Dock items for {app}, found {matches!r}; "
-                f"Dock entries: {entries!r}\n{related}"
+                f"Expected {expected} fixture Dock items and {baseline_corvid} pre-existing "
+                f"Corvid Dock items for {app}, found fixture={fixture_matches!r}, "
+                f"corvid={corvid_matches!r}; total Dock items={len(entries)}\n{related}"
             )
         time.sleep(0.25)
 
 
-def check_relaunch_entries(app, directory, dock, alias, tile):
+def measure_baseline_corvid_tiles(dock, app, alias):
+    app = app.resolve()
+    deadline = time.monotonic() + 10
+    while True:
+        entries = read_dock_entries(dock, app, alias)
+        if entries != ["waiting for Dock"]:
+            fixture_matches, corvid_matches = partition_dock_matches(entries, app)
+            if not fixture_matches:
+                return len(corvid_matches)
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"Expected 0 fixture Dock items for {app} before pinning; "
+                f"total Dock items={len(entries)}"
+            )
+        time.sleep(0.25)
+
+
+def check_relaunch_entries(app, directory, dock, alias, tile, *, baseline_corvid):
     entry = "Contents/Helpers/corvid-relaunch"
     print(f"Checking pinned Desktop relaunch through {entry}", flush=True)
     check_running_relaunch(app, directory, dock, alias, entry)
     run(dock, "resolve", app, alias, tile)
-    check_dock_tiles(app, dock, alias, expected=1)
+    check_dock_tiles(app, dock, alias, expected=1, baseline_corvid=baseline_corvid)
     print(f"PASS {entry} restored the pinned Desktop with one Dock item")
 
 
@@ -283,18 +273,20 @@ def check_pinned_relaunch(binary):
         alias = directory / "bookmark"
         dock = directory / "dock-test"
         run("swiftc", Path(__file__).with_name("macos_dock_fixture.swift"), "-o", dock)
-        check_dock_tiles(app, dock, alias, expected=0)
+        baseline_corvid = measure_baseline_corvid_tiles(dock, app, alias)
+        check_dock_tiles(app, dock, alias, expected=0, baseline_corvid=baseline_corvid)
         tile = run(dock, "pin", app, alias)
         try:
-            launch_dock_tile(dock, app, alias, tile)
+            launch_dock_tile(dock, app, alias, tile, baseline_corvid=baseline_corvid)
             check_running_relaunch(app, directory, dock, alias, "Contents/Helpers/corvid-relaunch",
                                    fail_first_open=True)
-            check_dock_tiles(app, dock, alias, expected=1)
+            check_dock_tiles(app, dock, alias, expected=1, baseline_corvid=baseline_corvid)
             print("PASS restored the original window after Launch Services rejected the first open")
             for attempt in range(1, 4):
                 print(f"Checking pinned Desktop relaunches ({attempt}/3)", flush=True)
                 iteration = directory / f"relaunch-{attempt}"
-                check_relaunch_entries(app, iteration, dock, alias, tile)
+                check_relaunch_entries(app, iteration, dock, alias, tile,
+                                       baseline_corvid=baseline_corvid)
         finally:
             run(dock, "remove", app, alias, tile)
 
@@ -364,15 +356,16 @@ def check(dmg, archive):
         try:
             old = run(app / CLI, "--version")
             original_inode = app.stat().st_ino
-            check_dock_tiles(app, dock, alias, expected=0)
+            baseline_corvid = measure_baseline_corvid_tiles(dock, app, alias)
+            check_dock_tiles(app, dock, alias, expected=0, baseline_corvid=baseline_corvid)
             tile = run(dock, "pin", app, alias)
-            launch_dock_tile(dock, app, alias, tile)
+            launch_dock_tile(dock, app, alias, tile, baseline_corvid=baseline_corvid)
             run(dock, "quit", app, alias, tile)
             new = update(app, release)
             assert app.stat().st_ino == original_inode, "Dock's original app directory was replaced"
             run("codesign", "--verify", "--deep", "--strict", app)
-            launch_dock_tile(dock, app, alias, tile)
-            check_relaunch_entries(app, directory, dock, alias, tile)
+            launch_dock_tile(dock, app, alias, tile, baseline_corvid=baseline_corvid)
+            check_relaunch_entries(app, directory, dock, alias, tile, baseline_corvid=baseline_corvid)
             assert f"corvid {new}" != old, "the test needs a newer version than the published DMG"
             print(f"PASS {old} -> corvid {new}; opened the original Dock tile {tile}")
             check_protected_bundle(protected, archive, directory)
