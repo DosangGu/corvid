@@ -752,6 +752,57 @@ pub fn draw_checkmark(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u32) 
     canvas.stroke_polyline(&pts, 1.7, rgb, 255);
 }
 
+/// Split orientation toggle icon: outer pane frame with a vertical divider and tiny swap hint.
+pub fn draw_split_flip_icon(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u32) {
+    let cx = (rect.x + rect.w / 2) as f32;
+    let cy = (rect.y + rect.h / 2) as f32;
+    let x = cx - 5.5;
+    let y = cy - 4.5;
+    canvas.stroke_rounded_rect(x as i32, y as i32, 11, 9, 1.8, 1.3, rgb, 255);
+    canvas.stroke_polyline(&[(cx, y + 0.5), (cx, y + 8.5)], 1.2, rgb, 255);
+    canvas.stroke_polyline(&[(x + 2.0, cy), (cx - 1.5, cy)], 1.1, rgb, 150);
+}
+
+/// Pane swap icon: opposing horizontal arrows.
+pub fn draw_swap_icon(canvas: &mut OffscreenCanvas<'_>, rect: UiRect, rgb: u32) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    // Top arrow pointing right
+    canvas.stroke_polyline(
+        &[(cx - 4.5, cy - 2.2), (cx + 4.2, cy - 2.2)],
+        1.35,
+        rgb,
+        255,
+    );
+    canvas.stroke_polyline(
+        &[
+            (cx + 2.1, cy - 4.2),
+            (cx + 4.3, cy - 2.2),
+            (cx + 2.1, cy - 0.3),
+        ],
+        1.3,
+        rgb,
+        255,
+    );
+    // Bottom arrow pointing left
+    canvas.stroke_polyline(
+        &[(cx + 4.5, cy + 2.3), (cx - 4.2, cy + 2.3)],
+        1.35,
+        rgb,
+        255,
+    );
+    canvas.stroke_polyline(
+        &[
+            (cx - 2.1, cy + 0.3),
+            (cx - 4.3, cy + 2.3),
+            (cx - 2.1, cy + 4.3),
+        ],
+        1.3,
+        rgb,
+        255,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_scrollbar(
     canvas: &mut OffscreenCanvas<'_>,

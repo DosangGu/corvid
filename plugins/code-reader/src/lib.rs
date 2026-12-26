@@ -16,7 +16,7 @@ use corvid_code_guide::protocol::{
 use corvid_plugin_sdk::{
     FILE_VIEWER_VIEW_KIND, FileViewerState, HostClient, HostEvent, HostEventReceiver,
     OpenPluginPaneRequest, PaneAttachInfo, PaneHostEvent, PaneOpenTarget, PaneSurface,
-    PluginPermission,
+    PaneTabArrangeAction, PluginPermission,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -59,6 +59,7 @@ pub struct CodeReaderApp {
     grammars: GrammarPackRegistry,
     mounted: HashMap<Uuid, MountedPane>,
     subscribed_guide_hosts: BTreeSet<Option<Uuid>>,
+    subscribed_agents_local: bool,
 }
 
 impl CodeReaderApp {
@@ -74,6 +75,7 @@ impl CodeReaderApp {
             grammars,
             mounted: HashMap::new(),
             subscribed_guide_hosts: BTreeSet::new(),
+            subscribed_agents_local: false,
         }
     }
 
@@ -113,6 +115,11 @@ impl CodeReaderApp {
             }
             HostEvent::ServiceEvent(ev) if ev.service_id == CODE_GUIDE_SERVICE_ID => {
                 self.handle_guide_event(ev.host_id, &ev.topic, &ev.payload_json);
+            }
+            HostEvent::ServiceEvent(ev)
+                if ev.service_id == "ai.agents.v1" && ev.topic == "agents.updated" =>
+            {
+                self.handle_agents_updated(&ev.payload_json);
             }
             HostEvent::ServiceProviderChanged {
                 service_id,
@@ -159,6 +166,55 @@ impl CodeReaderApp {
         if res.is_ok() {
             self.subscribed_guide_hosts.insert(host_id);
         }
+        if !self.subscribed_agents_local
+            && self
+                .client
+                .subscribe_service("ai.agents.v1", &["agents.updated"])
+                .is_ok()
+        {
+            self.subscribed_agents_local = true;
+        }
+    }
+
+    fn handle_agents_updated(&mut self, payload: &[u8]) {
+        #[derive(Deserialize)]
+        struct AgentsSnapshot {
+            #[serde(default)]
+            agents: Vec<AgentRow>,
+        }
+        #[derive(Deserialize)]
+        struct AgentRow {
+            tab_id: Uuid,
+            provider_id: String,
+            #[serde(default)]
+            session_title: Option<String>,
+        }
+        let Ok(snapshot) = serde_json::from_slice::<AgentsSnapshot>(payload) else {
+            return;
+        };
+        for (&id, entry) in &mut self.mounted {
+            let MountedKind::CodeReader(model) = &mut entry.kind else {
+                continue;
+            };
+            let matched = snapshot
+                .agents
+                .iter()
+                .find(|a| {
+                    a.tab_id == model.tab_id
+                        && a.provider_id == model.starter_provider
+                        && a.session_title.is_some()
+                })
+                .or_else(|| {
+                    snapshot
+                        .agents
+                        .iter()
+                        .find(|a| a.tab_id == model.tab_id && a.session_title.is_some())
+                });
+            if let Some(agent) = matched {
+                model.paired_agent_title = agent.session_title.clone();
+                model.sync_tab_auto_title(id, &self.client);
+            }
+        }
     }
 
     fn handle_guide_event(&mut self, host_id: Option<Uuid>, topic: &str, payload: &[u8]) {
@@ -176,6 +232,7 @@ impl CodeReaderApp {
                         && session.workspace_id == model.workspace_id
                     {
                         model.apply_session(session, Some(&self.client));
+                        model.sync_tab_auto_title(id, &self.client);
                         entry.dirty = true;
                         to_present.push(id);
                     }
@@ -293,6 +350,7 @@ impl CodeReaderApp {
                                     }
                                     Err(err) => model.notice = Some(err),
                                 }
+                                model.sync_tab_auto_title(instance_id, &self.client);
                                 self.mark_dirty_and_present(instance_id);
                             }
                             ReaderAction::CopyStarterPrompt => {
@@ -324,6 +382,7 @@ impl CodeReaderApp {
                             }
                             ReaderAction::LoadPrChecks(num) => {
                                 model.load_pr_checks(&self.client, num);
+                                model.sync_tab_auto_title(instance_id, &self.client);
                                 self.mark_dirty_and_present(instance_id);
                             }
                             ReaderAction::LoadPrDiff(num) => {
@@ -336,6 +395,18 @@ impl CodeReaderApp {
                             }
                             ReaderAction::SyncContext => {
                                 model.sync_context(&self.client);
+                                self.mark_dirty_and_present(instance_id);
+                            }
+                            ReaderAction::FlipSplitAxis => {
+                                let _ = self
+                                    .client
+                                    .arrange_pane_tab(instance_id, PaneTabArrangeAction::FlipAxis);
+                                self.mark_dirty_and_present(instance_id);
+                            }
+                            ReaderAction::SwapPanes => {
+                                let _ = self
+                                    .client
+                                    .arrange_pane_tab(instance_id, PaneTabArrangeAction::SwapPanes);
                                 self.mark_dirty_and_present(instance_id);
                             }
                             ReaderAction::ToggleStepCompleted { step_id, completed } => {
@@ -385,6 +456,8 @@ impl CodeReaderApp {
                 info.height_px,
                 info.scale_factor,
             );
+            model.tab_id = info.tab_id;
+            model.pane_id = info.pane_id;
             if let Some(m) = mode {
                 model.mode = m;
             }

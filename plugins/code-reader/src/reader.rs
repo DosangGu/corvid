@@ -24,7 +24,7 @@ use crate::ui::{
     ButtonVariant, ReaderShellLayout, UiRect, compute_reader_shell, compute_starter_hero,
     draw_arrow_right, draw_badge_pill, draw_button, draw_checkmark, draw_chevron_down,
     draw_chevron_left, draw_chevron_right, draw_chevron_up, draw_close_x, draw_copy_icon,
-    draw_pr_icon, draw_scrollbar, draw_sparkle_icon,
+    draw_pr_icon, draw_scrollbar, draw_sparkle_icon, draw_split_flip_icon, draw_swap_icon,
 };
 use crate::viewer::{FileViewerModel, ViewerContent};
 
@@ -138,6 +138,8 @@ struct HitMap {
     banner_follow: Option<UiRect>,
     history_back: UiRect,
     history_fwd: UiRect,
+    layout_flip: UiRect,
+    layout_swap: UiRect,
     setup_toggle: UiRect,
     fold_toggle: UiRect,
     diff_toggle: UiRect,
@@ -171,12 +173,16 @@ pub enum ReaderAction {
     LoadPrDiff(u64),
     SubmitQuestion,
     SyncContext,
+    FlipSplitAxis,
+    SwapPanes,
     ToggleStepCompleted { step_id: String, completed: bool },
 }
 
 pub struct CodeReaderModel {
     pub host_id: Option<Uuid>,
     pub workspace_id: Uuid,
+    pub tab_id: Uuid,
+    pub pane_id: Uuid,
     pub mode: ReaderMode,
     pub session: Option<ReadingSession>,
     pub active_step_id: Option<String>,
@@ -188,6 +194,9 @@ pub struct CodeReaderModel {
     pub starter_instruction: String,
     pub starter_provider: String,
     pub available_agents: Vec<(String, String)>,
+    pub paired_agent_title: Option<String>,
+    pub last_tab_auto_title: Option<String>,
+    pub session_launched: bool,
     pub pr_picker_open: bool,
     pub pr_list: Vec<PullRequestSummary>,
     pub selected_pr: Option<u64>,
@@ -230,6 +239,8 @@ impl CodeReaderModel {
         Self {
             host_id,
             workspace_id,
+            tab_id: Uuid::nil(),
+            pane_id: Uuid::nil(),
             mode: ReaderMode::Starter,
             session: None,
             active_step_id: None,
@@ -241,6 +252,9 @@ impl CodeReaderModel {
             starter_instruction: String::new(),
             starter_provider: "claude".to_owned(),
             available_agents: default_agents(),
+            paired_agent_title: None,
+            last_tab_auto_title: None,
+            session_launched: false,
             pr_picker_open: false,
             pr_list: Vec::new(),
             selected_pr: None,
@@ -294,7 +308,91 @@ impl CodeReaderModel {
         }
     }
 
+    pub fn choose_launch_target(
+        width_px: u32,
+        height_px: u32,
+        scale_factor: f32,
+    ) -> PaneLaunchTarget {
+        let scale = scale_factor.max(1.0);
+        let logical_w = width_px as f32 / scale;
+        let logical_h = height_px as f32 / scale;
+        if logical_w >= 900.0 && logical_w >= logical_h * 1.15 {
+            // Wide viewport: [ AI CLI (left) | Code Reader (right) ]
+            PaneLaunchTarget::SplitHorizontalBefore
+        } else {
+            // Narrow/portrait viewport (A안): [ Code Reader (top) / AI CLI (bottom) ]
+            PaneLaunchTarget::SplitVertical
+        }
+    }
+
+    pub fn compute_tab_auto_title(&self) -> Option<String> {
+        if self.mode == ReaderMode::Starter && !self.session_launched && self.session.is_none() {
+            return None;
+        }
+        let raw = if let Some(num) = self.selected_pr {
+            let desc = self
+                .pr_list
+                .iter()
+                .find(|pr| pr.number == num)
+                .map(|pr| pr.title.trim())
+                .filter(|t| !t.is_empty());
+            match desc {
+                Some(title) => format!("Read: PR #{num} · {title}"),
+                None => format!("Read: PR #{num}"),
+            }
+        } else if let Some(title) = self
+            .paired_agent_title
+            .as_deref()
+            .filter(|t| is_meaningful_session_title(t))
+        {
+            format!("Read: {}", title.trim())
+        } else if let Some(title) = self
+            .session
+            .as_ref()
+            .map(|s| s.title.trim())
+            .filter(|t| !t.is_empty())
+        {
+            format!("Read: {title}")
+        } else if let Some(snippet) = self
+            .starter_instruction
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+        {
+            format!("Read: {snippet}")
+        } else {
+            let agent = self
+                .available_agents
+                .iter()
+                .find(|(id, _)| id == &self.starter_provider)
+                .map(|(_, name)| name.as_str())
+                .unwrap_or("Claude");
+            format!("Read: {agent}")
+        };
+        let cleaned = sanitize_tab_title(&raw);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(truncate_chars_with_ellipsis(trimmed, 42))
+    }
+
+    pub fn sync_tab_auto_title(&mut self, instance_id: Uuid, host: &HostClient) {
+        let next = self.compute_tab_auto_title();
+        if next == self.last_tab_auto_title {
+            return;
+        }
+        if let Some(title) = next.clone()
+            && host
+                .set_pane_tab_auto_title(instance_id, Some(title))
+                .is_ok()
+        {
+            self.last_tab_auto_title = next;
+        }
+    }
+
     pub fn transition_after_launch(&mut self, host: &HostClient) {
+        self.session_launched = true;
         self.pr_picker_open = false;
         self.steps_drawer_open = false;
         self.questions_drawer_open = false;
@@ -606,14 +704,16 @@ impl CodeReaderModel {
             )
             .map_err(|e| format!("ai.agents.v1 unavailable: {e}"))?;
 
+        let target = Self::choose_launch_target(self.width_px, self.height_px, self.scale_factor);
         host.launch_pane(PaneLaunchRequest {
             label: spec.display_name,
             argv: spec.argv,
-            target: PaneLaunchTarget::SplitHorizontalBefore,
+            target,
             host_id: self.host_id,
             workspace_id: Some(self.workspace_id),
         })
         .map_err(|e| format!("failed to launch agent pane: {e}"))?;
+        self.session_launched = true;
 
         if spec.prompt_passed_via_argv {
             self.notice = Some("Launched paired agent".to_owned());
@@ -1013,6 +1113,12 @@ impl CodeReaderModel {
         if self.hits.history_fwd.contains(x, y) {
             self.history_forward(host);
             return ReaderAction::SyncContext;
+        }
+        if self.hits.layout_flip.contains(x, y) {
+            return ReaderAction::FlipSplitAxis;
+        }
+        if self.hits.layout_swap.contains(x, y) {
+            return ReaderAction::SwapPanes;
         }
         if self.hits.questions_toggle.contains(x, y) {
             let next = !self.questions_drawer_open && self.mode != ReaderMode::Questions;
@@ -2243,8 +2349,8 @@ impl CodeReaderModel {
         );
         canvas.draw_hline(top_bar.x, top_bar.y + top_bar.h - 1, top_bar.w, border, 255);
 
-        // Leave breathing room on the right for Desktop's floating hover close (`×`) button.
-        let mut rx = top_bar.x + top_bar.w - 34;
+        // Leave breathing room on the right for Desktop's floating hover drag handle (`⋮⋮`) and close (`×`) button.
+        let mut rx = top_bar.x + top_bar.w - 54;
         let btn_y = top_bar.y + 10;
         let btn_h = 24;
 
@@ -2317,7 +2423,17 @@ impl CodeReaderModel {
             );
             self.hits.history_back = back_r;
             self.hits.history_fwd = fwd_r;
-            rx = back_r.x - 6;
+            rx = back_r.x - 4;
+        }
+
+        if top_bar.w >= 560 && rx > 280 {
+            let swap_r = UiRect::new(rx - 22, btn_y, 22, btn_h);
+            let flip_r = UiRect::new(swap_r.x - 24, btn_y, 22, btn_h);
+            draw_split_flip_icon(canvas, flip_r, muted);
+            draw_swap_icon(canvas, swap_r, muted);
+            self.hits.layout_flip = flip_r;
+            self.hits.layout_swap = swap_r;
+            rx = flip_r.x - 6;
         }
 
         let follow_label = if self.following_agent {
@@ -3652,6 +3768,53 @@ pub fn call_guide_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     }
 }
 
+fn is_meaningful_session_title(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "claude"
+            | "claude code"
+            | "codex"
+            | "agy"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "shell"
+            | "pane 1"
+            | "code reader"
+    )
+}
+
+fn sanitize_tab_title(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    *ch,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
+}
+
+fn truncate_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3936,5 +4099,119 @@ mod tests {
             opts_diff.status_summary.as_deref(),
             Some("Code Reader · Diff PR #1085 [PASS]")
         );
+    }
+
+    #[test]
+    fn choose_launch_target_selects_horizontal_for_wide_and_vertical_after_for_narrow() {
+        assert_eq!(
+            CodeReaderModel::choose_launch_target(1280, 800, 1.0),
+            PaneLaunchTarget::SplitHorizontalBefore
+        );
+        assert_eq!(
+            CodeReaderModel::choose_launch_target(2560, 1600, 2.0),
+            PaneLaunchTarget::SplitHorizontalBefore
+        );
+        // Narrow half-screen or portrait monitor -> A안: Code top, AI CLI bottom.
+        assert_eq!(
+            CodeReaderModel::choose_launch_target(720, 900, 1.0),
+            PaneLaunchTarget::SplitVertical
+        );
+        assert_eq!(
+            CodeReaderModel::choose_launch_target(1000, 950, 1.0),
+            PaneLaunchTarget::SplitVertical
+        );
+    }
+
+    #[test]
+    fn compute_tab_auto_title_covers_pr_ai_session_walkthrough_prompt_and_agent_fallbacks() {
+        let ws = Uuid::new_v4();
+        let mut model = CodeReaderModel::new(None, ws, test_theme(), 1280, 800, 1.0);
+        // Before launch in Starter mode -> None.
+        assert_eq!(model.compute_tab_auto_title(), None);
+
+        // Launched with no title, no prompt -> agent display name fallback.
+        model.session_launched = true;
+        assert_eq!(
+            model.compute_tab_auto_title().as_deref(),
+            Some("Read: Claude Code")
+        );
+
+        // Prompt snippet overrides agent name.
+        model.starter_instruction = "Trace resume token validation flow\nSecond line".into();
+        assert_eq!(
+            model.compute_tab_auto_title().as_deref(),
+            Some("Read: Trace resume token validation flow")
+        );
+
+        // Walkthrough title overrides prompt snippet.
+        model.session = Some(ReadingSession {
+            session_id: Uuid::new_v4(),
+            workspace_id: ws,
+            title: "SessionStore Tour".into(),
+            scope: ReadingScope::Topic {
+                query: "session".into(),
+            },
+            summary: None,
+            steps: Vec::new(),
+            questions: Vec::new(),
+            spotlight: None,
+            updated_unix_ms: 0,
+        });
+        assert_eq!(
+            model.compute_tab_auto_title().as_deref(),
+            Some("Read: SessionStore Tour")
+        );
+
+        // Generic AI CLI title is ignored; meaningful AI session title wins over walkthrough.
+        model.paired_agent_title = Some("claude".into());
+        assert_eq!(
+            model.compute_tab_auto_title().as_deref(),
+            Some("Read: SessionStore Tour")
+        );
+        model.paired_agent_title = Some("Auth refactor session".into());
+        assert_eq!(
+            model.compute_tab_auto_title().as_deref(),
+            Some("Read: Auth refactor session")
+        );
+
+        // PR mode wins and includes short description truncated safely on char boundary.
+        model.selected_pr = Some(1094);
+        model.pr_list = vec![PullRequestSummary {
+            number: 1094,
+            title: "Guided Code Reader with Hero Composer and layout polish".into(),
+            author: "octocat".into(),
+            head_ref: "feature/guided-code-reader".into(),
+            base_ref: "main".into(),
+            state: "OPEN".into(),
+            is_draft: false,
+            ci_status: CiRollupStatus::Pass,
+        }];
+        let pr_title = model.compute_tab_auto_title().expect("PR title");
+        assert!(pr_title.starts_with("Read: PR #1094 · "));
+        assert!(pr_title.chars().count() <= 42);
+    }
+
+    #[test]
+    fn companion_header_layout_flip_and_swap_buttons_trigger_actions() {
+        let ws = Uuid::new_v4();
+        let mut model = CodeReaderModel::new(None, ws, test_theme(), 900, 600, 1.0);
+        model.mode = ReaderMode::Walkthrough;
+        let mut text = TextRenderer::new();
+        let grammars = GrammarPackRegistry::default();
+        let mut buf = vec![0u8; 900 * 600 * 4];
+        model.render(&mut buf, 900 * 4, &mut text, &grammars);
+
+        let flip = model.hits.layout_flip;
+        let swap = model.hits.layout_swap;
+        assert!(flip.w > 0 && flip.h > 0);
+        assert!(swap.w > 0 && swap.h > 0);
+        assert!(matches!(
+            model.handle_click(flip.x as f32 + 4.0, flip.y as f32 + 4.0, None),
+            ReaderAction::FlipSplitAxis
+        ));
+        assert!(matches!(
+            model.handle_click(swap.x as f32 + 4.0, swap.y as f32 + 4.0, None),
+            ReaderAction::SwapPanes
+        ));
     }
 }
