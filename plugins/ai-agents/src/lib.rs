@@ -27,6 +27,15 @@ struct ResolveResumeSpecRequest {
     session_id: String,
 }
 
+#[derive(Deserialize)]
+struct ResolveGuidedLaunchSpecRequest {
+    provider_id: String,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    mcp_config_path: Option<String>,
+}
+
 #[derive(Default, Deserialize)]
 struct ListSavedSessionsRequest {
     #[serde(default)]
@@ -345,6 +354,60 @@ fn handle_service_call(
                     Ok(())
                 }
             },
+            "resolve_guided_launch_spec" => {
+                match serde_json::from_slice::<ResolveGuidedLaunchSpecRequest>(&call.payload_json) {
+                    Ok(req) => {
+                        let valid_prompt = req.prompt.as_deref().is_none_or(|p| {
+                            p.len() <= 8 * 1024
+                                && !p
+                                    .chars()
+                                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+                        });
+                        let valid_mcp = req.mcp_config_path.as_deref().is_none_or(|p| {
+                            !p.is_empty() && p.len() <= 512 && !p.chars().any(char::is_control)
+                        });
+                        if !valid_prompt || !valid_mcp {
+                            client.respond_service_error(
+                                &call.call_id,
+                                "InvalidArgument",
+                                "invalid guided launch prompt or mcp_config_path",
+                            )?;
+                            return Ok(());
+                        }
+                        let Some(provider_id) = ProviderId::parse(&req.provider_id) else {
+                            client.respond_service_error(
+                                &call.call_id,
+                                "InvalidArgument",
+                                "invalid provider_id",
+                            )?;
+                            return Ok(());
+                        };
+                        match catalog.resolve_guided_launch_spec(
+                            &provider_id,
+                            req.prompt.as_deref(),
+                            req.mcp_config_path.as_deref(),
+                        ) {
+                            Some(spec) => respond_json(client, &call.call_id, &spec),
+                            None => {
+                                client.respond_service_error(
+                                    &call.call_id,
+                                    "NotFound",
+                                    "launchable provider not found",
+                                )?;
+                                Ok(())
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        client.respond_service_error(
+                            &call.call_id,
+                            "InvalidArgument",
+                            &format!("invalid request payload: {err}"),
+                        )?;
+                        Ok(())
+                    }
+                }
+            }
             other => {
                 client.respond_service_error(
                     &call.call_id,

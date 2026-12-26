@@ -745,7 +745,7 @@ pub(crate) mod tests {
         );
         assert!(write("dup-subdir.json", &dup).is_err());
 
-        for folder in ["agent-deck", "ai-agents", "code-reader"] {
+        for folder in ["agent-deck", "ai-agents", "code-guide", "code-reader"] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../plugins/{folder}/plugin.json"));
             if path.is_file() {

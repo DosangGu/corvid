@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+corvid-code-guide.workspace = true
 corvid-plugin-sdk.workspace = true
 cosmic-text.workspace = true
 serde = { workspace = true, features = ["derive"] }

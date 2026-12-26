@@ -648,6 +648,18 @@ mod tests {
                 plan.ordered_plugin_ids
                     .contains(&"corvid.code-reader".to_owned())
             );
+            if let Some(guide_pos) = plan
+                .ordered_plugin_ids
+                .iter()
+                .position(|id| id == "corvid.code-guide")
+            {
+                let reader_pos = plan
+                    .ordered_plugin_ids
+                    .iter()
+                    .position(|id| id == "corvid.code-reader")
+                    .unwrap();
+                assert!(guide_pos < reader_pos);
+            }
             let (viewer, pane) = registry
                 .file_viewer_pane()
                 .expect("corvid.code-reader should register file_viewer_pane");

@@ -1310,6 +1310,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "corvid-code-guide"
+version = "0.23.3"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "clap",
+ "compio",
+ "corvid-async",
+ "corvid-client",
+ "corvid-extension-host",
+ "corvid-plugin-sdk",
+ "corvid-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "corvid-code-reader"
 version = "0.23.3"
 dependencies = [
@@ -1317,6 +1337,7 @@ dependencies = [
  "async-channel",
  "clap",
  "compio",
+ "corvid-code-guide",
  "corvid-extension-host",
  "corvid-plugin-sdk",
  "corvid-protocol",
