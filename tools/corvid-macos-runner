@@ -8,6 +8,9 @@ STATE_FILE="$RUNNER_DIR/.session.state"
 RUNNER_LABEL="${CORVID_RUNNER_LABEL:-corvid-macos-ondemand}"
 RUNNER_NAME="${CORVID_RUNNER_NAME:-corvid-macos-ondemand-$(hostname -s)}"
 DEFAULT_TTL="${CORVID_RUNNER_DEFAULT_TTL:-60m}"
+DEFAULT_IDLE_TIMEOUT="${CORVID_RUNNER_DEFAULT_IDLE_TIMEOUT:-0}"
+POLL_INTERVAL="${CORVID_RUNNER_POLL_INTERVAL:-2}"
+SKIP_PREREQS="${CORVID_RUNNER_SKIP_PREREQS:-0}"
 CAFFEINATE_BIN="${CORVID_CAFFEINATE_BIN:-caffeinate}"
 
 cleaned=0
@@ -24,6 +27,14 @@ state_started_at=""
 state_deadline=""
 state_caffeinate="0"
 state_caffeinate_pid=""
+state_idle_timeout="0"
+state_idle_since=""
+
+session_deadline=0
+session_idle_timeout=0
+session_idle_since=0
+drained_logged=0
+draining_reason=""
 
 log() {
   printf '[corvid-macos-runner] %s\n' "$*"
@@ -106,7 +117,7 @@ format_duration() {
 
 format_local_time() {
   local epoch="$1"
-  date -r "$epoch" '+%Y-%m-%d %H:%M:%S'
+  date -r "$epoch" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date -d "@$epoch" '+%Y-%m-%d %H:%M:%S'
 }
 
 write_state() {
@@ -115,6 +126,8 @@ write_state() {
   local deadline="$3"
   local caffeinate="${4:-0}"
   local caff_pid="${5:-}"
+  local idle_timeout="${6:-0}"
+  local idle_since="${7:-$started_at}"
   mkdir -p "$RUNNER_DIR"
   local tmp_file
   tmp_file="$(mktemp "$RUNNER_DIR/.session.state.XXXXXX")"
@@ -124,6 +137,8 @@ write_state() {
     printf 'DEADLINE=%s\n' "$deadline"
     printf 'CAFFEINATE=%s\n' "$caffeinate"
     printf 'CAFFEINATE_PID=%s\n' "$caff_pid"
+    printf 'IDLE_TIMEOUT=%s\n' "$idle_timeout"
+    printf 'IDLE_SINCE=%s\n' "$idle_since"
   } > "$tmp_file"
   mv -f "$tmp_file" "$STATE_FILE"
 }
@@ -134,6 +149,8 @@ read_state() {
   state_deadline=""
   state_caffeinate="0"
   state_caffeinate_pid=""
+  state_idle_timeout="0"
+  state_idle_since=""
   if [[ ! -f "$STATE_FILE" ]]; then
     return 1
   fi
@@ -145,6 +162,8 @@ read_state() {
       DEADLINE) state_deadline="$v" ;;
       CAFFEINATE) state_caffeinate="$v" ;;
       CAFFEINATE_PID) state_caffeinate_pid="$v" ;;
+      IDLE_TIMEOUT) state_idle_timeout="$v" ;;
+      IDLE_SINCE) state_idle_since="$v" ;;
     esac
   done < "$STATE_FILE"
 
@@ -154,7 +173,27 @@ read_state() {
   if [[ "$state_caffeinate" != "1" ]]; then
     state_caffeinate="0"
   fi
+  if [[ ! "$state_idle_timeout" =~ ^[0-9]+$ ]]; then
+    state_idle_timeout="0"
+  fi
+  if [[ ! "$state_idle_since" =~ ^[0-9]+$ ]]; then
+    state_idle_since="$state_started_at"
+  fi
   return 0
+}
+
+persist_idle_since() {
+  local new_idle_since="$1"
+  if read_state; then
+    local merged_idle_since="$new_idle_since"
+    if (( state_idle_since > merged_idle_since )); then
+      merged_idle_since="$state_idle_since"
+    fi
+    session_idle_since="$merged_idle_since"
+    write_state "$state_pid" "$state_started_at" "$state_deadline" "$state_caffeinate" "$state_caffeinate_pid" "$state_idle_timeout" "$merged_idle_since"
+  else
+    session_idle_since="$new_idle_since"
+  fi
 }
 
 is_pid_alive() {
@@ -227,6 +266,8 @@ sync_caffeinate() {
   local desired="$1"
   local started_at="$2"
   local deadline="$3"
+  local idle_timeout="${4:-0}"
+  local idle_since="${5:-$started_at}"
 
   caffeinate_enabled="$desired"
   if (( caffeinate_enabled )); then
@@ -236,7 +277,7 @@ sync_caffeinate() {
     terminate_caffeinate_process
   fi
 
-  write_state "$$" "$started_at" "$deadline" "$caffeinate_enabled" "$caffeinate_pid"
+  write_state "$$" "$started_at" "$deadline" "$caffeinate_enabled" "$caffeinate_pid" "$idle_timeout" "$idle_since"
 }
 
 on_usr1() {
@@ -373,13 +414,27 @@ print_session_status() {
 
   log "Active session: PID $state_pid ($busy_label), elapsed $(format_duration "$elapsed")"
   if [[ "$state_deadline" == "0" ]]; then
-    log "Time limit: none (--no-limit)"
+    log "Max time limit: none"
   else
     local remaining=$((state_deadline - now))
     if (( remaining > 0 )); then
-      log "Deadline: $(format_local_time "$state_deadline") (remaining $(format_duration "$remaining"))"
+      log "Max deadline: $(format_local_time "$state_deadline") (remaining $(format_duration "$remaining"))"
     else
-      log "Deadline: $(format_local_time "$state_deadline") (expired — draining or shutting down)"
+      log "Max deadline: $(format_local_time "$state_deadline") (expired — draining or shutting down)"
+    fi
+  fi
+  if [[ "$state_idle_timeout" == "0" ]]; then
+    log "Idle timeout: none"
+  elif is_runner_busy; then
+    log "Idle timeout: $(format_duration "$state_idle_timeout") (paused while job is running)"
+  else
+    local idle_elapsed=$((now - state_idle_since))
+    local idle_deadline=$((state_idle_since + state_idle_timeout))
+    local idle_remaining=$((idle_deadline - now))
+    if (( idle_remaining > 0 )); then
+      log "Idle timeout: $(format_duration "$state_idle_timeout"), idle $(format_duration "$idle_elapsed") (deadline $(format_local_time "$idle_deadline"), remaining $(format_duration "$idle_remaining"))"
+    else
+      log "Idle timeout: $(format_duration "$state_idle_timeout"), idle $(format_duration "$idle_elapsed") (deadline $(format_local_time "$idle_deadline"), expired — draining or shutting down)"
     fi
   fi
   print_caffeinate_state
@@ -476,7 +531,7 @@ cmd_extend() {
 
   require_active_session
   if [[ "$state_deadline" == "0" ]]; then
-    err "Active session (PID $state_pid) has no time limit. Use 'set-ttl <duration>' to set one."
+    err "Active session (PID $state_pid) has no max time limit. Use 'set-ttl <duration>' (or 'set-idle <duration>') to set one."
     exit 1
   fi
 
@@ -491,7 +546,7 @@ cmd_extend() {
   remaining=$((new_deadline - now))
   target_caffeinate="${caffeinate_override:-$state_caffeinate}"
 
-  write_state "$state_pid" "$state_started_at" "$new_deadline" "$target_caffeinate" "$state_caffeinate_pid"
+  write_state "$state_pid" "$state_started_at" "$new_deadline" "$target_caffeinate" "$state_caffeinate_pid" "$state_idle_timeout" "$now"
   kill -USR1 "$state_pid" 2>/dev/null || true
   log "Extended session PID $state_pid by $(format_duration "$delta")."
   log "New deadline: $(format_local_time "$new_deadline") (remaining $(format_duration "$remaining"))."
@@ -516,7 +571,7 @@ cmd_shorten() {
 
   require_active_session
   if [[ "$state_deadline" == "0" ]]; then
-    err "Active session (PID $state_pid) has no time limit. Use 'set-ttl <duration>' to set one."
+    err "Active session (PID $state_pid) has no max time limit. Use 'set-ttl <duration>' (or 'set-idle <duration>') to set one."
     exit 1
   fi
 
@@ -528,7 +583,7 @@ cmd_shorten() {
   fi
   remaining=$((new_deadline - now))
 
-  write_state "$state_pid" "$state_started_at" "$new_deadline" "$state_caffeinate" "$state_caffeinate_pid"
+  write_state "$state_pid" "$state_started_at" "$new_deadline" "$state_caffeinate" "$state_caffeinate_pid" "$state_idle_timeout" "$state_idle_since"
   kill -USR1 "$state_pid" 2>/dev/null || true
   log "Shortened session PID $state_pid by $(format_duration "$delta")."
   if (( remaining > 0 )); then
@@ -585,20 +640,50 @@ cmd_set_ttl() {
   target_caffeinate="${caffeinate_override:-$state_caffeinate}"
   if (( ttl_secs == 0 )); then
     new_deadline=0
-    write_state "$state_pid" "$state_started_at" "$new_deadline" "$target_caffeinate" "$state_caffeinate_pid"
+    write_state "$state_pid" "$state_started_at" "$new_deadline" "$target_caffeinate" "$state_caffeinate_pid" "$state_idle_timeout" "$now"
     kill -USR1 "$state_pid" 2>/dev/null || true
-    log "Removed time limit for session PID $state_pid (--no-limit)."
+    log "Removed max time limit for session PID $state_pid."
   else
     new_deadline=$((now + ttl_secs))
-    write_state "$state_pid" "$state_started_at" "$new_deadline" "$target_caffeinate" "$state_caffeinate_pid"
+    write_state "$state_pid" "$state_started_at" "$new_deadline" "$target_caffeinate" "$state_caffeinate_pid" "$state_idle_timeout" "$now"
     kill -USR1 "$state_pid" 2>/dev/null || true
-    log "Updated time limit for session PID $state_pid to $(format_duration "$ttl_secs") from now."
+    log "Updated max time limit for session PID $state_pid to $(format_duration "$ttl_secs") from now."
     log "New deadline: $(format_local_time "$new_deadline") (remaining $(format_duration "$ttl_secs"))."
   fi
   if [[ "$target_caffeinate" == "1" ]]; then
     log "Caffeinate: enabled."
   else
     log "Caffeinate: off."
+  fi
+}
+
+cmd_set_idle() {
+  if [[ $# -ne 1 ]]; then
+    echo "Usage: corvid-macos-runner set-idle <duration|0>" >&2
+    exit 2
+  fi
+
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+  esac
+
+  local idle_secs
+  idle_secs="$(parse_duration_seconds "$1")"
+
+  require_active_session
+  local now idle_deadline
+  now="$(date +%s)"
+  write_state "$state_pid" "$state_started_at" "$state_deadline" "$state_caffeinate" "$state_caffeinate_pid" "$idle_secs" "$now"
+  kill -USR1 "$state_pid" 2>/dev/null || true
+  if (( idle_secs == 0 )); then
+    log "Disabled idle timeout for session PID $state_pid."
+  else
+    idle_deadline=$((now + idle_secs))
+    log "Updated idle timeout for session PID $state_pid to $(format_duration "$idle_secs") from now."
+    log "New idle deadline: $(format_local_time "$idle_deadline") (remaining $(format_duration "$idle_secs"))."
   fi
 }
 
@@ -611,12 +696,12 @@ cmd_caffeinate() {
   require_active_session
   case "$1" in
     on)
-      write_state "$state_pid" "$state_started_at" "$state_deadline" "1" "$state_caffeinate_pid"
+      write_state "$state_pid" "$state_started_at" "$state_deadline" "1" "$state_caffeinate_pid" "$state_idle_timeout" "$state_idle_since"
       kill -USR1 "$state_pid" 2>/dev/null || true
       log "Requested caffeinate ON for session PID $state_pid."
       ;;
     off)
-      write_state "$state_pid" "$state_started_at" "$state_deadline" "0" "$state_caffeinate_pid"
+      write_state "$state_pid" "$state_started_at" "$state_deadline" "0" "$state_caffeinate_pid" "$state_idle_timeout" "$state_idle_since"
       kill -USR1 "$state_pid" 2>/dev/null || true
       log "Requested caffeinate OFF for session PID $state_pid."
       ;;
@@ -663,61 +748,95 @@ cmd_stop() {
   else
     local now
     now="$(date +%s)"
-    write_state "$state_pid" "$state_started_at" "$now" "$state_caffeinate" "$state_caffeinate_pid"
+    write_state "$state_pid" "$state_started_at" "$now" "$state_caffeinate" "$state_caffeinate_pid" "$state_idle_timeout" "$state_idle_since"
     kill -USR1 "$state_pid" 2>/dev/null || true
     log "Requested graceful drain for session PID $state_pid (disabling routing; waiting for any active job to finish)."
   fi
 }
 
+# Must be called directly (never in a command substitution subshell) so stdout
+# logs are emitted and global session/caffeinate variables persist.
 apply_live_session_update() {
   local started_at="$1"
-  local current_deadline="$2"
-  local notify_changes="${3:-0}"
+  local notify_changes="${2:-0}"
 
   if ! read_state; then
-    printf '%s\n' "$current_deadline"
     return 0
   fi
 
-  local next_deadline="$state_deadline"
+  local prev_deadline="$session_deadline"
+  local prev_idle_timeout="$session_idle_timeout"
+  local prev_idle_since="$session_idle_since"
   local next_caffeinate="$state_caffeinate"
+
+  session_deadline="$state_deadline"
+  session_idle_timeout="$state_idle_timeout"
+  if (( state_idle_since > session_idle_since )); then
+    session_idle_since="$state_idle_since"
+  fi
+
+  local now
+  now="$(date +%s)"
+
   if (( notify_changes )); then
-    local now
-    now="$(date +%s)"
-    if (( next_deadline == 0 )); then
-      log "Deadline updated: no time limit (--no-limit)."
-      drained_logged=0
-      if (( ! enabled )); then
-        log "Re-enabling $VAR_NAME=true on $REPO..."
-        set_repo_var "true"
-        enabled=1
+    if [[ "$session_deadline" != "$prev_deadline" ]]; then
+      if (( session_deadline == 0 )); then
+        log "Max deadline updated: none."
+      elif (( session_deadline > now )); then
+        log "Max deadline updated: $(format_local_time "$session_deadline") (remaining $(format_duration "$((session_deadline - now))"))."
+      else
+        log "Max deadline updated: $(format_local_time "$session_deadline") (expired)."
       fi
-    elif (( next_deadline > now )); then
-      log "Deadline updated: $(format_local_time "$next_deadline") (remaining $(format_duration "$((next_deadline - now))"))."
-      drained_logged=0
-      if (( ! enabled )); then
-        log "Re-enabling $VAR_NAME=true on $REPO..."
-        set_repo_var "true"
-        enabled=1
+    fi
+
+    if [[ "$session_idle_timeout" != "$prev_idle_timeout" || "$session_idle_since" != "$prev_idle_since" ]]; then
+      if (( session_idle_timeout == 0 )); then
+        if [[ "$session_idle_timeout" != "$prev_idle_timeout" ]]; then
+          log "Idle timeout updated: none."
+        fi
+      else
+        local idle_deadline=$((session_idle_since + session_idle_timeout))
+        if (( idle_deadline > now )); then
+          log "Idle timeout updated: $(format_duration "$session_idle_timeout") (deadline $(format_local_time "$idle_deadline"), remaining $(format_duration "$((idle_deadline - now))"))."
+        else
+          log "Idle timeout updated: $(format_duration "$session_idle_timeout") (deadline $(format_local_time "$idle_deadline"), expired)."
+        fi
       fi
-    else
-      log "Deadline updated: $(format_local_time "$next_deadline") (expired)."
     fi
   fi
 
-  sync_caffeinate "$next_caffeinate" "$started_at" "$next_deadline"
-  printf '%s\n' "$next_deadline"
+  local ttl_expired=0
+  local idle_expired=0
+  if (( session_deadline > 0 && now >= session_deadline )); then
+    ttl_expired=1
+  fi
+  if (( session_idle_timeout > 0 && now >= session_idle_since + session_idle_timeout )); then
+    idle_expired=1
+  fi
+
+  if (( ! ttl_expired && ! idle_expired )); then
+    draining_reason=""
+    drained_logged=0
+    if (( ! enabled )); then
+      log "Re-enabling $VAR_NAME=true on $REPO..."
+      set_repo_var "true"
+      enabled=1
+    fi
+  fi
+
+  sync_caffeinate "$next_caffeinate" "$started_at" "$session_deadline" "$session_idle_timeout" "$session_idle_since"
 }
 
 cmd_start() {
   local max_jobs=0
   local ttl_spec="$DEFAULT_TTL"
+  local idle_timeout_spec="$DEFAULT_IDLE_TIMEOUT"
   local caffeinate_opt=1
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --jobs)
         if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
-          echo "Usage: corvid-macos-runner [start] [--ttl <duration>|--no-limit] [--caffeinate|--no-caffeinate] [--jobs N]" >&2
+          echo "Usage: corvid-macos-runner [start] [--ttl <duration>] [--idle-timeout <duration>|--no-idle-timeout] [--no-limit] [--caffeinate|--no-caffeinate] [--jobs N]" >&2
           exit 2
         fi
         max_jobs="$2"
@@ -725,14 +844,27 @@ cmd_start() {
         ;;
       --ttl|--duration)
         if [[ $# -lt 2 ]]; then
-          echo "Usage: corvid-macos-runner [start] [--ttl <duration>|--no-limit] [--caffeinate|--no-caffeinate] [--jobs N]" >&2
+          echo "Usage: corvid-macos-runner [start] [--ttl <duration>] [--idle-timeout <duration>|--no-idle-timeout] [--no-limit] [--caffeinate|--no-caffeinate] [--jobs N]" >&2
           exit 2
         fi
         ttl_spec="$2"
         shift 2
         ;;
+      --idle-timeout|--idle)
+        if [[ $# -lt 2 ]]; then
+          echo "Usage: corvid-macos-runner [start] [--ttl <duration>] [--idle-timeout <duration>|--no-idle-timeout] [--no-limit] [--caffeinate|--no-caffeinate] [--jobs N]" >&2
+          exit 2
+        fi
+        idle_timeout_spec="$2"
+        shift 2
+        ;;
+      --no-idle-timeout)
+        idle_timeout_spec="0"
+        shift
+        ;;
       --no-limit)
         ttl_spec="0"
+        idle_timeout_spec="0"
         shift
         ;;
       --caffeinate)
@@ -755,45 +887,57 @@ cmd_start() {
     esac
   done
 
-  local ttl_secs
+  local ttl_secs idle_secs
   ttl_secs="$(parse_duration_seconds "$ttl_spec")"
+  idle_secs="$(parse_duration_seconds "$idle_timeout_spec")"
 
   if read_state && is_pid_alive "$state_pid"; then
     err "Another corvid-macos-runner session is already active (PID $state_pid)."
-    err "Use 'corvid-macos-runner status', 'extend', 'shorten', 'set-ttl', 'caffeinate', or 'stop'."
+    err "Use 'corvid-macos-runner status', 'extend', 'shorten', 'set-ttl', 'set-idle', 'caffeinate', or 'stop'."
     exit 1
   fi
 
-  log "Running pre-flight checks..."
-  check_prereqs
+  if [[ "$SKIP_PREREQS" != "1" ]]; then
+    log "Running pre-flight checks..."
+    check_prereqs
+  fi
 
-  local started_at deadline
+  local started_at
   started_at="$(date +%s)"
   if (( ttl_secs == 0 )); then
-    deadline=0
+    session_deadline=0
   else
-    deadline=$((started_at + ttl_secs))
+    session_deadline=$((started_at + ttl_secs))
   fi
+  session_idle_timeout="$idle_secs"
+  session_idle_since="$started_at"
+  draining_reason=""
+  drained_logged=0
 
   trap cleanup EXIT
   trap on_stop_signal INT TERM
   trap on_usr1 USR1
 
-  write_state "$$" "$started_at" "$deadline" "$caffeinate_opt" ""
+  write_state "$$" "$started_at" "$session_deadline" "$caffeinate_opt" "" "$session_idle_timeout" "$session_idle_since"
   state_owned=1
 
-  sync_caffeinate "$caffeinate_opt" "$started_at" "$deadline"
+  sync_caffeinate "$caffeinate_opt" "$started_at" "$session_deadline" "$session_idle_timeout" "$session_idle_since"
 
   log "Enabling $VAR_NAME=true on $REPO..."
   set_repo_var "true"
   enabled=1
 
-  if (( deadline == 0 )); then
-    log "Time limit: none (--no-limit)."
+  if (( session_deadline == 0 )); then
+    log "Max time limit: none."
   else
-    log "Time limit: $(format_duration "$ttl_secs") (deadline $(format_local_time "$deadline"))."
+    log "Max time limit: $(format_duration "$ttl_secs") (deadline $(format_local_time "$session_deadline"))."
   fi
-  log "Adjust live from another terminal: extend <dur> | shorten <dur> | set-ttl <dur> | caffeinate <on|off|status> | stop [--now]"
+  if (( session_idle_timeout == 0 )); then
+    log "Idle timeout: none."
+  else
+    log "Idle timeout: $(format_duration "$session_idle_timeout") (initial deadline $(format_local_time "$((session_idle_since + session_idle_timeout))"))."
+  fi
+  log "Adjust live from another terminal: extend <dur> | shorten <dur> | set-ttl <dur> | set-idle <dur> | caffeinate <on|off|status> | stop [--now]"
 
   if (( max_jobs > 0 )); then
     log "Listening for up to $max_jobs ephemeral macOS job(s) as '$RUNNER_NAME' (label: $RUNNER_LABEL). Press Ctrl+C to stop and reset."
@@ -803,18 +947,25 @@ cmd_start() {
 
   local job_count=0
   local expired_stop=0
-  local drained_logged=0
+  local expiry_reason=""
 
   while (( max_jobs == 0 || job_count < max_jobs )); do
     if (( deadline_updated )); then
       deadline_updated=0
-      deadline="$(apply_live_session_update "$started_at" "$deadline" 0)"
+      apply_live_session_update "$started_at" 1
     fi
 
     local now
     now="$(date +%s)"
-    if (( deadline > 0 && now >= deadline )); then
-      log "Time limit reached before starting next ephemeral slot. Stopping cleanly."
+    if (( session_deadline > 0 && now >= session_deadline )); then
+      log "Max time limit reached before starting next ephemeral slot. Stopping cleanly."
+      expiry_reason="ttl"
+      expired_stop=1
+      break
+    fi
+    if (( session_idle_timeout > 0 && now >= session_idle_since + session_idle_timeout )); then
+      log "Idle timeout reached before starting next ephemeral slot. Stopping cleanly."
+      expiry_reason="idle"
       expired_stop=1
       break
     fi
@@ -848,38 +999,71 @@ cmd_start() {
     ) &
     run_pid=$!
 
+    local slot_saw_busy=0
     drained_logged=0
+    draining_reason=""
     while is_pid_alive "$run_pid"; do
       if (( deadline_updated )); then
         deadline_updated=0
-        deadline="$(apply_live_session_update "$started_at" "$deadline" 1)"
+        apply_live_session_update "$started_at" 1
       fi
 
       now="$(date +%s)"
-      if (( deadline > 0 && now >= deadline )); then
+      local busy=0
+      if is_runner_busy; then
+        busy=1
+        slot_saw_busy=1
+        if [[ -z "$draining_reason" ]]; then
+          session_idle_since="$now"
+        fi
+      fi
+
+      if [[ -z "$draining_reason" ]]; then
+        if (( session_deadline > 0 && now >= session_deadline )); then
+          draining_reason="ttl"
+        elif (( session_idle_timeout > 0 && ! busy && now >= session_idle_since + session_idle_timeout )); then
+          draining_reason="idle"
+        fi
+      fi
+
+      if [[ -n "$draining_reason" ]]; then
         if (( enabled )); then
-          log "Time limit reached; disabling $VAR_NAME=false so no new jobs are routed here..."
+          if [[ "$draining_reason" == "idle" ]]; then
+            log "Idle timeout reached; disabling $VAR_NAME=false so no new jobs are routed here..."
+          else
+            log "Max time limit reached; disabling $VAR_NAME=false so no new jobs are routed here..."
+          fi
           set_repo_var "false" || warn "Failed to set $VAR_NAME=false!"
           enabled=0
         fi
         if is_runner_busy; then
           if (( ! drained_logged )); then
-            log "A job is currently running; waiting for it to finish cleanly (or run 'extend <dur>' to continue)..."
+            log "A job is currently running; waiting for it to finish cleanly (or run 'extend <dur>' / 'set-idle <dur>' to continue)..."
             drained_logged=1
           fi
         else
-          log "Runner is idle after time limit expiry; stopping slot #$job_count..."
+          if [[ "$draining_reason" == "idle" ]]; then
+            log "Runner is idle after idle timeout expiry; stopping slot #$job_count..."
+          else
+            log "Runner is idle after max time limit expiry; stopping slot #$job_count..."
+          fi
           terminate_run_process
+          expiry_reason="$draining_reason"
           expired_stop=1
           break
         fi
       fi
 
-      sleep 2
+      sleep "$POLL_INTERVAL"
     done
 
+    local run_exit=0
     if [[ -n "$run_pid" ]]; then
-      wait "$run_pid" 2>/dev/null || true
+      if wait "$run_pid" 2>/dev/null; then
+        run_exit=0
+      else
+        run_exit=$?
+      fi
       run_pid=""
     fi
 
@@ -891,23 +1075,51 @@ cmd_start() {
       break
     fi
 
-    log "Ephemeral job #$job_count finished."
+    if [[ -n "$draining_reason" ]]; then
+      log "Ephemeral job #$job_count finished during drain; stopping cleanly."
+      expiry_reason="$draining_reason"
+      expired_stop=1
+      break
+    fi
+
+    if (( slot_saw_busy || run_exit == 0 )); then
+      log "Ephemeral job #$job_count finished."
+      now="$(date +%s)"
+      persist_idle_since "$now"
+      if (( session_idle_timeout > 0 )); then
+        log "Idle timer reset (next idle deadline $(format_local_time "$((session_idle_since + session_idle_timeout))"))."
+      fi
+    else
+      warn "Ephemeral runner slot #$job_count exited with status $run_exit without running a job; preserving idle timer."
+      sleep "$POLL_INTERVAL"
+    fi
 
     if (( deadline_updated )); then
       deadline_updated=0
-      deadline="$(apply_live_session_update "$started_at" "$deadline" 0)"
+      apply_live_session_update "$started_at" 1
     fi
 
     now="$(date +%s)"
-    if (( deadline > 0 && now >= deadline )); then
-      log "Time limit reached after job #$job_count finished. Stopping cleanly."
+    if (( session_deadline > 0 && now >= session_deadline )); then
+      log "Max time limit reached after job #$job_count finished. Stopping cleanly."
+      expiry_reason="ttl"
+      expired_stop=1
+      break
+    fi
+    if (( session_idle_timeout > 0 && now >= session_idle_since + session_idle_timeout )); then
+      log "Idle timeout reached after job #$job_count finished. Stopping cleanly."
+      expiry_reason="idle"
       expired_stop=1
       break
     fi
   done
 
   if (( expired_stop )); then
-    log "Session ended due to time limit."
+    if [[ "$expiry_reason" == "idle" ]]; then
+      log "Session ended due to idle timeout."
+    else
+      log "Session ended due to max time limit."
+    fi
   elif (( max_jobs > 0 )); then
     log "Completed requested $max_jobs job(s)."
   fi
@@ -918,37 +1130,44 @@ usage() {
 Usage: corvid-macos-runner [command] [options]
 
 On-demand ephemeral native macOS self-hosted runner for DosangGu/corvid.
-Automatically sets MACOS_SELF_HOSTED_ENABLED=true while running (default TTL: 60m),
-runs `caffeinate -d -i` while the session is active, and resets both on exit,
-expiry, or Ctrl+C.
+Automatically sets MACOS_SELF_HOSTED_ENABLED=true while running (default max TTL: 60m),
+supports optional idle timeout shutdown (--idle-timeout), runs `caffeinate -d -i`
+while the session is active, and resets both on exit, expiry, or Ctrl+C.
 
 Commands:
   start [options]       Enable variable and accept ephemeral jobs (default command)
-    --ttl <duration>    Time limit (e.g. 30m, 2h, 1h30m, 90s, 45; default: 60m; 0=none)
+    --ttl <duration>    Max time limit (e.g. 30m, 2h, 1h30m, 90s, 45; default: 60m; 0=none)
     --duration <dur>    Alias for --ttl
-    --no-limit          Disable time limit (same as --ttl 0)
+    --idle-timeout <dur>
+                        Stop after being idle for <dur> (default: 0=none; env: CORVID_RUNNER_DEFAULT_IDLE_TIMEOUT)
+    --idle <dur>        Alias for --idle-timeout
+    --no-idle-timeout   Disable idle timeout (same as --idle-timeout 0)
+    --no-limit          Disable both max time limit and idle timeout
     --caffeinate        Keep display and system awake with `caffeinate -d -i` (default)
     --no-caffeinate     Do not run `caffeinate` during this session
-    --jobs <N>          Stop after N completed jobs (or when time limit expires)
+    --jobs <N>          Stop after N completed jobs (or when time/idle limit expires)
   extend <duration> [--caffeinate|--no-caffeinate]
                         Add time to the running session deadline (keeps/toggles caffeinate)
   shorten <duration>    Subtract time from the running session deadline (e.g. shorten 15m)
   set-ttl <dur|0> [--caffeinate|--no-caffeinate]
-                        Reset deadline to <dur> from now (or 0 to remove limit)
+                        Reset max deadline to <dur> from now (or 0 to remove max limit)
+  set-idle <dur|0>      Set idle timeout to <dur> from now (or 0 to disable)
   caffeinate <on|off|status>
                         Toggle or inspect `caffeinate -d -i` for the running session
   stop [--now]          Gracefully drain active job and stop (or --now to terminate)
   off                   Force MACOS_SELF_HOSTED_ENABLED=false and deregister local runner
-  status                Show variable, active session/deadline, caffeinate, runners, and prerequisites
+  status                Show variable, active session/deadline/idle timeout, caffeinate, runners, and prerequisites
   help                  Show this help message
 
 Examples:
+  corvid-macos-runner --ttl 3h --idle-timeout 1h
   corvid-macos-runner --ttl 45m
   corvid-macos-runner --ttl 2h --no-caffeinate
   corvid-macos-runner extend 30m
   corvid-macos-runner extend 30m --caffeinate
   corvid-macos-runner shorten 20m
   corvid-macos-runner set-ttl 1h --no-caffeinate
+  corvid-macos-runner set-idle 30m
   corvid-macos-runner caffeinate off
   corvid-macos-runner stop
 EOF
@@ -959,7 +1178,7 @@ case "${1:-start}" in
     shift || true
     cmd_start "$@"
     ;;
-  --jobs|--ttl|--duration|--no-limit|--caffeinate|--no-caffeinate)
+  --jobs|--ttl|--duration|--idle-timeout|--idle|--no-idle-timeout|--no-limit|--caffeinate|--no-caffeinate)
     cmd_start "$@"
     ;;
   extend)
@@ -973,6 +1192,10 @@ case "${1:-start}" in
   set-ttl)
     shift
     cmd_set_ttl "$@"
+    ;;
+  set-idle)
+    shift
+    cmd_set_idle "$@"
     ;;
   caffeinate)
     shift

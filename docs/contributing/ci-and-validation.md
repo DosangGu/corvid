@@ -328,19 +328,30 @@ in the repository's security settings.
 
 [`tools/corvid-macos-runner`](../../tools/corvid-macos-runner) manages the
 on-demand ephemeral self-hosted macOS runner (`MACOS_SELF_HOSTED_ENABLED`).
-By default, starting a session also launches `caffeinate -d -i -w <pid>` to
+The default max total TTL remains `60m` (`--ttl`,
+`CORVID_RUNNER_DEFAULT_TTL`). You can also enable an optional idle timeout via
+`--idle-timeout <dur>` / `--idle <dur>` (`CORVID_RUNNER_DEFAULT_IDLE_TIMEOUT`,
+default `0` / disabled), disable idle shutdown with `--no-idle-timeout`,
+disable both limits with `--no-limit`, or adjust it live with
+`set-idle <dur|0>`. Running or completing a job resets the idle timer, and
+whichever limit triggers first drains any active job before stopping. By
+default, starting a session also launches `caffeinate -d -i -w <pid>` to
 prevent idle display sleep, screen savers, and automatic locking while the
 session runs, and stops it cleanly on exit, expiry, or Ctrl+C.
 
 ```sh
-tools/corvid-macos-runner start --ttl 2h                # caffeinate ON by default
+tools/corvid-macos-runner start                               # default 60m max TTL, idle timeout off
+tools/corvid-macos-runner start --ttl 3h --idle-timeout 1h    # 3h max cap, stop after 1h idle
 tools/corvid-macos-runner start --ttl 2h --no-caffeinate
-tools/corvid-macos-runner extend 30m                    # preserves/extends caffeinate
-tools/corvid-macos-runner extend 30m --caffeinate       # or --no-caffeinate
+tools/corvid-macos-runner start --no-idle-timeout
+tools/corvid-macos-runner start --no-limit
+tools/corvid-macos-runner extend 30m                          # preserves/extends caffeinate
+tools/corvid-macos-runner extend 30m --caffeinate             # or --no-caffeinate
 tools/corvid-macos-runner set-ttl 1h --no-caffeinate
-tools/corvid-macos-runner caffeinate off                # on | off | status
+tools/corvid-macos-runner set-idle 30m                        # or 0 to disable
+tools/corvid-macos-runner caffeinate off                      # on | off | status
 tools/corvid-macos-runner status
-tools/corvid-macos-runner stop                          # graceful drain (keeps caffeinate until done)
+tools/corvid-macos-runner stop                                # graceful drain (keeps caffeinate until done)
 ```
 
 `caffeinate -d -i` only keeps an **already-unlocked** display session awake;
