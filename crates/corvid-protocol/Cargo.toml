@@ -13,12 +13,11 @@ description = "Local transport and wire protocol for Corvid"
 publish = ["crates-io"]
 
 [features]
-default = ["compio"]
 ansi-screen = ["dep:smol_str", "dep:unicode-segmentation", "dep:unicode-width", "dep:vte"]
-compio = ["dep:compio"]
 
 [dependencies]
 base64.workspace = true
+compio.workspace = true
 prost.workspace = true
 semver.workspace = true
 serde_json.workspace = true
@@ -36,13 +35,13 @@ protox.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 anyhow.workspace = true
-compio = { workspace = true, optional = true, features = ["fs", "net"] }
+compio = { workspace = true, features = ["fs", "net"] }
 nix = { workspace = true, features = ["fs", "user", "socket"] }
 rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
-compio = { workspace = true, optional = true, features = ["fs"] }
+compio = { workspace = true, features = ["fs"] }
 corvid-async.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem",

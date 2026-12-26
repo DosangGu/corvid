@@ -11,10 +11,7 @@ pub mod unix;
 #[cfg(windows)]
 pub mod windows;
 
-#[cfg(all(
-    feature = "compio",
-    any(target_os = "linux", target_os = "macos", windows)
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod local {
     use std::io;
     use std::path::Path;

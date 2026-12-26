@@ -7,7 +7,6 @@ mod transport;
 #[cfg(feature = "ansi-screen")]
 pub use terminal::ansi_screen;
 
-#[cfg(feature = "compio")]
 pub use framing::compio::{CompioFrameReader, CompioFrameWriter};
 
 pub use framing::session::{
@@ -26,10 +25,7 @@ pub use schema::upgrade;
 pub use terminal::{dnd, execution_context, history, reported_directory, user_vars};
 #[cfg(target_os = "linux")]
 pub use transport::linux;
-#[cfg(all(
-    feature = "compio",
-    any(target_os = "linux", target_os = "macos", windows)
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use transport::local;
 #[cfg(target_os = "macos")]
 pub use transport::macos;

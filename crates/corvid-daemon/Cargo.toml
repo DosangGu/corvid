@@ -31,7 +31,7 @@ corvid-client.workspace = true
 corvid-core.workspace = true
 corvid-extension-host = { workspace = true, default-features = false, features = ["plugin-runtime"] }
 corvid-hub.workspace = true
-corvid-protocol = { workspace = true, features = ["ansi-screen", "compio"] }
+corvid-protocol = { workspace = true, features = ["ansi-screen"] }
 corvid-vt.workspace = true
 dunce.workspace = true
 flate2.workspace = true

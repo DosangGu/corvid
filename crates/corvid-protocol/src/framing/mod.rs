@@ -4,23 +4,17 @@ use prost::Message;
 use thiserror::Error;
 
 use crate::wire::{Envelope, RenderHeader};
-#[cfg(feature = "compio")]
 use session::{COMMAND_TIMEOUT, valid_id};
 
 pub const FRAME_PREAMBLE: [u8; 4] = *b"CRV1";
 pub const CONTROL_LIMIT: usize = 256 * 1024;
 pub const RENDER_LIMIT: usize = 4 * 1024 * 1024;
 
-#[cfg(feature = "compio")]
 const STRUCTURED: u8 = 1;
-#[cfg(feature = "compio")]
 const RENDER: u8 = 2;
-#[cfg(feature = "compio")]
 const END_OF_STREAM: u8 = 3;
-#[cfg(feature = "compio")]
 const RENDER_HEADER_LIMIT: usize = 16 * 1024;
 
-#[cfg(feature = "compio")]
 pub(crate) mod compio;
 mod preflight;
 pub(crate) mod session;
@@ -31,7 +25,6 @@ pub enum FrameRole {
     TuiOutput,
 }
 
-#[cfg(feature = "compio")]
 impl FrameRole {
     fn limit(self) -> usize {
         match self {
@@ -107,7 +100,6 @@ pub fn decode_envelope(payload: &[u8]) -> Result<Envelope, FrameError> {
     Ok(Envelope::decode(payload)?)
 }
 
-#[cfg(feature = "compio")]
 fn frame_body_length(role: FrameRole, bytes: [u8; 4]) -> Result<usize, FrameError> {
     let length = u32::from_be_bytes(bytes) as usize;
     if length == 0 {
@@ -119,7 +111,6 @@ fn frame_body_length(role: FrameRole, bytes: [u8; 4]) -> Result<usize, FrameErro
     Ok(length)
 }
 
-#[cfg(feature = "compio")]
 fn render_header_length(bytes: [u8; 4], data_len: usize) -> Result<usize, FrameError> {
     let length = u32::from_be_bytes(bytes) as usize;
     if length == 0 || length > RENDER_HEADER_LIMIT || length > data_len {
@@ -128,7 +119,6 @@ fn render_header_length(bytes: [u8; 4], data_len: usize) -> Result<usize, FrameE
     Ok(length)
 }
 
-#[cfg(feature = "compio")]
 fn decode_render_header(bytes: &[u8], ansi_len: usize) -> Result<RenderHeader, FrameError> {
     preflight::render_header(bytes)?;
     let header = RenderHeader::decode(bytes)?;
@@ -136,7 +126,6 @@ fn decode_render_header(bytes: &[u8], ansi_len: usize) -> Result<RenderHeader, F
     Ok(header)
 }
 
-#[cfg(feature = "compio")]
 fn as_envelope(frame: Option<Frame>) -> Result<Option<Envelope>, FrameError> {
     match frame {
         Some(Frame::Structured(payload)) => decode_envelope(&payload).map(Some),
@@ -145,7 +134,6 @@ fn as_envelope(frame: Option<Frame>) -> Result<Option<Envelope>, FrameError> {
     }
 }
 
-#[cfg(feature = "compio")]
 const _: () = assert!(
     crate::TERMINAL_IMAGE_MAX_PLACEMENTS
         + crate::dnd::MAX_DND_MIMES
@@ -153,7 +141,6 @@ const _: () = assert!(
         <= preflight::MAX_REPEATED_FIELDS
 );
 
-#[cfg(feature = "compio")]
 fn valid_wrapped_rows(rows: &[u32], row_limit: Option<u32>) -> bool {
     if rows.len() > crate::TERMINAL_RENDER_MAX_WRAPPED_ROWS {
         return false;
@@ -171,7 +158,6 @@ fn valid_wrapped_rows(rows: &[u32], row_limit: Option<u32>) -> bool {
     true
 }
 
-#[cfg(feature = "compio")]
 fn check_render_header(header: &RenderHeader, ansi_len: usize) -> Result<(), FrameError> {
     let preview_rows = header
         .preview
@@ -205,12 +191,10 @@ fn check_render_header(header: &RenderHeader, ansi_len: usize) -> Result<(), Fra
     Ok(())
 }
 
-#[cfg(feature = "compio")]
 fn frame_length(payload: usize, overhead: usize) -> Result<usize, FrameError> {
     payload.checked_add(overhead).ok_or(FrameError::TooLarge)
 }
 
-#[cfg(feature = "compio")]
 fn frame_prefix(role: FrameRole, length: usize, kind: u8) -> Result<[u8; 5], FrameError> {
     role.check(length, kind)?;
     let length = u32::try_from(length).map_err(|_| FrameError::TooLarge)?;
@@ -219,7 +203,7 @@ fn frame_prefix(role: FrameRole, length: usize, kind: u8) -> Result<[u8; 5], Fra
     Ok(prefix)
 }
 
-#[cfg(all(test, feature = "compio"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -76,7 +76,7 @@ corvid-ghostty-vt = { path = "crates/corvid-ghostty-vt", version = "=0.23.3" }
 corvid-ghostty-vt-sys = { path = "crates/corvid-ghostty-vt-sys", version = "=0.23.3" }
 corvid-hub = { path = "crates/corvid-hub", version = "=0.23.3" }
 corvid-plugin-sdk = { path = "crates/corvid-plugin-sdk", version = "=0.23.3" }
-corvid-protocol = { path = "crates/corvid-protocol", version = "=0.23.3", default-features = false }
+corvid-protocol = { path = "crates/corvid-protocol", version = "=0.23.3" }
 corvid-sandbox = { path = "crates/corvid-sandbox", version = "=0.23.3" }
 corvid-tui = { path = "crates/corvid-tui", version = "=0.23.3" }
 corvid-update = { path = "crates/corvid-update", version = "=0.23.3" }

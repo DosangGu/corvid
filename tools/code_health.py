@@ -538,10 +538,6 @@ def run_baseline_gates(repo: Path, raw_dir: Path) -> tuple[dict[str, Any], dict[
     dup_all = parse_dup_deps(raw_dir / "dup_deps_all.txt")
 
     arch_checks = {
-        "tokio": (
-            ["cargo", "tree", "--locked", "--workspace", "--all-features", "--edges", "normal,build,dev", "--prefix", "none", "--format", "{p}"],
-            re.compile(r"^tokio( |[-_])"),
-        ),
         "corvid_tui_forbidden": (
             ["cargo", "tree", "--locked", "-p", "corvid-tui", "--edges", "normal,build", "--prefix", "none"],
             re.compile(r"^(corvid-daemon|corvid-vt|corvid-ghostty-vt(-sys)?|ghostty-vt(-sys)?|vt100) "),

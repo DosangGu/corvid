@@ -22,7 +22,7 @@ corvid-core.workspace = true
 corvid-update.workspace = true
 semver.workspace = true
 tempfile.workspace = true
-corvid-protocol = { workspace = true, features = ["compio"] }
+corvid-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true

@@ -41,7 +41,7 @@ and Corvid Agent Deck described in the Windows quick start.
 
 Desktop and Agent Deck pin GPUI and its platform backends to Zed commit
 `2f808b3c2de049ecfdbad0fdb26763cebfcaa3b4`. Corvid's IPC and session tasks
-run on Compio, and CI checks the full native dependency graph for Tokio.
+run on Compio (the recommended default async runtime across workspace crates).
 GPUI's Linux font selection
 can use a text glyph for an explicit VS16 emoji request. Ordinary emoji use
 the same system fallback as terminal text.
