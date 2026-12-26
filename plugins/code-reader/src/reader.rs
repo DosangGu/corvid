@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::canvas::{OffscreenCanvas, TextRenderer, mix_rgb};
 use crate::markdown::{MarkdownBlock, parse_safe_markdown};
 use crate::prompts::{PRESET_PROMPTS, build_guided_reading_prompt};
-use crate::syntax::GrammarPackRegistry;
+use crate::syntax::{GrammarPackRegistry, token_color};
 use crate::viewer::{FileViewerModel, ViewerContent};
 
 pub const CODE_READER_VIEW_KIND: &str = "code_reader";
@@ -505,6 +505,7 @@ impl CodeReaderModel {
                     total_bytes: diff.stdout.len() as u64,
                     truncated: diff.truncated,
                 };
+                self.viewer.invalidate_highlights();
             }
             Err(err) => {
                 self.notice = Some(format!("Diff unavailable: {err}"));
@@ -589,6 +590,7 @@ impl CodeReaderModel {
                     total_bytes: len,
                     truncated: resp.truncated,
                 };
+                self.viewer.invalidate_highlights();
             }
             Err(err) => {
                 self.notice = Some(format!("PR diff unavailable: {err}"));
@@ -1637,6 +1639,7 @@ impl CodeReaderModel {
         }
 
         // Right code viewport
+        self.viewer.ensure_highlights(grammars);
         let code_x = left_w + 10;
         let code_w = (w - code_x - 10).max(0);
         let path_label = self
@@ -1660,6 +1663,8 @@ impl CodeReaderModel {
             let visible = ((body_h - 36).max(20) / 20) as usize;
             let anchor_s = self.viewer.anchor_start;
             let anchor_e = self.viewer.anchor_end.or(anchor_s);
+            let dark = self.theme.dark;
+            let bg = self.theme.background_rgb;
             for offset in 0..visible {
                 let idx = self.viewer.scroll_line + offset;
                 if idx >= lines.len() {
@@ -1671,21 +1676,10 @@ impl CodeReaderModel {
                     _ => false,
                 };
                 if focused {
-                    canvas.fill_rect(
-                        left_w,
-                        cy,
-                        w - left_w,
-                        20,
-                        mix_rgb(self.theme.background_rgb, accent, 48),
-                        255,
-                    );
+                    canvas.fill_rect(left_w, cy, w - left_w, 20, mix_rgb(bg, accent, 48), 255);
                     canvas.fill_rect(left_w, cy, 3, 20, accent, 255);
                 }
-                let line_color = if !focused && self.dim_surrounding && anchor_s.is_some() {
-                    muted
-                } else {
-                    fg
-                };
+                let dim = !focused && self.dim_surrounding && anchor_s.is_some();
                 let prefix = format!("{line_no:>4}  ");
                 canvas.with_clip(code_x, cy, code_w, 20, |c| {
                     let nw = text.draw_text(
@@ -1698,11 +1692,24 @@ impl CodeReaderModel {
                         if focused { accent } else { muted },
                         true,
                     );
-                    let spans = grammars.highlight_line(path_label, &lines[idx]);
+                    let fallback;
+                    let spans = match self.viewer.cached_line_spans(idx) {
+                        Some(cached) => cached,
+                        None => {
+                            fallback = grammars.highlight_line(path_label, &lines[idx]);
+                            &fallback
+                        }
+                    };
                     let mut lx = code_x + nw;
                     for span in spans {
                         if let Some(seg) = lines[idx].get(span.start..span.end) {
-                            lx += text.draw_text(c, lx, cy + 1, seg, 12.0, 18.0, line_color, true);
+                            let base_col = token_color(span.kind, fg, muted, accent, dark);
+                            let col = if dim {
+                                mix_rgb(base_col, bg, 115)
+                            } else {
+                                base_col
+                            };
+                            lx += text.draw_text(c, lx, cy + 1, seg, 12.0, 18.0, col, true);
                         }
                     }
                 });

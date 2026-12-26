@@ -149,6 +149,18 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     }
     sbpl.push_str(")\n");
 
+    if policy.profile == SandboxProfile::OffscreenPane && !policy.extra_ro_dirs.is_empty() {
+        sbpl.push_str("(allow file-map-executable\n");
+        for p in &policy.extra_ro_dirs {
+            let _ = writeln!(
+                sbpl,
+                "  (subpath \"{}\")",
+                escape_sbpl_string(&canonical_or_orig(p))
+            );
+        }
+        sbpl.push_str(")\n");
+    }
+
     sbpl.push_str(
         "(allow file-write*\n\
            (literal \"/dev/null\")\n\
@@ -300,7 +312,20 @@ mod tests {
         assert!(!profile.contains("(allow mach-register)"));
         assert!(!profile.contains("(global-name-prefix \"com.apple.\")"));
         assert!(!profile.contains("(allow iokit-open)"));
+        assert!(!profile.contains("(allow file-map-executable"));
         assert!(profile.contains("(deny network-outbound (remote ip))"));
+
+        let mut with_grammars = policy;
+        with_grammars.extra_ro_dirs = vec![PathBuf::from("/tmp/corvid-grammars")];
+        let grammars_profile = build_sbpl_profile(&with_grammars);
+        assert!(grammars_profile.contains("(allow file-map-executable"));
+        assert!(grammars_profile.contains("(subpath \"/tmp/corvid-grammars\")"));
+
+        let strict_with_extra = SandboxPolicy {
+            profile: SandboxProfile::Strict,
+            ..with_grammars
+        };
+        assert!(!build_sbpl_profile(&strict_with_extra).contains("(allow file-map-executable"));
     }
 
     #[test]

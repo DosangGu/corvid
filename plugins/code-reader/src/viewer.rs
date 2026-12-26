@@ -4,7 +4,7 @@ use corvid_plugin_sdk::{
 };
 
 use crate::canvas::{OffscreenCanvas, TextRenderer, mix_rgb};
-use crate::syntax::{GrammarPackRegistry, TokenKind};
+use crate::syntax::{GrammarPackRegistry, StyledSpan, TokenKind, token_color};
 
 pub const READ_PAGE_BYTES: u32 = 128 * 1024;
 const HEADER_HEIGHT_PX: i32 = 40;
@@ -76,6 +76,8 @@ pub struct FileViewerModel {
     pub notice: Option<String>,
     header_buttons: HeaderButtons,
     gutter_width_px: i32,
+    highlighted_lines: Vec<Vec<StyledSpan>>,
+    highlight_cache_key: Option<(String, usize, u64)>,
 }
 
 impl FileViewerModel {
@@ -97,7 +99,41 @@ impl FileViewerModel {
             notice: None,
             header_buttons: HeaderButtons::default(),
             gutter_width_px: 56,
+            highlighted_lines: Vec::new(),
+            highlight_cache_key: None,
         }
+    }
+
+    pub fn invalidate_highlights(&mut self) {
+        self.highlight_cache_key = None;
+        self.highlighted_lines.clear();
+    }
+
+    pub fn ensure_highlights(&mut self, grammars: &GrammarPackRegistry) {
+        let ViewerContent::Text {
+            lines,
+            loaded_bytes,
+            ..
+        } = &self.content
+        else {
+            self.invalidate_highlights();
+            return;
+        };
+        let path = self
+            .state
+            .as_ref()
+            .map(|s| s.path.as_str())
+            .unwrap_or("plain");
+        let next_key = (path.to_owned(), lines.len(), *loaded_bytes);
+        if self.highlight_cache_key.as_ref() == Some(&next_key) {
+            return;
+        }
+        self.highlighted_lines = grammars.highlight_document(path, lines);
+        self.highlight_cache_key = Some(next_key);
+    }
+
+    pub fn cached_line_spans(&self, line_idx: usize) -> Option<&[StyledSpan]> {
+        self.highlighted_lines.get(line_idx).map(Vec::as_slice)
     }
 
     pub fn apply_state(&mut self, state: FileViewerState) {
@@ -109,6 +145,7 @@ impl FileViewerModel {
         self.search_matches.clear();
         self.active_match = 0;
         self.notice = None;
+        self.invalidate_highlights();
         self.state = Some(state);
     }
 
@@ -169,6 +206,7 @@ impl FileViewerModel {
                     };
                     self.scroll_to_anchor();
                 }
+                self.invalidate_highlights();
                 self.recompute_search_matches();
             }
             Err(err) => {
@@ -326,6 +364,7 @@ impl FileViewerModel {
             } => self.handle_key(&key, text.as_deref(), modifiers),
             PaneInput::ImeCommit { text } if self.search_active => {
                 self.search_query.push_str(&text);
+                self.invalidate_highlights();
                 self.recompute_search_matches();
                 self.jump_to_match(0);
                 ViewerAction::Redraw
@@ -385,6 +424,7 @@ impl FileViewerModel {
                 }
                 "backspace" => {
                     self.search_query.pop();
+                    self.invalidate_highlights();
                     self.recompute_search_matches();
                     return ViewerAction::Redraw;
                 }
@@ -394,6 +434,7 @@ impl FileViewerModel {
                         && !modifiers.meta
                     {
                         self.search_query.push_str(t);
+                        self.invalidate_highlights();
                         self.recompute_search_matches();
                         self.jump_to_match(0);
                         return ViewerAction::Redraw;
@@ -499,6 +540,7 @@ impl FileViewerModel {
         canvas.fill_rect(0, 0, w, HEADER_HEIGHT_PX, surface, 255);
         canvas.draw_hline(0, HEADER_HEIGHT_PX - 1, w, border, 255);
 
+        self.ensure_highlights(grammars);
         let path_label = self
             .state
             .as_ref()
@@ -713,7 +755,14 @@ impl FileViewerModel {
                     );
 
                     let line = &lines[idx];
-                    let spans = grammars.highlight_line(path_label, line);
+                    let fallback;
+                    let spans = match self.highlighted_lines.get(idx) {
+                        Some(cached) => cached.as_slice(),
+                        None => {
+                            fallback = grammars.highlight_line(path_label, line);
+                            &fallback
+                        }
+                    };
                     let code_x = self.gutter_width_px + 10;
                     canvas.with_clip(code_x, y, (w - code_x - 10).max(0), LINE_HEIGHT_PX, |c| {
                         let mut cx = code_x;
@@ -828,62 +877,4 @@ fn draw_button(
         fg,
         false,
     );
-}
-
-fn token_color(kind: TokenKind, fg: u32, muted: u32, accent: u32, dark: bool) -> u32 {
-    match kind {
-        TokenKind::Plain => fg,
-        TokenKind::Comment => muted,
-        TokenKind::String => {
-            if dark {
-                0x86efac
-            } else {
-                0x15803d
-            }
-        }
-        TokenKind::Number => {
-            if dark {
-                0xfdba74
-            } else {
-                0xc2410c
-            }
-        }
-        TokenKind::Keyword => accent,
-        TokenKind::Type => {
-            if dark {
-                0xfde047
-            } else {
-                0xa16207
-            }
-        }
-        TokenKind::Attribute => {
-            if dark {
-                0xc4b5fd
-            } else {
-                0x6d28d9
-            }
-        }
-        TokenKind::DiffHeader => accent,
-        TokenKind::DiffHunk => {
-            if dark {
-                0x93c5fd
-            } else {
-                0x1d4ed8
-            }
-        }
-        TokenKind::DiffAdd => {
-            if dark {
-                0x86efac
-            } else {
-                0x15803d
-            }
-        }
-        TokenKind::DiffRemove => {
-            if dark {
-                0xfca5a5
-            } else {
-                0xb91c1c
-            }
-        }
-    }
 }

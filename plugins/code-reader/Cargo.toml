@@ -18,8 +18,11 @@ clap.workspace = true
 corvid-code-guide.workspace = true
 corvid-plugin-sdk.workspace = true
 cosmic-text.workspace = true
+libloading.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+streaming-iterator.workspace = true
+tree-sitter.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

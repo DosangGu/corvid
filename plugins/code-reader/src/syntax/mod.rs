@@ -1,8 +1,16 @@
+pub mod native;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+pub use native::{
+    LoadedNativeGrammar, MAX_GRAMMAR_NATIVE_BYTES, MAX_HIGHLIGHTS_QUERY_BYTES,
+    MAX_TREE_SITTER_PARSE_BYTES, NativeGrammarInfo, NativeGrammarSpec, confine_relative_path,
+    default_symbol_for_language, load_native_grammar,
+};
 
 pub const ENV_GRAMMARS_DIR: &str = "CORVID_GRAMMARS_DIR";
 pub const MAX_GRAMMAR_JSON_BYTES: u64 = 256 * 1024;
@@ -17,11 +25,93 @@ pub enum TokenKind {
     Number,
     Keyword,
     Type,
+    Function,
     Attribute,
+    Constant,
+    Operator,
     DiffHeader,
     DiffHunk,
     DiffAdd,
     DiffRemove,
+}
+
+pub fn token_color(kind: TokenKind, fg: u32, muted: u32, accent: u32, dark: bool) -> u32 {
+    match kind {
+        TokenKind::Plain => fg,
+        TokenKind::Comment => muted,
+        TokenKind::String => {
+            if dark {
+                0x86efac
+            } else {
+                0x15803d
+            }
+        }
+        TokenKind::Number => {
+            if dark {
+                0xfdba74
+            } else {
+                0xc2410c
+            }
+        }
+        TokenKind::Keyword => accent,
+        TokenKind::Type => {
+            if dark {
+                0xfde047
+            } else {
+                0xa16207
+            }
+        }
+        TokenKind::Function => {
+            if dark {
+                0x7dd3fc
+            } else {
+                0x0369a1
+            }
+        }
+        TokenKind::Attribute => {
+            if dark {
+                0xc4b5fd
+            } else {
+                0x6d28d9
+            }
+        }
+        TokenKind::Constant => {
+            if dark {
+                0xf9a8d4
+            } else {
+                0xbe185d
+            }
+        }
+        TokenKind::Operator => {
+            if dark {
+                0x94a3b8
+            } else {
+                0x475569
+            }
+        }
+        TokenKind::DiffHeader => accent,
+        TokenKind::DiffHunk => {
+            if dark {
+                0x93c5fd
+            } else {
+                0x1d4ed8
+            }
+        }
+        TokenKind::DiffAdd => {
+            if dark {
+                0x86efac
+            } else {
+                0x15803d
+            }
+        }
+        TokenKind::DiffRemove => {
+            if dark {
+                0xfca5a5
+            } else {
+                0xb91c1c
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +119,37 @@ pub struct StyledSpan {
     pub start: usize,
     pub end: usize,
     pub kind: TokenKind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct GrammarManifestFile {
+    #[serde(default)]
+    languages: Vec<GrammarManifestEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct GrammarManifestEntry {
+    name: String,
+    #[serde(default)]
+    extensions: Vec<String>,
+    library: String,
+    #[serde(default)]
+    symbol: Option<String>,
+    highlights: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct NativeGrammarSubdirConfig {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    extensions: Vec<String>,
+    #[serde(default)]
+    library: Option<String>,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    highlights: Option<String>,
 }
 
 /// Declarative user-installed grammar pack (`~/.config/corvid/grammars/<lang>.json`
@@ -57,9 +178,11 @@ pub struct WasmGrammarInfo {
     pub has_highlights_query: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct GrammarPackRegistry {
     declarative: BTreeMap<String, DeclarativeGrammar>,
+    native_loaded: BTreeMap<String, LoadedNativeGrammar>,
+    native_info: BTreeMap<String, NativeGrammarInfo>,
     ext_to_lang: BTreeMap<String, String>,
     wasm_packs: BTreeMap<String, WasmGrammarInfo>,
 }
@@ -79,6 +202,10 @@ impl GrammarPackRegistry {
         registry
     }
 
+    pub fn native_grammars(&self) -> &BTreeMap<String, NativeGrammarInfo> {
+        &self.native_info
+    }
+
     pub fn wasm_packs(&self) -> &BTreeMap<String, WasmGrammarInfo> {
         &self.wasm_packs
     }
@@ -93,6 +220,9 @@ impl GrammarPackRegistry {
         }
         if let Some(ext) = extension_for_path(path) {
             if let Some(lang) = self.ext_to_lang.get(&ext) {
+                if self.native_loaded.contains_key(lang) {
+                    return format!("{lang} (ts)");
+                }
                 if self.wasm_packs.contains_key(lang) {
                     return format!("{lang} (wasm)");
                 }
@@ -103,6 +233,23 @@ impl GrammarPackRegistry {
             }
         }
         "plain".to_owned()
+    }
+
+    pub fn highlight_document(&self, path: &str, lines: &[String]) -> Vec<Vec<StyledSpan>> {
+        if is_diff_path(path) {
+            return lines.iter().map(|line| highlight_diff_line(line)).collect();
+        }
+        if let Some(ext) = extension_for_path(path)
+            && let Some(lang) = self.ext_to_lang.get(&ext)
+            && let Some(native) = self.native_loaded.get(lang)
+            && let Some(spans) = native.highlight_lines(lines)
+        {
+            return spans;
+        }
+        lines
+            .iter()
+            .map(|line| self.highlight_line(path, line))
+            .collect()
     }
 
     pub fn highlight_line(&self, path: &str, line: &str) -> Vec<StyledSpan> {
@@ -128,6 +275,17 @@ impl GrammarPackRegistry {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return;
         }
+
+        // Optional root manifest: grammars.json listing native Tree-sitter libraries.
+        let manifest_path = dir.join("grammars.json");
+        if let Some(bytes) = read_bounded_regular_file(&manifest_path, MAX_GRAMMAR_JSON_BYTES)
+            && let Ok(manifest) = serde_json::from_slice::<GrammarManifestFile>(&bytes)
+        {
+            for entry in manifest.languages {
+                self.try_register_manifest_entry(dir, entry);
+            }
+        }
+
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -141,11 +299,60 @@ impl GrammarPackRegistry {
                 continue;
             }
             if entry_meta.is_file() {
-                self.try_load_file(&entry, None);
+                self.try_load_file(dir, &entry, None);
             } else if entry_meta.is_dir() {
                 self.try_load_subdir(&entry);
             }
         }
+    }
+
+    fn try_register_manifest_entry(&mut self, root: &Path, entry: GrammarManifestEntry) {
+        let lang = entry.name.trim().to_ascii_lowercase();
+        if lang.is_empty() || lang.len() > 48 {
+            return;
+        }
+        let Some(library_path) = confine_relative_path(root, &entry.library) else {
+            return;
+        };
+        let Some(highlights_path) = confine_relative_path(root, &entry.highlights) else {
+            return;
+        };
+        let symbol = entry
+            .symbol
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_symbol_for_language(&lang));
+        let extensions = if entry.extensions.is_empty() {
+            default_extensions_for_language(&lang)
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        } else {
+            entry.extensions
+        };
+        self.try_install_native(NativeGrammarSpec {
+            language: lang,
+            library_path,
+            symbol,
+            highlights_path,
+            extensions,
+        });
+    }
+
+    fn try_install_native(&mut self, spec: NativeGrammarSpec) {
+        let lang = spec.language.clone();
+        let exts = spec.extensions.clone();
+        let Ok(loaded) = load_native_grammar(&spec) else {
+            return;
+        };
+        let info = loaded.info().clone();
+        for item in &exts {
+            let normalized = item.trim().trim_start_matches('.').to_ascii_lowercase();
+            if !normalized.is_empty() && normalized.len() <= 16 {
+                self.ext_to_lang.insert(normalized, lang.clone());
+            }
+        }
+        self.native_info.insert(lang.clone(), info);
+        self.native_loaded.insert(lang, loaded);
     }
 
     fn try_load_subdir(&mut self, subdir: &Path) {
@@ -156,7 +363,52 @@ impl GrammarPackRegistry {
         let Ok(entries) = std::fs::read_dir(subdir) else {
             return;
         };
-        let has_highlights = subdir.join("highlights.scm").is_file();
+        let highlights_path = subdir.join("highlights.scm");
+        let has_highlights = std::fs::symlink_metadata(&highlights_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+
+        // Optional per-language native config in grammar.json
+        let cfg_path = subdir.join("grammar.json");
+        if let Some(bytes) = read_bounded_regular_file(&cfg_path, MAX_GRAMMAR_JSON_BYTES)
+            && let Ok(cfg) = serde_json::from_slice::<NativeGrammarSubdirConfig>(&bytes)
+            && let Some(lib_rel) = cfg.library
+        {
+            let lang = cfg
+                .name
+                .or_else(|| dir_lang.clone())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !lang.is_empty()
+                && lang.len() <= 48
+                && let Some(library_path) = confine_relative_path(subdir, &lib_rel)
+                && let Some(hl_path) = cfg
+                    .highlights
+                    .as_deref()
+                    .and_then(|rel| confine_relative_path(subdir, rel))
+                    .or_else(|| has_highlights.then(|| highlights_path.clone()))
+            {
+                let symbol = cfg
+                    .symbol
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| default_symbol_for_language(&lang));
+                let extensions = if cfg.extensions.is_empty() {
+                    default_extensions_for_language(&lang)
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect()
+                } else {
+                    cfg.extensions
+                };
+                self.try_install_native(NativeGrammarSpec {
+                    language: lang,
+                    library_path,
+                    symbol,
+                    highlights_path: hl_path,
+                    extensions,
+                });
+            }
+        }
+
         let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         files.sort();
         for file in files {
@@ -167,16 +419,20 @@ impl GrammarPackRegistry {
                 continue;
             }
             self.try_load_file(
+                subdir,
                 &file,
                 has_highlights.then_some(dir_lang.as_deref()).flatten(),
             );
         }
     }
 
-    fn try_load_file(&mut self, path: &Path, subdir_lang: Option<&str>) {
+    fn try_load_file(&mut self, parent_dir: &Path, path: &Path, subdir_lang: Option<&str>) {
         let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
             return;
         };
+        if path.file_name().is_some_and(|n| n == "grammars.json") {
+            return;
+        }
         if ext.eq_ignore_ascii_case("json") {
             let Some(bytes) = read_bounded_regular_file(path, MAX_GRAMMAR_JSON_BYTES) else {
                 return;
@@ -191,10 +447,53 @@ impl GrammarPackRegistry {
             for item in &grammar.extensions {
                 let normalized = item.trim().trim_start_matches('.').to_ascii_lowercase();
                 if !normalized.is_empty() && normalized.len() <= 16 {
-                    self.ext_to_lang.insert(normalized, lang.clone());
+                    self.ext_to_lang
+                        .entry(normalized)
+                        .or_insert_with(|| lang.clone());
                 }
             }
             self.declarative.insert(lang, grammar);
+        } else if ext.eq_ignore_ascii_case(std::env::consts::DLL_EXTENSION) {
+            let Some(lang) = normalize_native_lib_language(path) else {
+                return;
+            };
+            if self.native_loaded.contains_key(&lang) {
+                return;
+            }
+            let hl_path = if subdir_lang.is_some() {
+                let candidate = parent_dir.join("highlights.scm");
+                std::fs::symlink_metadata(&candidate)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                    .then_some(candidate)
+            } else {
+                let flat = parent_dir.join(format!("{lang}.scm"));
+                let nested = parent_dir.join(&lang).join("highlights.scm");
+                if std::fs::symlink_metadata(&flat)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                {
+                    Some(flat)
+                } else if std::fs::symlink_metadata(&nested)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                {
+                    Some(nested)
+                } else {
+                    None
+                }
+            };
+            let Some(highlights_path) = hl_path else {
+                return;
+            };
+            let extensions = default_extensions_for_language(&lang)
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            self.try_install_native(NativeGrammarSpec {
+                symbol: default_symbol_for_language(&lang),
+                language: lang,
+                library_path: path.to_path_buf(),
+                highlights_path,
+                extensions,
+            });
         } else if ext.eq_ignore_ascii_case("wasm") {
             let Some(size) = validate_wasm_header(path, MAX_GRAMMAR_WASM_BYTES) else {
                 return;
@@ -220,6 +519,47 @@ impl GrammarPackRegistry {
                 },
             );
         }
+    }
+}
+
+fn normalize_native_lib_language(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let stripped = stem
+        .strip_prefix("libtree-sitter-")
+        .or_else(|| stem.strip_prefix("tree-sitter-"))
+        .or_else(|| stem.strip_prefix("lib"))
+        .unwrap_or(stem)
+        .to_ascii_lowercase();
+    (!stripped.is_empty() && stripped.len() <= 48).then_some(stripped)
+}
+
+pub fn default_extensions_for_language(lang: &str) -> &'static [&'static str] {
+    match lang {
+        "rust" => &["rs"],
+        "typescript" => &["ts", "mts", "cts"],
+        "tsx" => &["tsx"],
+        "javascript" => &["js", "mjs", "cjs", "jsx"],
+        "python" => &["py", "pyi"],
+        "go" => &["go"],
+        "c" => &["c", "h"],
+        "cpp" => &["cc", "cpp", "cxx", "hpp", "hh", "hxx"],
+        "json" => &["json"],
+        "toml" => &["toml"],
+        "yaml" => &["yml", "yaml"],
+        "markdown" => &["md", "markdown"],
+        "bash" | "shell" | "sh" => &["sh", "bash", "zsh"],
+        "java" => &["java"],
+        "kotlin" => &["kt", "kts"],
+        "swift" => &["swift"],
+        "ruby" => &["rb"],
+        "zig" => &["zig"],
+        "lua" => &["lua"],
+        "html" => &["html", "htm"],
+        "css" => &["css"],
+        "sql" => &["sql"],
+        "proto" | "protobuf" => &["proto"],
+        "nix" => &["nix"],
+        _ => &[],
     }
 }
 
