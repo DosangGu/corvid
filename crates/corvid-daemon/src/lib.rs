@@ -14,7 +14,6 @@ mod workspaces;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::future::Future;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::Arc;
