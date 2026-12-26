@@ -1,20 +1,14 @@
-#[cfg(feature = "compio")]
 mod pipe;
 pub mod security;
 mod storage;
 
-#[cfg(feature = "compio")]
 use std::path::Path;
-#[cfg(feature = "compio")]
 use std::time::Duration;
 
-#[cfg(feature = "compio")]
 use anyhow::Result;
 
-#[cfg(feature = "compio")]
 use crate::COMMAND_TIMEOUT;
 
-#[cfg(feature = "compio")]
 pub use pipe::{CompioPipeListener, child_stdio_pipe, open_compio_pipe, open_scoped};
 pub use storage::{StateDirectory, check_component, require_local_acl_volume};
 
@@ -29,7 +23,6 @@ pub enum DaemonPipe {
 }
 
 impl DaemonPipe {
-    #[cfg(feature = "compio")]
     fn prefix(self) -> &'static str {
         match self {
             Self::Client => "corvid-daemon-v1-client",
@@ -41,7 +34,6 @@ impl DaemonPipe {
         }
     }
 
-    #[cfg(feature = "compio")]
     fn lock_file(self) -> &'static str {
         match self {
             Self::Client => "client.pipe.lock",
@@ -53,7 +45,6 @@ impl DaemonPipe {
         }
     }
 
-    #[cfg(feature = "compio")]
     fn endpoint_file(self) -> &'static str {
         match self {
             Self::Client => "client.pipe",
@@ -65,7 +56,6 @@ impl DaemonPipe {
         }
     }
 
-    #[cfg(feature = "compio")]
     fn bind_compio_inner(
         self,
         runtime: &StateDirectory,
@@ -79,12 +69,10 @@ impl DaemonPipe {
         Ok(listener)
     }
 
-    #[cfg(feature = "compio")]
     pub fn bind_compio(self, runtime: &StateDirectory) -> Result<CompioPipeListener> {
         self.bind_compio_inner(runtime, None)
     }
 
-    #[cfg(feature = "compio")]
     pub fn bind_compio_with_timeout(
         self,
         runtime: &StateDirectory,
@@ -93,7 +81,6 @@ impl DaemonPipe {
         self.bind_compio_inner(runtime, Some(timeout))
     }
 
-    #[cfg(feature = "compio")]
     pub async fn connect_compio(
         self,
         path: &Path,
@@ -147,7 +134,7 @@ pub fn system_directory() -> anyhow::Result<std::path::PathBuf> {
     )))
 }
 
-#[cfg(all(test, feature = "compio"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use compio::BufResult;

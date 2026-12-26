@@ -1,7 +1,4 @@
-#![cfg(all(
-    feature = "compio",
-    any(target_os = "linux", target_os = "macos", windows)
-))]
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 use anyhow::{Context, Result};
 use compio::io::{AsyncRead, AsyncWrite, util::Splittable};

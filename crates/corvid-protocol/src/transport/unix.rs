@@ -1,11 +1,10 @@
 use std::fs::{File, Metadata};
 use std::io::{self, Read, Write};
-#[cfg(all(feature = "compio", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-#[cfg(feature = "compio")]
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -25,7 +24,6 @@ const TRAVERSE_DIRECTORY_FLAGS: OFlag = OFlag::O_PATH
     .union(OFlag::O_CLOEXEC);
 #[cfg(not(target_os = "linux"))]
 const TRAVERSE_DIRECTORY_FLAGS: OFlag = DIRECTORY_FLAGS;
-#[cfg(feature = "compio")]
 const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Best-effort path lookup for local launch/upgrade clients. This PID-only
@@ -58,7 +56,6 @@ pub enum SocketRole {
     Extension,
 }
 
-#[cfg(feature = "compio")]
 impl SocketRole {
     fn name(self) -> &'static str {
         match self {
@@ -304,12 +301,10 @@ impl RuntimeDir {
             .with_context(|| format!("acquiring {name}"))
     }
 
-    #[cfg(feature = "compio")]
     pub async fn connect(&self, role: SocketRole) -> Result<compio::net::UnixStream> {
         self.connect_compio(role).await
     }
 
-    #[cfg(feature = "compio")]
     pub async fn connect_compio(&self, role: SocketRole) -> Result<compio::net::UnixStream> {
         let path = self.checked_socket_path(role)?;
         let stream = compio::time::timeout(
@@ -323,7 +318,6 @@ impl RuntimeDir {
         Ok(stream)
     }
 
-    #[cfg(feature = "compio")]
     fn checked_socket_path(&self, role: SocketRole) -> Result<PathBuf> {
         let path = self.socket_path(role)?;
         let stat = rustix::fs::statat(
@@ -347,7 +341,6 @@ impl RuntimeDir {
         Ok(path)
     }
 
-    #[cfg(feature = "compio")]
     fn socket_path(&self, role: SocketRole) -> Result<PathBuf> {
         #[cfg(target_os = "linux")]
         {
@@ -535,7 +528,6 @@ fn validate_private_file_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "compio")]
 fn check_socket_stat(stat: &rustix::fs::Stat, uid: u32) -> Result<()> {
     let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
     let mode = rustix::fs::Mode::from_raw_mode(stat.st_mode).bits() & 0o777;
@@ -546,7 +538,6 @@ fn check_socket_stat(stat: &rustix::fs::Stat, uid: u32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "compio")]
 fn authenticate(stream: &impl AsFd, uid: u32) -> Result<()> {
     #[cfg(target_os = "linux")]
     let peer_uid = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
@@ -567,12 +558,10 @@ pub struct Instance<'a> {
 }
 
 impl Instance<'_> {
-    #[cfg(feature = "compio")]
     pub async fn bind(&self, role: SocketRole) -> Result<CompioBoundSocket<'_>> {
         self.bind_compio(role).await
     }
 
-    #[cfg(feature = "compio")]
     pub async fn bind_compio(&self, role: SocketRole) -> Result<CompioBoundSocket<'_>> {
         let (listener, name, device, inode) = self.runtime.bind_compio_raw(role).await?;
         Ok(SocketListener {
@@ -585,7 +574,6 @@ impl Instance<'_> {
     }
 }
 
-#[cfg(feature = "compio")]
 pub(crate) struct OwnedCompioSocket {
     // Field drop order is significant: unlink the socket while `_lock` and
     // `runtime.directory` are still open.
@@ -597,7 +585,6 @@ pub(crate) struct OwnedCompioSocket {
     runtime: RuntimeDir,
 }
 
-#[cfg(feature = "compio")]
 impl OwnedCompioSocket {
     pub(crate) async fn bind(dir: &Path, role: SocketRole) -> Result<Self> {
         let runtime = RuntimeDir::create_all(dir)?;
@@ -626,7 +613,6 @@ impl OwnedCompioSocket {
     }
 }
 
-#[cfg(feature = "compio")]
 impl Drop for OwnedCompioSocket {
     fn drop(&mut self) {
         let _ = unlink_if_same(
@@ -638,7 +624,6 @@ impl Drop for OwnedCompioSocket {
     }
 }
 
-#[cfg(feature = "compio")]
 impl RuntimeDir {
     async fn bind_compio_raw(
         &self,
@@ -715,7 +700,6 @@ impl RuntimeDir {
     }
 }
 
-#[cfg(feature = "compio")]
 fn create_staging_dir(parent: BorrowedFd<'_>) -> Result<(String, File)> {
     for _ in 0..8 {
         let bytes = uuid::Uuid::new_v4();
@@ -734,7 +718,6 @@ fn create_staging_dir(parent: BorrowedFd<'_>) -> Result<(String, File)> {
     bail!("could not allocate staged socket directory")
 }
 
-#[cfg(feature = "compio")]
 async fn remove_stale<S>(
     dir: BorrowedFd<'_>,
     name: &str,
@@ -789,10 +772,8 @@ pub struct SocketListener<'a, L> {
     inode: u64,
 }
 
-#[cfg(feature = "compio")]
 pub type CompioBoundSocket<'a> = SocketListener<'a, compio::net::UnixListener>;
 
-#[cfg(feature = "compio")]
 impl CompioBoundSocket<'_> {
     /// A rejected peer yields `None`. Listener errors remain separate.
     pub async fn accept(&self) -> Result<Option<compio::net::UnixStream>> {

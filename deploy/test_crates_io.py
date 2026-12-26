@@ -62,6 +62,30 @@ class CratesIoCacheTests(unittest.TestCase):
         with patch.dict("os.environ", {"CARGO_HOME": ""}):
             self.assertEqual(crates_io.cargo_home(), Path.home() / ".cargo")
 
+    def test_find_package_warnings_filters_to_workspace_crates(self):
+        output = "\n".join(
+            [
+                "\x1b[33mwarning\x1b[0m: `corvid-protocol` (lib) generated 4 warnings",
+                "warning: `corvid-protocol` (manifest) generated 1 warning",
+                "warning: `third-party-crate` (lib) generated 2 warnings",
+                "warning: `corvid-tui` (bin \"corvid\") generated 0 warnings",
+            ]
+        )
+        self.assertEqual(
+            crates_io.find_package_warnings(output, ["corvid-protocol", "corvid-tui"]),
+            [
+                "warning: `corvid-protocol` (lib) generated 4 warnings",
+                "warning: `corvid-protocol` (manifest) generated 1 warning",
+            ],
+        )
+
+    def test_find_package_warnings_clean_output(self):
+        output = "   Compiling corvid-protocol v0.23.3\n    Finished `dev` profile\n"
+        self.assertEqual(
+            crates_io.find_package_warnings(output, ["corvid-protocol"]),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

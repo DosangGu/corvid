@@ -30,7 +30,6 @@ plugin-runtime = [
     "dep:corvid-hub",
     "dep:corvid-sandbox",
     "dep:nix",
-    "corvid-protocol/compio",
 ]
 
 [dependencies]
