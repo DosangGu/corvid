@@ -323,9 +323,9 @@ jobs:
             echo "Tokio is present in the native dependency graph" >&2
             exit 1
           fi
-      - name: Compile the protocol library with only the Compio backend
+      - name: Check minimal protocol library build
         if: needs.changes.outputs.daemon == 'true'
-        run: cargo check --locked -p corvid-protocol --no-default-features --features compio --lib
+        run: cargo clippy --locked -p corvid-protocol --no-default-features --lib -- -D warnings
       - name: Core and daemon clippy and tests
         if: needs.changes.outputs.daemon == 'true'
         run: |

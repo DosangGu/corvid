@@ -9,20 +9,16 @@ use super::security::{PrivateDescriptor, current_user, verify_private};
 
 const COMPANION_PREFIX: &str = "corvid-v1";
 
-#[cfg(feature = "compio")]
 #[path = "compio_pipe.rs"]
 mod compio_pipe;
 
-#[cfg(feature = "compio")]
 pub use compio_pipe::{CompioPipeListener, child_stdio_pipe};
 
 /// Connect to the private companion presentation pipe using Compio.
-#[cfg(feature = "compio")]
 pub async fn open_compio_pipe(instance: &str) -> Result<compio::fs::named_pipe::NamedPipeClient> {
     open_scoped(COMPANION_PREFIX, instance).await
 }
 
-#[cfg(feature = "compio")]
 pub async fn open_scoped(
     prefix: &str,
     instance: &str,
@@ -66,7 +62,7 @@ fn pipe_name(prefix: &str, user: &str, instance: &str) -> Result<String> {
     Ok(name)
 }
 
-#[cfg(all(test, feature = "compio"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use compio::buf::BufResult;

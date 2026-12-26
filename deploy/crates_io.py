@@ -5,12 +5,31 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import sys
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
 from release import ROOT, validate
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+PACKAGE_WARNING_SUMMARY_RE = re.compile(
+    r"^warning: `([^`]+)` \(([^)]+)\) generated (\d+) warnings?(?:\s|$)"
+)
+
+
+def find_package_warnings(output, names):
+    """Return Cargo warning summary lines targeting any crate in `names`."""
+    target_names = set(names)
+    matches = []
+    for raw_line in output.splitlines():
+        line = ANSI_ESCAPE_RE.sub("", raw_line).strip()
+        match = PACKAGE_WARNING_SUMMARY_RE.match(line)
+        if match and match.group(1) in target_names and int(match.group(3)) > 0:
+            matches.append(line)
+    return matches
 
 
 def package_arguments(names):
@@ -52,11 +71,25 @@ def clear_packaged_crate_cache(names, version):
 
 def verify(names, version, target):
     clear_packaged_crate_cache(names, version)
-    subprocess.run(
+    process = subprocess.Popen(
         ["cargo", "package", "--locked", "--registry", "crates-io",
          "--no-default-features", *package_arguments(names)],
-        cwd=ROOT, check=True,
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
     )
+    output_lines = []
+    assert process.stdout is not None
+    for line in process.stdout:
+        sys.stdout.write(line)
+        output_lines.append(line)
+    if process.wait() != 0:
+        raise subprocess.CalledProcessError(process.returncode, process.args)
+    warnings = find_package_warnings("".join(output_lines), names)
+    if warnings:
+        joined = "\n".join(warnings)
+        raise ValueError(f"Packaged workspace crates emitted warnings:\n{joined}")
     binary = target / "debug" / ("corvid.exe" if os.name == "nt" else "corvid")
     actual = subprocess.check_output([binary, "--version"], text=True, cwd=target).strip()
     if actual != f"corvid {version}":

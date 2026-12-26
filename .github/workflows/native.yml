@@ -76,12 +76,12 @@ jobs:
       - name: Build Desktop and plugins
         id: build-desktop
         run: cargo build --locked --release --target ${{ matrix.desktop }} -p corvid-tui -p corvid-daemon -p corvid-desktop -p corvid-agent-deck-ui -p corvid-ai-agents
-      - name: Verify the Compio-only build and Linux dependency graphs
+      - name: Verify minimal protocol build and Linux dependency graphs
         if: inputs.qualify
         shell: bash
         run: |
           set -euo pipefail
-          cargo check --locked --release --target ${{ matrix.desktop }} -p corvid-protocol --no-default-features --features compio --lib
+          cargo clippy --locked --release --target ${{ matrix.desktop }} -p corvid-protocol --no-default-features --lib -- -D warnings
           cargo tree --locked --target ${{ matrix.desktop }} --workspace --all-features --edges normal,build,dev \
             --prefix none --format '{p}' > "$RUNNER_TEMP/corvid-native-deps.txt"
           if grep -E '^tokio( |[-_])' "$RUNNER_TEMP/corvid-native-deps.txt"; then
@@ -310,13 +310,13 @@ jobs:
         id: build
         run: cargo build --locked --release --target ${{ matrix.target }} -p corvid-tui -p corvid-daemon -p corvid-desktop -p corvid-agent-deck-ui -p corvid-ai-agents -p corvid-update
       - &compio-checks
-        name: Verify the Compio-only build and native dependency graph
+        name: Verify minimal protocol build and native dependency graph
         if: inputs.qualify
         shell: bash
         env:
           CORVID_NATIVE_TARGET: ${{ matrix.target }}
         run: |
-          cargo check --locked --release --target "$CORVID_NATIVE_TARGET" -p corvid-protocol --no-default-features --features compio --lib
+          cargo clippy --locked --release --target "$CORVID_NATIVE_TARGET" -p corvid-protocol --no-default-features --lib -- -D warnings
           cargo tree --locked --target "$CORVID_NATIVE_TARGET" --workspace --all-features --edges normal,build,dev \
             --prefix none --format '{p}' > "$RUNNER_TEMP/corvid-native-deps.txt"
           if grep -E '^tokio( |[-_])' "$RUNNER_TEMP/corvid-native-deps.txt"; then

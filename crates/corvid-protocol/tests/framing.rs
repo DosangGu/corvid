@@ -405,10 +405,7 @@ fn terminal_history_allows_full_capacity_while_keeping_standard_limit() {
     ));
 }
 
-#[cfg(all(
-    feature = "compio",
-    any(target_os = "linux", target_os = "macos", windows)
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod compio_framing {
     use compio::runtime::Runtime;
     use corvid_protocol::{CompioFrameReader, CompioFrameWriter};
