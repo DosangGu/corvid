@@ -298,6 +298,56 @@ impl ExtensionRegistry {
         &self.command_entries
     }
 
+    pub fn file_viewer_pane(
+        &self,
+    ) -> Option<(&DiscoveredPlugin, &crate::manifest::PaneContribution)> {
+        let mut best: Option<(&DiscoveredPlugin, &crate::manifest::PaneContribution)> = None;
+        for plugin in &self.plugins {
+            if !self.is_enabled(&plugin.manifest.id)
+                || !plugin
+                    .manifest
+                    .kind
+                    .contains(&crate::manifest::PluginKind::Pane)
+                || !plugin
+                    .manifest
+                    .permissions
+                    .contains(&PluginPermission::UiPane)
+                || !plugin
+                    .manifest
+                    .permissions
+                    .contains(&PluginPermission::ReadWorkspaceFiles)
+            {
+                continue;
+            }
+            let Some(pane) = plugin
+                .manifest
+                .contributions
+                .panes
+                .iter()
+                .find(|pane| pane.handles_file_links)
+            else {
+                continue;
+            };
+            let rank = (
+                plugin.manifest.trust != PluginTrust::Bundled,
+                plugin.manifest.id.as_str(),
+            );
+            let replace = match best {
+                None => true,
+                Some((current, _)) => {
+                    rank < (
+                        current.manifest.trust != PluginTrust::Bundled,
+                        current.manifest.id.as_str(),
+                    )
+                }
+            };
+            if replace {
+                best = Some((plugin, pane));
+            }
+        }
+        best
+    }
+
     pub fn can_provide_service(&self, plugin_id: &str, service_id: &str) -> bool {
         self.has_permission(plugin_id, PluginPermission::ServiceProvide)
             && self
@@ -570,12 +620,114 @@ mod tests {
 
         let plan = registry.startup_order_for_scope(Some(PluginScope::Local));
         assert!(plan.blocked.is_empty());
+        assert!(
+            plan.ordered_plugin_ids
+                .contains(&"corvid.ai-agents".to_owned())
+        );
+        assert!(
+            plan.ordered_plugin_ids
+                .contains(&"corvid.agent-deck".to_owned())
+        );
+        let ai_pos = plan
+            .ordered_plugin_ids
+            .iter()
+            .position(|id| id == "corvid.ai-agents")
+            .unwrap();
+        let deck_pos = plan
+            .ordered_plugin_ids
+            .iter()
+            .position(|id| id == "corvid.agent-deck")
+            .unwrap();
+        assert!(ai_pos < deck_pos);
+        if registry
+            .plugins()
+            .iter()
+            .any(|p| p.manifest.id == "corvid.code-reader")
+        {
+            assert!(
+                plan.ordered_plugin_ids
+                    .contains(&"corvid.code-reader".to_owned())
+            );
+            let (viewer, pane) = registry
+                .file_viewer_pane()
+                .expect("corvid.code-reader should register file_viewer_pane");
+            assert_eq!(viewer.manifest.id, "corvid.code-reader");
+            assert_eq!(pane.view_kind, crate::FILE_VIEWER_VIEW_KIND);
+            assert!(pane.handles_file_links);
+        }
+    }
+
+    #[test]
+    fn file_viewer_pane_prefers_bundled_and_checks_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled_dir = dir.path().join("bundled");
+        let user_dir = dir.path().join("user");
+        let mk_plugin = |root: &Path, folder: &str, id: &str, trust: &str, perms: &str| {
+            let pdir = root.join(folder);
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(
+                pdir.join("plugin.json"),
+                format!(
+                    r#"{{
+                        "schema_version": 1,
+                        "id": "{id}",
+                        "name": "{id}",
+                        "version": "0.1.0",
+                        "publisher": "test",
+                        "trust": "{trust}",
+                        "kind": ["pane"],
+                        "min_corvid_version": "0.15.0",
+                        "entrypoint": {{ "unix": "bin" }},
+                        "permissions": [{perms}],
+                        "contributions": {{
+                            "panes": [{{ "view_kind": "file_viewer", "title": "Viewer", "handles_file_links": true }}]
+                        }}
+                    }}"#
+                ),
+            )
+            .unwrap();
+        };
+        mk_plugin(
+            &user_dir,
+            "user-viewer",
+            "community.viewer",
+            "user",
+            r#""ui.pane", "read.workspace_files""#,
+        );
+        mk_plugin(
+            &user_dir,
+            "no-read",
+            "community.no-read",
+            "user",
+            r#""ui.pane""#,
+        );
+        let reg_user = ExtensionRegistry::discover_in_dirs_for_scope(
+            &[],
+            std::slice::from_ref(&user_dir),
+            None,
+            PluginScope::Local,
+        );
         assert_eq!(
-            plan.ordered_plugin_ids,
-            vec![
-                "corvid.ai-agents".to_owned(),
-                "corvid.agent-deck".to_owned()
-            ]
+            reg_user.file_viewer_pane().unwrap().0.manifest.id,
+            "community.viewer"
+        );
+
+        mk_plugin(
+            &bundled_dir,
+            "bundled-viewer",
+            "corvid.viewer",
+            "bundled",
+            r#""ui.pane", "read.workspace_files""#,
+        );
+        let reg_both = ExtensionRegistry::discover_in_dirs_for_scope(
+            &[bundled_dir],
+            &[user_dir],
+            None,
+            PluginScope::Local,
+        );
+        assert_eq!(
+            reg_both.file_viewer_pane().unwrap().0.manifest.id,
+            "corvid.viewer"
         );
     }
 

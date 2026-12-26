@@ -24,6 +24,7 @@ exceptions = [
     { crate = "corvid-plugin-sdk", allow = ["GPL-3.0-or-later"] },
     { crate = "corvid-agent-deck-ui", allow = ["GPL-3.0-or-later"] },
     { crate = "corvid-ai-agents", allow = ["GPL-3.0-or-later"] },
+    { crate = "corvid-code-reader", allow = ["GPL-3.0-or-later"] },
     # Existing transitive MPL-2.0 dependencies; require explicit review before adding new ones.
     { crate = "cbindgen", allow = ["MPL-2.0"] },
     { crate = "dwrote", allow = ["MPL-2.0"] },

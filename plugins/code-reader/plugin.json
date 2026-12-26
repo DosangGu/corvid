@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "id": "corvid.code-reader",
+  "name": "Code Reader",
+  "version": "0.23.3",
+  "publisher": "corvid",
+  "trust": "bundled",
+  "kind": ["pane"],
+  "scope": ["local"],
+  "min_corvid_version": "0.23.0",
+  "entrypoint": {
+    "unix": "corvid-code-reader",
+    "windows": "corvid-code-reader.exe",
+    "args": []
+  },
+  "sandbox": {
+    "profile": "offscreen-pane",
+    "read_config_subdirs": ["grammars"]
+  },
+  "permissions": [
+    "ui.pane",
+    "ui.commands",
+    "read.workspace_files",
+    "read.workspace_git"
+  ],
+  "contributions": {
+    "panes": [
+      {
+        "view_kind": "file_viewer",
+        "title": "File Viewer",
+        "icon": "file-code",
+        "handles_file_links": true
+      }
+    ],
+    "commands": [
+      {
+        "id": "open-file-viewer",
+        "title": "Open File Viewer",
+        "action": "open_file_viewer"
+      }
+    ]
+  }
+}

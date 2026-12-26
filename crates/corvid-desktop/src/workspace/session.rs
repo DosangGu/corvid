@@ -882,12 +882,18 @@ impl WorkspaceView {
             });
         } else {
             let workspace = cx.weak_entity();
+            let workspace_links = cx.weak_entity();
             self.terminal = Some(cx.new(|cx| {
                 let mut view = TerminalView::new(session, pane, self.windows.clone(), window, cx);
                 view.set_pending_pane_pointer(pending);
                 view.set_leader_active(leader, cx);
                 view.set_leader_handler(Rc::new(move |text, window, cx| {
                     let _ = workspace.update(cx, |view, cx| view.leader_text(text, window, cx));
+                }));
+                view.set_file_link_handler(Rc::new(move |req, window, cx| {
+                    workspace_links
+                        .update(cx, |view, cx| view.open_file_in_viewer(req, window, cx))
+                        .unwrap_or(false)
                 }));
                 view
             }));

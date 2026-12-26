@@ -1,3 +1,4 @@
+pub use corvid_extension_host::{FILE_VIEWER_VIEW_KIND, FileViewerState};
 use corvid_extension_host::{PluginSurfaceShm, SurfaceLayout};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::pane_host_request::Action as WireHostAction;

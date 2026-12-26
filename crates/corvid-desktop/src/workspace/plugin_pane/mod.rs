@@ -221,17 +221,41 @@ impl PluginPaneView {
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
+        let state_changed = self.state_json != state_json;
         if self.title != title {
             self.title = title;
             changed = true;
         }
-        if self.state_json != state_json {
+        if state_changed {
             self.state_json = state_json;
             changed = true;
         }
         if self.status_summary != status_summary {
             self.status_summary = status_summary;
             changed = true;
+        }
+        if state_changed
+            && self.attached
+            && let Some(handle) = self.extension_handle()
+        {
+            let ui = self.session.ui();
+            let host_id = ui.host_id.unwrap_or_else(|| Uuid::nil().to_string());
+            let palette = map_theme_palette(cx.global::<Appearance>().palette());
+            let attach_req = AttachPluginPane {
+                instance_id: self.instance_id.to_string(),
+                host_id,
+                workspace_id: self.selection.workspace_id.clone(),
+                tab_id: self.selection.tab_id.clone(),
+                pane_id: self.selection.pane_id.clone(),
+                view_kind: self.view_kind.clone(),
+                title: (!self.title.is_empty()).then(|| self.title.clone()),
+                state_json: self.state_json.clone(),
+                theme: Some(palette),
+                width_px: self.surface_width_px.max(1),
+                height_px: self.surface_height_px.max(1),
+                scale_factor: self.surface_scale,
+            };
+            let _ = handle.reattach_plugin_pane_state(&self.plugin_id, attach_req);
         }
         if changed {
             cx.notify();

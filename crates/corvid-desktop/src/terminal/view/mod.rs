@@ -44,6 +44,16 @@ type CellRange = Range<CellPosition>;
 pub(crate) type SurfaceGeometry = (Bounds<Pixels>, Metrics);
 type LeaderTextHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileLinkOpenRequest {
+    pub(crate) path: String,
+    pub(crate) start_line: Option<u32>,
+    pub(crate) end_line: Option<u32>,
+    pub(crate) source_uri: Option<String>,
+}
+
+pub(crate) type FileLinkHandler = Rc<dyn Fn(FileLinkOpenRequest, &mut Window, &mut App) -> bool>;
+
 pub struct TerminalView {
     focus: FocusHandle,
     session: Session,
@@ -52,6 +62,7 @@ pub struct TerminalView {
     marked: String,
     leader_active: bool,
     leader_handler: Option<LeaderTextHandler>,
+    file_link_handler: Option<FileLinkHandler>,
     pending_pane_pointer: Option<PendingPanePointer>,
     surface: Cell<Option<SurfaceGeometry>>,
     displayed: RefCell<Option<DisplayedScreen>>,
@@ -253,6 +264,7 @@ impl TerminalView {
             marked: String::new(),
             leader_active: false,
             leader_handler: None,
+            file_link_handler: None,
             pending_pane_pointer: None,
             surface: Cell::new(None),
             displayed: RefCell::new(None),
@@ -319,6 +331,47 @@ impl TerminalView {
 
     pub(crate) fn set_leader_handler(&mut self, handler: LeaderTextHandler) {
         self.leader_handler = Some(handler);
+    }
+
+    pub(crate) fn set_file_link_handler(&mut self, handler: FileLinkHandler) {
+        self.file_link_handler = Some(handler);
+    }
+
+    fn can_preview_in_file_viewer(&self) -> bool {
+        let ui = self.session.ui();
+        self.file_link_handler.is_some()
+            && ui.connected
+            && !ui.changing
+            && ui.plugin_panes_supported
+            && self
+                .windows
+                .plugin_snapshot()
+                .registry
+                .file_viewer_pane()
+                .is_some()
+    }
+
+    fn try_open_in_file_viewer(
+        &self,
+        path: &str,
+        anchor: Option<link_policy::FileLineAnchor>,
+        source_uri: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(handler) = self.file_link_handler.clone() else {
+            return false;
+        };
+        handler(
+            FileLinkOpenRequest {
+                path: path.to_owned(),
+                start_line: anchor.map(|a| a.start_line),
+                end_line: anchor.and_then(|a| a.end_line),
+                source_uri: source_uri.map(str::to_owned),
+            },
+            window,
+            cx,
+        )
     }
 
     fn explicit_history_browse(&self) -> bool {
@@ -1009,7 +1062,13 @@ impl Render for TerminalView {
         )
         .size_full();
         let hovered_link = self.current_hovered_link();
-        let link_preview = hovered_link.as_ref().map(|link| link.target.preview_hint());
+        let viewer_available = hovered_link
+            .as_ref()
+            .is_some_and(|link| link.target.is_remote_file())
+            && self.can_preview_in_file_viewer();
+        let link_preview = hovered_link
+            .as_ref()
+            .map(|link| link.target.preview_hint_with_viewer(viewer_available));
         let cursor_style = if hovered_link.is_some() {
             Some(gpui::CursorStyle::PointingHand)
         } else {

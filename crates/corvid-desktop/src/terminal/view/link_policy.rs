@@ -6,17 +6,35 @@ use url::Url;
 
 use super::TerminalView;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileLineAnchor {
+    pub start_line: u32,
+    pub end_line: Option<u32>,
+}
+
+impl FileLineAnchor {
+    pub(super) fn format_suffix(self) -> String {
+        match self.end_line {
+            Some(end) if end > self.start_line => format!(":{}-{}", self.start_line, end),
+            _ => format!(":{}", self.start_line),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LinkTarget {
     External(String),
     LocalFile {
         uri: String,
         display: String,
+        anchor: Option<FileLineAnchor>,
     },
     RemoteFile {
         uri: String,
         host: Option<String>,
         path: String,
+        anchor: Option<FileLineAnchor>,
+        is_unc: bool,
     },
 }
 
@@ -24,11 +42,23 @@ impl LinkTarget {
     pub(super) fn preview_label(&self) -> String {
         match self {
             Self::External(url) => url.clone(),
-            Self::LocalFile { display, .. } => display.clone(),
-            Self::RemoteFile { host, path, .. } => match host {
-                Some(host) => format!("remote ({host}): {path}"),
-                None => format!("remote: {path}"),
+            Self::LocalFile {
+                display, anchor, ..
+            } => match anchor {
+                Some(anchor) => format!("{display}{}", anchor.format_suffix()),
+                None => display.clone(),
             },
+            Self::RemoteFile {
+                host, path, anchor, ..
+            } => {
+                let suffix = anchor
+                    .map(FileLineAnchor::format_suffix)
+                    .unwrap_or_default();
+                match host {
+                    Some(host) => format!("remote ({host}): {path}{suffix}"),
+                    None => format!("remote: {path}{suffix}"),
+                }
+            }
         }
     }
 
@@ -38,20 +68,116 @@ impl LinkTarget {
 }
 
 impl LinkTarget {
-    pub(super) fn preview_hint(&self) -> String {
-        let action = if self.is_remote_file() {
-            if cfg!(target_os = "macos") {
-                "Cmd+Click to copy path"
-            } else {
-                "Ctrl+Click to copy path"
+    pub(super) fn preview_hint_with_viewer(&self, viewer_available: bool) -> String {
+        let action = match self {
+            Self::RemoteFile { is_unc, .. } => {
+                if viewer_available && !is_unc {
+                    if cfg!(target_os = "macos") {
+                        "Cmd+Click to view file"
+                    } else {
+                        "Ctrl+Click to view file"
+                    }
+                } else if cfg!(target_os = "macos") {
+                    "Cmd+Click to copy path"
+                } else {
+                    "Ctrl+Click to copy path"
+                }
             }
-        } else if cfg!(target_os = "macos") {
-            "Cmd+Click"
-        } else {
-            "Ctrl+Click"
+            _ => {
+                if cfg!(target_os = "macos") {
+                    "Cmd+Click"
+                } else {
+                    "Ctrl+Click"
+                }
+            }
         };
         format!("{} · {action}", self.preview_label())
     }
+}
+
+const MAX_LINE_ANCHOR: u32 = 10_000_000;
+
+fn parse_line_number(raw: &str) -> Option<u32> {
+    let trimmed = raw.strip_prefix(['L', 'l']).unwrap_or(raw);
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = trimmed.parse::<u32>().ok()?;
+    (1..=MAX_LINE_ANCHOR).contains(&n).then_some(n)
+}
+
+fn parse_fragment_line_anchor(fragment: Option<&str>) -> Option<FileLineAnchor> {
+    let frag = fragment?.trim();
+    if frag.is_empty() {
+        return None;
+    }
+    if let Some((start_raw, end_raw)) = frag.split_once('-') {
+        let start_line = parse_line_number(start_raw)?;
+        let end_line = parse_line_number(end_raw)?;
+        if end_line < start_line {
+            return None;
+        }
+        return Some(FileLineAnchor {
+            start_line,
+            end_line: (end_line > start_line).then_some(end_line),
+        });
+    }
+    let start_line = parse_line_number(frag)?;
+    Some(FileLineAnchor {
+        start_line,
+        end_line: None,
+    })
+}
+
+fn split_trailing_line_col_anchor(path: &str) -> (String, Option<FileLineAnchor>) {
+    let bytes = path.as_bytes();
+    let drive_prefix_len = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    {
+        2
+    } else if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        3
+    } else {
+        0
+    };
+    let tail = &path[drive_prefix_len..];
+    let Some((before_last, last)) = tail.rsplit_once(':') else {
+        return (path.to_owned(), None);
+    };
+    if last.is_empty() || !last.bytes().all(|b| b.is_ascii_digit()) {
+        return (path.to_owned(), None);
+    }
+    if let Some((before_line, line_raw)) = before_last.rsplit_once(':')
+        && !line_raw.is_empty()
+        && line_raw.bytes().all(|b| b.is_ascii_digit())
+        && !before_line.is_empty()
+        && let Ok(line) = line_raw.parse::<u32>()
+        && (1..=MAX_LINE_ANCHOR).contains(&line)
+    {
+        return (
+            format!("{}{}", &path[..drive_prefix_len], before_line),
+            Some(FileLineAnchor {
+                start_line: line,
+                end_line: None,
+            }),
+        );
+    }
+    if !before_last.is_empty()
+        && let Ok(line) = last.parse::<u32>()
+        && (1..=MAX_LINE_ANCHOR).contains(&line)
+    {
+        return (
+            format!("{}{}", &path[..drive_prefix_len], before_last),
+            Some(FileLineAnchor {
+                start_line: line,
+                end_line: None,
+            }),
+        );
+    }
+    (path.to_owned(), None)
 }
 
 pub(super) fn link_modifier(modifiers: Modifiers) -> bool {
@@ -86,7 +212,16 @@ pub(super) fn classify_explicit_uri(raw: &str, remote_host: Option<&str>) -> Opt
             Some(LinkTarget::External(uri.into()))
         }
         "file" => {
-            let path = decode_file_uri_path(&uri);
+            let raw_path = decode_file_uri_path(&uri);
+            if raw_path.is_empty() || has_unsafe_path_chars(&raw_path) {
+                return None;
+            }
+            let fragment_anchor = parse_fragment_line_anchor(uri.fragment());
+            let (path, anchor) = if fragment_anchor.is_some() {
+                (raw_path, fragment_anchor)
+            } else {
+                split_trailing_line_col_anchor(&raw_path)
+            };
             if path.is_empty() || has_unsafe_path_chars(&path) {
                 return None;
             }
@@ -103,6 +238,8 @@ pub(super) fn classify_explicit_uri(raw: &str, remote_host: Option<&str>) -> Opt
                     uri: uri.into(),
                     host,
                     path,
+                    anchor,
+                    is_unc: false,
                 });
             }
             let has_double_slash_path = target
@@ -137,12 +274,15 @@ pub(super) fn classify_explicit_uri(raw: &str, remote_host: Option<&str>) -> Opt
                     uri: uri.into(),
                     host: unc_host,
                     path,
+                    anchor,
+                    is_unc: true,
                 });
             }
             if is_local_file_host(uri.host_str()) {
                 Some(LinkTarget::LocalFile {
                     uri: uri.into(),
                     display: path,
+                    anchor,
                 })
             } else {
                 let host = uri.host_str().map(str::to_owned);
@@ -153,6 +293,8 @@ pub(super) fn classify_explicit_uri(raw: &str, remote_host: Option<&str>) -> Opt
                     uri: uri.into(),
                     host,
                     path,
+                    anchor,
+                    is_unc: false,
                 })
             }
         }
@@ -375,32 +517,68 @@ impl TerminalView {
                     .detach();
                 }
             }
-            LinkTarget::LocalFile { uri, display } => {
+            LinkTarget::LocalFile {
+                uri,
+                display,
+                anchor,
+            } => {
+                let viewer_available = self.can_preview_in_file_viewer();
+                let mut buttons = vec![
+                    gpui::PromptButton::cancel("Cancel"),
+                    gpui::PromptButton::ok("Reveal in Folder"),
+                    gpui::PromptButton::new("Open"),
+                ];
+                if viewer_available {
+                    buttons.push(gpui::PromptButton::new("Preview in Pane"));
+                }
+                let detail = match anchor {
+                    Some(anchor) => format!("{display}{}", anchor.format_suffix()),
+                    None => display.clone(),
+                };
                 let reply = window.prompt(
-                        gpui::PromptLevel::Info,
-                        "Open local file?",
-                        Some(&format!(
-                            "Target path:\n{display}\n\nReveal in folder is safer than opening directly."
-                        )),
-                        &[
-                            gpui::PromptButton::cancel("Cancel"),
-                            gpui::PromptButton::ok("Reveal in Folder"),
-                            gpui::PromptButton::new("Open"),
-                        ],
-                        cx,
-                    );
-                cx.spawn(async move |_, cx| match reply.await {
+                    gpui::PromptLevel::Info,
+                    "Open local file?",
+                    Some(&format!(
+                        "Target path:\n{detail}\n\nReveal in folder is safer than opening directly."
+                    )),
+                    &buttons,
+                    cx,
+                );
+                cx.spawn_in(window, async move |view, cx| match reply.await {
                     Ok(1) => {
-                        cx.update(|cx| cx.reveal_path(std::path::Path::new(&display)));
+                        let _ = cx.update(|_, cx| cx.reveal_path(std::path::Path::new(&display)));
                     }
                     Ok(2) => {
-                        cx.update(|cx| cx.open_url(&uri));
+                        let _ = cx.update(|_, cx| cx.open_url(&uri));
+                    }
+                    Ok(3) if viewer_available => {
+                        let _ = view.update_in(cx, |this, window, cx| {
+                            if !this.try_open_in_file_viewer(
+                                &display,
+                                anchor,
+                                Some(&uri),
+                                window,
+                                cx,
+                            ) {
+                                cx.write_to_clipboard(ClipboardItem::new_string(display));
+                                this.set_notice("File viewer unavailable; copied path.", cx);
+                            }
+                        });
                     }
                     _ => {}
                 })
                 .detach();
             }
-            LinkTarget::RemoteFile { path, .. } => {
+            LinkTarget::RemoteFile {
+                uri,
+                path,
+                anchor,
+                is_unc,
+                ..
+            } => {
+                if !is_unc && self.try_open_in_file_viewer(&path, anchor, Some(&uri), window, cx) {
+                    return;
+                }
                 cx.write_to_clipboard(ClipboardItem::new_string(path));
                 self.set_notice("Copied remote file path (not opened locally).", cx);
             }
@@ -447,5 +625,64 @@ mod tests {
             classify_explicit_uri("file:///tmp/readme.md", None),
             Some(LinkTarget::LocalFile { .. })
         ));
+    }
+
+    #[test]
+    fn parses_file_line_anchors_and_marks_unc_links() {
+        assert_eq!(
+            classify_explicit_uri("file:///repo/src/main.rs#L10", Some("box")),
+            Some(LinkTarget::RemoteFile {
+                uri: "file:///repo/src/main.rs#L10".into(),
+                host: Some("box".into()),
+                path: "/repo/src/main.rs".into(),
+                anchor: Some(FileLineAnchor {
+                    start_line: 10,
+                    end_line: None,
+                }),
+                is_unc: false,
+            })
+        );
+        assert_eq!(
+            classify_explicit_uri("file:///repo/src/main.rs#L10-L20", Some("box")),
+            Some(LinkTarget::RemoteFile {
+                uri: "file:///repo/src/main.rs#L10-L20".into(),
+                host: Some("box".into()),
+                path: "/repo/src/main.rs".into(),
+                anchor: Some(FileLineAnchor {
+                    start_line: 10,
+                    end_line: Some(20),
+                }),
+                is_unc: false,
+            })
+        );
+        assert_eq!(
+            classify_explicit_uri("file:///repo/src/main.rs:42:5", Some("box")),
+            Some(LinkTarget::RemoteFile {
+                uri: "file:///repo/src/main.rs:42:5".into(),
+                host: Some("box".into()),
+                path: "/repo/src/main.rs".into(),
+                anchor: Some(FileLineAnchor {
+                    start_line: 42,
+                    end_line: None,
+                }),
+                is_unc: false,
+            })
+        );
+
+        let unc = classify_explicit_uri("file:///%5C%5Cevil/share/a.txt", None).unwrap();
+        assert!(matches!(unc, LinkTarget::RemoteFile { is_unc: true, .. }));
+        assert!(unc.preview_hint_with_viewer(true).contains("to copy path"));
+
+        let remote = classify_explicit_uri("file:///repo/src/main.rs#L7", Some("box")).unwrap();
+        assert!(
+            remote
+                .preview_hint_with_viewer(true)
+                .contains("to view file")
+        );
+        assert!(
+            remote
+                .preview_hint_with_viewer(false)
+                .contains("to copy path")
+        );
     }
 }

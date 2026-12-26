@@ -74,6 +74,8 @@ pub struct PaneContribution {
     pub title: String,
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
+    pub handles_file_links: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -743,7 +745,7 @@ pub(crate) mod tests {
         );
         assert!(write("dup-subdir.json", &dup).is_err());
 
-        for folder in ["agent-deck", "ai-agents"] {
+        for folder in ["agent-deck", "ai-agents", "code-reader"] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../plugins/{folder}/plugin.json"));
             if path.is_file() {

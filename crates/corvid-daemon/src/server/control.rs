@@ -216,12 +216,17 @@ impl Control<'_> {
                     let req = req.clone();
                     let metadata = self.metadata.clone();
                     run_blocking_mediation(move || {
-                        let root = crate::workspaces::io::resolve_workspace_root(
-                            &metadata,
-                            &req.workspace_id,
-                        )?;
-                        crate::workspaces::io::read_workspace_file(&root, &req)
-                            .map(Body::WorkspaceReadFileResponse)
+                        let (raw_root, canonical_root) =
+                            crate::workspaces::io::resolve_workspace_roots(
+                                &metadata,
+                                &req.workspace_id,
+                            )?;
+                        crate::workspaces::io::read_workspace_file_in_roots(
+                            &raw_root,
+                            &canonical_root,
+                            &req,
+                        )
+                        .map(Body::WorkspaceReadFileResponse)
                     })
                     .await
                 }

@@ -118,6 +118,69 @@ impl ExtensionServerHandle {
         });
     }
 
+    pub fn reattach_plugin_pane_state(
+        &self,
+        plugin_id: &str,
+        req: AttachPluginPane,
+    ) -> Result<(), ProtocolFault> {
+        let instance_id = Uuid::parse_str(&req.instance_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid instance_id"))?;
+        let _host_id = Uuid::parse_str(&req.host_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid host_id"))?;
+        let _workspace_id = Uuid::parse_str(&req.workspace_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid workspace_id"))?;
+        let _tab_id = Uuid::parse_str(&req.tab_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid tab_id"))?;
+        let _pane_id = Uuid::parse_str(&req.pane_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid pane_id"))?;
+        if !valid_view_kind(&req.view_kind)
+            || req
+                .title
+                .as_deref()
+                .is_some_and(|t| !valid_plugin_pane_title(t))
+            || req
+                .state_json
+                .as_deref()
+                .is_some_and(|s| !valid_plugin_pane_state_json(s))
+        {
+            return Err(ProtocolFault::new(
+                "InvalidArgument",
+                "invalid AttachPluginPane metadata",
+            ));
+        }
+        let pid = plugin_id.to_owned();
+        self.with_state(move |inner| {
+            let Some(peer) = inner.peers.get(&pid) else {
+                return Err(ProtocolFault::new(
+                    "PluginUnavailable",
+                    "plugin peer is not connected",
+                ));
+            };
+            let peer_gen = peer.generation();
+            let tx = peer.tx.clone();
+            let Some(state) = inner.mounted_panes.get(&instance_id) else {
+                return Err(ProtocolFault::new(
+                    "NotFound",
+                    "pane instance is not mounted",
+                ));
+            };
+            if state.plugin_id != pid || state.peer_generation != peer_gen {
+                return Err(ProtocolFault::new(
+                    "Unauthorized",
+                    "pane instance belongs to another plugin session",
+                ));
+            }
+            if !plugin_allows_view_kind(&inner.registry, &pid, &req.view_kind) {
+                return Err(ProtocolFault::new(
+                    "PermissionDenied",
+                    "plugin is not authorized for view_kind",
+                ));
+            }
+            tx.try_send(OutboundCommand::AttachPluginPane(req))
+                .map_err(|_| ProtocolFault::new("Overloaded", "plugin outbound queue full"))
+        })
+    }
+
     pub fn configure_pane_surface(
         &self,
         plugin_id: &str,

@@ -72,6 +72,13 @@ pub(crate) fn resolve_workspace_root(
     metadata: &MetadataView,
     workspace_id: &str,
 ) -> Result<PathBuf, ProtocolFault> {
+    resolve_workspace_roots(metadata, workspace_id).map(|(_, canonical)| canonical)
+}
+
+pub(crate) fn resolve_workspace_roots(
+    metadata: &MetadataView,
+    workspace_id: &str,
+) -> Result<(PathBuf, PathBuf), ProtocolFault> {
     let ws_uuid = Uuid::parse_str(workspace_id)
         .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid workspace_id"))?;
     let layout = metadata.display_layout();
@@ -87,13 +94,14 @@ pub(crate) fn resolve_workspace_root(
         .ok_or_else(|| {
             ProtocolFault::new("InvalidArgument", "workspace has no configured directory")
         })?;
-    let path = bytes_to_path(raw)?;
-    dunce::canonicalize(&path).map_err(|err| {
+    let raw_path = bytes_to_path(raw)?;
+    let canonical = dunce::canonicalize(&raw_path).map_err(|err| {
         ProtocolFault::new(
             "NotFound",
             &sanitize_fault_message(&format!("workspace root inaccessible: {err}")),
         )
-    })
+    })?;
+    Ok((raw_path, canonical))
 }
 
 fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf, ProtocolFault> {
@@ -202,11 +210,87 @@ pub(crate) fn confine_workspace_path(
     Ok(canonical)
 }
 
+fn is_requested_absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with('\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'/' || bytes[2] == b'\\'))
+}
+
+fn strip_root_lexical(root: &Path, requested: &Path) -> Option<String> {
+    let mut root_parts = root.components();
+    let mut req_parts = requested.components();
+    for root_comp in &mut root_parts {
+        if req_parts.next()? != root_comp {
+            return None;
+        }
+    }
+    let mut rel_segments = Vec::new();
+    for comp in req_parts {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                rel_segments.push(s);
+            }
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    (!rel_segments.is_empty()).then(|| rel_segments.join("/"))
+}
+
+pub(crate) fn confine_workspace_file_request_path(
+    raw_root: &Path,
+    canonical_root: &Path,
+    requested_path: &str,
+) -> Result<PathBuf, ProtocolFault> {
+    if !is_requested_absolute_path(requested_path) {
+        return confine_workspace_path(canonical_root, requested_path, false);
+    }
+    if requested_path.len() > 1024
+        || requested_path.contains('\0')
+        || requested_path.chars().any(char::is_control)
+    {
+        return Err(ProtocolFault::new(
+            "InvalidArgument",
+            "invalid workspace file path",
+        ));
+    }
+    let req_path = Path::new(requested_path);
+    if req_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ProtocolFault::new(
+            "InvalidArgument",
+            "workspace file path must not contain '..'",
+        ));
+    }
+    let rel = strip_root_lexical(canonical_root, req_path)
+        .or_else(|| strip_root_lexical(raw_root, req_path))
+        .ok_or_else(|| ProtocolFault::new("PermissionDenied", "path escapes workspace root"))?;
+    confine_workspace_path(canonical_root, &rel, false)
+}
+
+#[cfg(test)]
 pub(crate) fn read_workspace_file(
     root: &Path,
     req: &WorkspaceReadFileRequest,
 ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
-    let target = confine_workspace_path(root, &req.relative_path, false)?;
+    read_workspace_file_in_roots(root, root, req)
+}
+
+pub(crate) fn read_workspace_file_in_roots(
+    raw_root: &Path,
+    canonical_root: &Path,
+    req: &WorkspaceReadFileRequest,
+) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
+    let target = confine_workspace_file_request_path(raw_root, canonical_root, &req.relative_path)?;
     let max_bytes = req
         .max_bytes
         .map_or(DEFAULT_READ_BYTES, |n| n as usize)
@@ -946,6 +1030,52 @@ mod tests {
         assert!(confine_workspace_path(&root, ".aws/credentials", false).is_err());
         assert!(confine_workspace_path(&root, ".kube/config", false).is_err());
         assert!(confine_workspace_path(&root, "id_ed25519_sk", false).is_err());
+
+        // Absolute paths inside workspace root are accepted after lexical stripping.
+        let abs_src = root.join("src.rs");
+        assert!(
+            confine_workspace_file_request_path(&root, &root, &abs_src.to_string_lossy()).is_ok()
+        );
+        let abs_resp = read_workspace_file_in_roots(
+            &root,
+            &root,
+            &WorkspaceReadFileRequest {
+                workspace_id: Uuid::new_v4().to_string(),
+                relative_path: abs_src.to_string_lossy().into_owned(),
+                max_bytes: Some(5),
+                offset: Some(0),
+                host_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(abs_resp.content, b"fn ma");
+
+        // Absolute paths outside root, with '..', or targeting sensitive files are denied.
+        assert!(
+            confine_workspace_file_request_path(
+                &root,
+                &root,
+                &outside.join("leak.txt").to_string_lossy(),
+            )
+            .is_err()
+        );
+        assert!(
+            confine_workspace_file_request_path(
+                &root,
+                &root,
+                &root.join(".env").to_string_lossy(),
+            )
+            .is_err()
+        );
+        assert!(
+            confine_workspace_file_request_path(
+                &root,
+                &root,
+                &format!("{}/../outside/leak.txt", root.display()),
+            )
+            .is_err()
+        );
+        assert!(confine_workspace_file_request_path(&root, &root, "/etc/passwd").is_err());
 
         #[cfg(unix)]
         {

@@ -628,9 +628,9 @@ impl ExtensionHostMediator for DaemonMediator {
         &self,
         req: WorkspaceReadFileRequest,
     ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
-        let root =
-            crate::workspaces::io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
-        crate::workspaces::io::read_workspace_file(&root, &req)
+        let (raw_root, canonical_root) =
+            crate::workspaces::io::resolve_workspace_roots(&self.metadata, &req.workspace_id)?;
+        crate::workspaces::io::read_workspace_file_in_roots(&raw_root, &canonical_root, &req)
     }
 
     fn workspace_list_dir(

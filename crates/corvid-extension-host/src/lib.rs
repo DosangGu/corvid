@@ -56,7 +56,7 @@ pub use server::{
 };
 #[cfg(feature = "plugin-runtime")]
 pub use server::{http_proxy, storage};
-pub use spec::{env, manifest, permissions};
+pub use spec::{FILE_VIEWER_VIEW_KIND, FileViewerState, env, manifest, permissions};
 pub use state::{PluginGrantScope, PluginStoreState, STATE_SCHEMA_VERSION};
 #[cfg(feature = "plugin-runtime")]
 pub use supervisor::{

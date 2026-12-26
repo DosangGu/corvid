@@ -237,6 +237,89 @@ impl WorkspaceView {
             }
         }
     }
+
+    pub(crate) fn open_file_in_viewer(
+        &mut self,
+        req: crate::terminal::view::FileLinkOpenRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.session.clone() else {
+            return false;
+        };
+        let ui = session.ui();
+        if !ui.connected || ui.changing || !ui.plugin_panes_supported {
+            return false;
+        }
+        let Some(selected) = ui.selected.as_ref() else {
+            return false;
+        };
+        let Ok(workspace_id) = uuid::Uuid::parse_str(&selected.workspace_id) else {
+            return false;
+        };
+        let host_id = ui
+            .host_id
+            .as_deref()
+            .and_then(|raw| uuid::Uuid::parse_str(raw).ok());
+        let snapshot = self.windows.plugin_snapshot();
+        let Some((plugin, pane_contrib)) = snapshot.registry.file_viewer_pane() else {
+            return false;
+        };
+        let plugin_id = plugin.manifest.id.clone();
+        let view_kind = pane_contrib.view_kind.clone();
+        let state = corvid_extension_host::FileViewerState {
+            host_id,
+            workspace_id,
+            path: req.path.clone(),
+            start_line: req.start_line,
+            end_line: req.end_line,
+            source_uri: req.source_uri,
+        };
+        let Ok(state_json) = serde_json::to_string(&state) else {
+            return false;
+        };
+        if !corvid_protocol::valid_plugin_pane_state_json(&state_json) {
+            return false;
+        }
+        let title = file_viewer_tab_title(&req.path);
+        let (reply_tx, _reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.open_plugin_pane_from_plugin(
+            plugin_id,
+            OpenPluginPane {
+                view_kind,
+                title,
+                state_json: Some(state_json),
+                target: PaneOpenTarget::ReuseOrSplit as i32,
+                host_id: host_id.map(|id| id.to_string()),
+                workspace_id: Some(workspace_id.to_string()),
+                focus: true,
+            },
+            reply_tx,
+            window,
+            cx,
+        );
+        true
+    }
+}
+
+fn file_viewer_tab_title(path: &str) -> Option<String> {
+    let base = path
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(path);
+    let cleaned = corvid_core::layout::clean_title(base);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > corvid_protocol::MAX_PLUGIN_PANE_TITLE_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    corvid_protocol::valid_plugin_pane_title(&out).then_some(out)
 }
 
 #[cfg(test)]
