@@ -1,0 +1,38 @@
+[package]
+name = "corvid-code-guide"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+repository.workspace = true
+description = "Guided Code Reader service and corvid-guide MCP/CLI for Corvid"
+publish.workspace = true
+
+[[bin]]
+name = "corvid-code-guide"
+path = "src/bin/corvid-code-guide.rs"
+
+[[bin]]
+name = "corvid-guide"
+path = "src/bin/corvid-guide.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+corvid-async.workspace = true
+corvid-client.workspace = true
+corvid-plugin-sdk.workspace = true
+corvid-protocol.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-channel.workspace = true
+compio.workspace = true
+corvid-extension-host = { workspace = true, default-features = false, features = ["plugin-runtime"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -96,13 +96,21 @@ impl WorkspaceView {
                 items.push(Workspace(WorkspaceCommand::Detach));
             }
         }
-        if self.navigation_target().is_some() {
+        if let Some((selected, inventory)) = self.navigation_target() {
             items.extend([
                 Workspace(WorkspaceCommand::Tabs),
                 Workspace(WorkspaceCommand::Panes),
                 PreviousTab,
                 NextTab,
             ]);
+            if crate::workspace::layout::tab_pane_count(
+                &inventory,
+                &selected.workspace_id,
+                &selected.tab_id,
+            ) > 1
+            {
+                items.extend([FlipSplitOrientation, SwapPanes]);
+            }
             if self
                 .session
                 .as_ref()
@@ -242,6 +250,8 @@ impl WorkspaceView {
                 }
             }
             Zoom => self.zoom_pane = !self.zoom_pane,
+            FlipSplitOrientation => self.flip_active_split_orientation(),
+            SwapPanes => self.swap_active_pane(),
         }
         cx.notify();
     }

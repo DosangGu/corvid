@@ -102,7 +102,7 @@ Currently, high-trust permissions such as `read.workspace_files` or `read.worksp
 
 ### 4.2 Cross-Host `ServiceBus` Bridging (`PluginScope::Remote` <-> Local UI)
 
-`ExtensionServer` currently routes `ServiceCallRequest` and `ServiceEventBatch` only among plugins attached to the same local `ExtensionServer`. Supporting heavyweight remote daemon-side plugins (`PluginScope::Remote` running inside `corvidd` for continuous background monitoring or local repo indexing) paired with local Desktop `UiSurface` plugins will require bridging `(host_id, service_id)` calls and subscriptions across the Desktop <-> `corvidd` control channel.
+Implemented via `corvid.remote_service_bus.v1` (request/response `CallService`) and `remote_service_events.v1` (`SubscribeRemoteService` / `UnsubscribeRemoteService` streaming over `control.sock` for Local, SSH, and WSL transports). `corvid-desktop` bridges `(host_id, service_id)` calls and subscriptions through `DesktopMediator` and `RemoteServiceEventHub`, stamping `host_id` on every delivered `ServiceEventBatch` and `ServiceProviderChanged`, emitting `available: false` on stream drop/offline, and re-subscribing automatically when the host returns online. Remote subscriptions enforce both `can_consume_service` and `effective_grant_scope().allows_host(host_id)`.
 
 ### 4.3 Explicit Target Addressing on Workspace Actions
 

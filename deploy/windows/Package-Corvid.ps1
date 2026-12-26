@@ -44,17 +44,17 @@ try {
     rustup target add $target
     if ($LASTEXITCODE -ne 0) { throw 'Rust target installation failed' }
     if (!$nativeRuntime) {
-        cargo build --locked --release --target $target -p corvid-tui -p corvid-daemon -p corvid-update -p corvid-ai-agents
+        cargo build --locked --release --target $target -p corvid-tui -p corvid-daemon -p corvid-update -p corvid-ai-agents -p corvid-code-guide
         if ($LASTEXITCODE -ne 0) { throw 'Windows runtime build failed' }
         $nativeRuntime = Join-Path $metadata.target_directory "runtime/$target"
-        python deploy/package.py runtime --target $target --binary (Join-Path $build 'corvid.exe') --daemon (Join-Path $build 'corvidd.exe') --ai-agents (Join-Path $build 'corvid-ai-agents.exe') --output $nativeRuntime
+        python deploy/package.py runtime --target $target --binary (Join-Path $build 'corvid.exe') --daemon (Join-Path $build 'corvidd.exe') --ai-agents (Join-Path $build 'corvid-ai-agents.exe') --code-guide (Join-Path $build 'corvid-code-guide.exe') --guide-cli (Join-Path $build 'corvid-guide.exe') --output $nativeRuntime
         if ($LASTEXITCODE -ne 0) { throw 'Windows runtime packaging failed' }
     }
     if ($architecture -eq 'ARM64') { $WindowsArm64DaemonDirectory = $nativeRuntime } else { $WindowsDaemonDirectory = $nativeRuntime }
     if (!$LinuxDaemonDirectory -or !$LinuxArm64DaemonDirectory -or !$WindowsDaemonDirectory -or !$WindowsArm64DaemonDirectory) {
         throw 'Supply revision-matched Linux and Windows daemon directories for both x64 and ARM64. Only native runtimes can be built here.'
     }
-    $packages = @('-p', 'corvid-desktop', '-p', 'corvid-update', '-p', 'corvid-ai-agents', '-p', 'corvid-agent-deck-ui')
+    $packages = @('-p', 'corvid-desktop', '-p', 'corvid-update', '-p', 'corvid-ai-agents', '-p', 'corvid-agent-deck-ui', '-p', 'corvid-code-guide', '-p', 'corvid-code-reader')
     cargo build --locked --release --target $target @packages
     if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }
     $output = Join-Path $metadata.target_directory 'windows-dist'

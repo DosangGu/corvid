@@ -34,6 +34,8 @@ pub struct ServiceEvent {
     pub topic: String,
     pub payload_json: Vec<u8>,
     pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +52,8 @@ pub enum PaneLaunchTarget {
     NewTab,
     SplitHorizontal,
     SplitVertical,
+    SplitHorizontalBefore,
+    SplitVerticalBefore,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +159,31 @@ pub struct WorkspaceGitQueryResponse {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceScmQueryRequest {
+    pub workspace_id: Uuid,
+    pub op: String,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub max_bytes: Option<u32>,
+    #[serde(default)]
+    pub host_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceScmQueryResponse {
+    pub stdout: Vec<u8>,
+    pub truncated: bool,
+    pub exit_code: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PluginNotificationAction {
     FocusTerminal(FocusTarget),
@@ -170,7 +199,7 @@ pub struct PluginNotification {
     pub action: Option<PluginNotificationAction>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HostEvent {
     ActionInvoked {
         action_id: String,
@@ -182,6 +211,8 @@ pub enum HostEvent {
         service_id: String,
         available: bool,
         provider_plugin_id: Option<String>,
+        host_id: Option<Uuid>,
     },
     HubEvents(Vec<HubEvent>),
+    Pane(crate::pane::PaneHostEvent),
 }

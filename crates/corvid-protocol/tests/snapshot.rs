@@ -383,6 +383,7 @@ fn validates_plugin_pane_snapshot_metadata_and_terminal_exclusion() {
         plugin_id: "corvid.code-reader".into(),
         view_kind: "code_reader".into(),
         state_json: Some(r#"{"path":"src/lib.rs"}"#.into()),
+        status_summary: Some("Reading lib.rs".into()),
     };
 
     let apply_ws = |nodes: Vec<LayoutNodeState>, extra: Vec<SnapshotEntity>| {
@@ -506,6 +507,7 @@ fn validates_plugin_pane_snapshot_metadata_and_terminal_exclusion() {
                     plugin_id: "corvid.code-reader".into(),
                     view_kind: "code_reader".into(),
                     state_json: Some(bad_json),
+                    status_summary: None,
                 }),
                 body: Some(NodeBody::PaneId("pane".into())),
                 ..Default::default()

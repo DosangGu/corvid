@@ -1523,6 +1523,7 @@ mod tests {
                 terminal_id: Some(tid),
                 workspace_id: Uuid::new_v4(),
                 tab_id: Uuid::new_v4(),
+                workspace_label: None,
                 pane_title: Some(format!("session-{i}-{}", "x".repeat(512))),
                 is_live: true,
                 program_status: Some(ProgramStatusSummary {
@@ -1734,6 +1735,7 @@ mod tests {
                 terminal_id: Some(working_key.terminal_id),
                 workspace_id: Uuid::new_v4(),
                 tab_id: Uuid::new_v4(),
+                workspace_label: None,
                 pane_title: Some("Working agent".into()),
                 is_live: true,
                 program_status: Some(ProgramStatusSummary {
@@ -1763,6 +1765,7 @@ mod tests {
                 terminal_id: Some(unspecified_key.terminal_id),
                 workspace_id: Uuid::new_v4(),
                 tab_id: Uuid::new_v4(),
+                workspace_label: None,
                 pane_title: Some("Unspecified phase agent".into()),
                 is_live: true,
                 program_status: Some(ProgramStatusSummary {
@@ -1792,6 +1795,7 @@ mod tests {
                 terminal_id: Some(none_status_key.terminal_id),
                 workspace_id: Uuid::new_v4(),
                 tab_id: Uuid::new_v4(),
+                workspace_label: None,
                 pane_title: Some("Missing status agent".into()),
                 is_live: true,
                 program_status: None,
@@ -1812,6 +1816,7 @@ mod tests {
                 terminal_id: Some(ended_key.terminal_id),
                 workspace_id: Uuid::new_v4(),
                 tab_id: Uuid::new_v4(),
+                workspace_label: None,
                 pane_title: Some("Ended agent".into()),
                 is_live: true,
                 program_status: Some(ProgramStatusSummary {
@@ -1870,6 +1875,8 @@ mod tests {
             accent_color: Some("#00ff88".to_owned()),
             launch_args: Vec::new(),
             resume_args: vec!["--restore".to_owned(), "{session_id}".to_owned()],
+            prompt_args: Vec::new(),
+            mcp_args: Vec::new(),
         };
         std::fs::write(
             dir.path().join("aider.json"),
@@ -1912,6 +1919,7 @@ mod tests {
                     terminal_id: Some(key_a.terminal_id),
                     workspace_id: Uuid::new_v4(),
                     tab_id: Uuid::new_v4(),
+                    workspace_label: None,
                     pane_title: Some("Aider session".into()),
                     is_live: true,
                     program_status: Some(ProgramStatusSummary {
@@ -1941,6 +1949,7 @@ mod tests {
                     terminal_id: Some(key_b.terminal_id),
                     workspace_id: Uuid::new_v4(),
                     tab_id: Uuid::new_v4(),
+                    workspace_label: None,
                     pane_title: Some("Claude session".into()),
                     is_live: true,
                     program_status: Some(ProgramStatusSummary {
@@ -2036,6 +2045,7 @@ mod tests {
             terminal_id: Some(terminal_id),
             workspace_id: Uuid::new_v4(),
             tab_id: Uuid::new_v4(),
+            workspace_label: None,
             pane_title: Some("Session".into()),
             is_live: true,
             program_status: None,
@@ -2155,6 +2165,7 @@ mod tests {
                 terminal_id: Some(Uuid::new_v4()),
                 workspace_id: ws,
                 tab_id: tab,
+                workspace_label: None,
                 pane_title: Some("Live Claude".into()),
                 is_live: true,
                 program_status: None,
@@ -2181,6 +2192,7 @@ mod tests {
                 terminal_id: None,
                 workspace_id: ws,
                 tab_id: tab,
+                workspace_label: None,
                 pane_title: Some("Rebooted Codex".into()),
                 is_live: false,
                 program_status: None,
@@ -2249,6 +2261,7 @@ mod tests {
                 terminal_id: Some(Uuid::new_v4()),
                 workspace_id: ws,
                 tab_id: tab,
+                workspace_label: None,
                 pane_title: Some(format!("Pane {app}")),
                 is_live: true,
                 program_status: Some(ProgramStatusSummary {

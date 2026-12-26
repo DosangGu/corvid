@@ -319,6 +319,32 @@ impl Inventory {
                     .is_some_and(|location| location.workspace_id == workspace_id)
         })
     }
+
+    pub fn plugin_pane_node(
+        &self,
+        selection: &ViewSelection,
+    ) -> Option<&corvid_protocol::wire::LayoutNodeState> {
+        let workspace = self
+            .workspaces
+            .iter()
+            .find(|ws| ws.workspace_id == selection.workspace_id)?;
+        let tab = workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.tab_id == selection.tab_id)?;
+        tab.nodes.iter().find(|node| {
+            node.plugin_pane.is_some()
+                && matches!(
+                    &node.body,
+                    Some(corvid_protocol::wire::layout_node_state::Body::PaneId(id))
+                        if id == &selection.pane_id
+                )
+        })
+    }
+
+    pub fn is_plugin_pane(&self, selection: &ViewSelection) -> bool {
+        self.plugin_pane_node(selection).is_some()
+    }
 }
 
 #[derive(Clone)]
@@ -328,6 +354,7 @@ pub struct Ui {
     pub restore_results: Vec<corvid_protocol::wire::PaneRestoreResult>,
     pub restore_unavailable: bool,
     pub create_view_launch_supported: bool,
+    pub plugin_panes_supported: bool,
     pub host_id: Option<String>,
     pub epoch: Option<String>,
     pub endpoint: Option<ControlEndpoint>,
@@ -358,6 +385,7 @@ impl Ui {
             restore_results: Vec::new(),
             restore_unavailable: false,
             create_view_launch_supported: false,
+            plugin_panes_supported: false,
             host_id: None,
             epoch: None,
             endpoint: None,

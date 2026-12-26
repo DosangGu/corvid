@@ -45,6 +45,7 @@ pub fn extract_host_snapshot_from_entities<'a>(
                 workspace_id: projected_terminal.location.workspace_id,
                 tab_id: projected_terminal.location.tab_id,
                 terminal_id: projected_terminal.terminal_id,
+                workspace_label: projected_terminal.workspace_label,
                 pane_title: projected_terminal.pane_title,
                 is_live: projected_terminal.is_live,
                 program_status: projected_terminal.program_status,
@@ -191,6 +192,7 @@ mod tests {
         assert_eq!(extracted.terminals.len(), 1);
         let terminal = extracted.terminals.values().next().unwrap();
         assert_eq!(terminal.terminal_id, Some(term_id));
+        assert_eq!(terminal.workspace_label.as_deref(), Some("Main"));
         assert_eq!(terminal.pane_title.as_deref(), Some("Custom Tab"));
         assert_eq!(terminal.program_status_observed_unix_ms, Some(500));
         assert_eq!(

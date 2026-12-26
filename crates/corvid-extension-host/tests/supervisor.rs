@@ -793,6 +793,87 @@ fn supervisor_orders_providers_before_consumers_and_stops_blocked_dependents() {
     supervisor.shutdown_all();
 }
 
+#[test]
+fn pane_only_plugin_is_skipped_by_background_spawn_and_started_lazily() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("plugins").join("pane-viewer");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+
+    let marker = dir
+        .path()
+        .join("plugin-data")
+        .join("community.pane-viewer")
+        .join("started.txt");
+    install_plugin_entrypoint(
+        &plugin_dir,
+        &TestPluginSpec::TextAndSleep {
+            marker: marker.clone(),
+            text: "pane-started".to_owned(),
+        },
+    );
+
+    let entrypoint = entrypoint_json_snippet();
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        format!(
+            r#"{{
+                "schema_version": 1,
+                "id": "community.pane-viewer",
+                "name": "Pane Viewer",
+                "version": "0.1.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["pane"],
+                "min_corvid_version": "0.14.0",
+                {entrypoint},
+                "permissions": ["ui.pane"],
+                "contributions": {{
+                    "panes": [
+                        {{
+                            "view_kind": "code_reader",
+                            "title": "Code Reader",
+                            "singleton": false
+                        }}
+                    ]
+                }}
+            }}"#
+        ),
+    )
+    .unwrap();
+
+    let registry =
+        ExtensionRegistry::from_discovered(discover_test_plugins(&dir.path().join("plugins")));
+    let ext_dir = dir.path().join("ext");
+    let mut supervisor = PluginSupervisor::default();
+
+    let errs = supervisor.spawn_background_services(&registry, &ext_dir);
+    assert_no_errors(errs, "spawn_background_services for pane-only plugin");
+    assert!(!supervisor.is_running("community.pane-viewer"));
+    assert!(!marker.exists());
+
+    supervisor
+        .ensure_pane_plugin_running(&registry, "community.pane-viewer", &ext_dir)
+        .expect("lazy spawn pane plugin");
+    assert!(supervisor.is_running("community.pane-viewer"));
+    let started = wait_until(TEST_WAIT_TIMEOUT, "pane plugin started marker", || {
+        std::fs::read_to_string(&marker)
+            .ok()
+            .filter(|s| s.trim() == "pane-started")
+    });
+    assert_eq!(started.trim(), "pane-started");
+
+    let reconcile_errs =
+        supervisor.reconcile_with_grace(&registry, &ext_dir, &HashSet::new(), Duration::ZERO);
+    assert_no_errors(
+        reconcile_errs,
+        "reconcile keeps unchanged pane plugin running",
+    );
+    assert!(supervisor.is_running("community.pane-viewer"));
+
+    supervisor.shutdown_all();
+    assert!(!supervisor.is_running("community.pane-viewer"));
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_refuses_untrusted_user_plugin_fail_closed() {

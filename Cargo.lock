@@ -1310,6 +1310,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "corvid-code-guide"
+version = "0.23.3"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "clap",
+ "compio",
+ "corvid-async",
+ "corvid-client",
+ "corvid-extension-host",
+ "corvid-plugin-sdk",
+ "corvid-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "corvid-code-reader"
+version = "0.23.3"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "clap",
+ "compio",
+ "corvid-code-guide",
+ "corvid-extension-host",
+ "corvid-plugin-sdk",
+ "corvid-protocol",
+ "cosmic-text",
+ "libloading",
+ "serde",
+ "serde_json",
+ "streaming-iterator",
+ "taffy",
+ "tempfile",
+ "tiny-skia",
+ "tree-sitter",
+ "uuid",
+]
+
+[[package]]
 name = "corvid-core"
 version = "0.23.3"
 dependencies = [
@@ -1419,6 +1463,7 @@ dependencies = [
  "corvid-sandbox",
  "flate2",
  "hex",
+ "libc",
  "nix 0.32.0",
  "semver",
  "serde",
@@ -1428,6 +1473,7 @@ dependencies = [
  "tempfile",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
@@ -6180,6 +6226,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b2231b7c3057d5e4ad0156fb3dc807d900806020c5ffa3ee6ff2c8c76fb8520"
+
+[[package]]
 name = "strict-num"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6703,6 +6755,24 @@ dependencies = [
  "tracing-core",
  "tracing-log",
 ]
+
+[[package]]
+name = "tree-sitter"
+version = "0.27.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8221f172d73e6d0f86fda99359d832340b3d96fa9e7a16893dd3dba485621efc"
+dependencies = [
+ "cc",
+ "regex",
+ "streaming-iterator",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-language"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
 
 [[package]]
 name = "ttf-parser"

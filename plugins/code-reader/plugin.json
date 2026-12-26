@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "id": "corvid.code-reader",
+  "name": "Code Reader",
+  "version": "0.23.3",
+  "publisher": "corvid",
+  "trust": "bundled",
+  "kind": ["pane"],
+  "scope": ["local"],
+  "min_corvid_version": "0.23.0",
+  "entrypoint": {
+    "unix": "corvid-code-reader",
+    "windows": "corvid-code-reader.exe",
+    "args": []
+  },
+  "sandbox": {
+    "profile": "offscreen-pane",
+    "read_config_subdirs": ["grammars"]
+  },
+  "requires": [
+    "code.guide.v1",
+    "scm.pr.v1",
+    "ai.agents.v1"
+  ],
+  "permissions": [
+    "ui.pane",
+    "ui.commands",
+    "read.workspace_files",
+    "read.workspace_git",
+    "read.hosts",
+    "read.terminals",
+    "service.consume",
+    "action.launch_pane",
+    "action.focus"
+  ],
+  "contributions": {
+    "panes": [
+      {
+        "view_kind": "file_viewer",
+        "title": "File Viewer",
+        "icon": "file-code",
+        "handles_file_links": true
+      },
+      {
+        "view_kind": "code_reader",
+        "title": "Code Reader",
+        "icon": "book-open",
+        "handles_file_links": false
+      }
+    ],
+    "commands": [
+      {
+        "id": "open-file-viewer",
+        "title": "Open File Viewer",
+        "action": "open_file_viewer"
+      },
+      {
+        "id": "open-code-reader",
+        "title": "Open Code Reader",
+        "action": "open_code_reader"
+      }
+    ]
+  }
+}

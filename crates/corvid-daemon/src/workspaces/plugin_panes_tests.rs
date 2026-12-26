@@ -5,7 +5,8 @@ use corvid_core::layout::{Axis, CloseTarget, Layout, PluginPaneSpec};
 use corvid_core::{KEY_LEADER, Viewport};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    Attach, AttachRole, CreateView, InputChunk, PluginPaneCreate, RouteToken, SplitAxis,
+    Attach, AttachRole, CreateView, FlipSplitAxis, InputChunk, MoveTabPane, PaneArrangeEdge,
+    PluginPaneCreate, RearrangeTabPanes, RouteToken, SetTabAutoTitle, SplitAxis, SwapTabPanes,
     UpdatePluginPane, ViewSelection, Viewport as WireViewport,
 };
 use corvid_protocol::{
@@ -25,6 +26,7 @@ fn sample_spec(view_kind: &str, title: Option<&str>) -> PluginPaneSpec {
         view_kind: view_kind.to_owned(),
         title: title.map(str::to_owned),
         state_json: Some(r#"{"path":"src/lib.rs"}"#.to_owned()),
+        status_summary: None,
     }
 }
 
@@ -133,13 +135,14 @@ async fn plugin_pane_split_fences_terminal_keeps_preview_and_handles_close() {
     assert_eq!(previews.len(), 1);
     assert_eq!(previews[0].0, term_loc.pane);
 
-    // UpdatePluginPane updates title and state_json in persisted layout.
+    // UpdatePluginPane updates title, state_json, and status_summary in persisted layout.
     workspaces
         .update_plugin_pane(
             &plugin_active,
             plugin_loc,
             Some(Some("Updated Reader".to_owned())),
             Some(Some(r#"{"path":"src/main.rs","line":10}"#.to_owned())),
+            Some(Some("Step 1/4: entrypoints".to_owned())),
         )
         .await
         .expect("update plugin pane");
@@ -152,6 +155,10 @@ async fn plugin_pane_split_fences_terminal_keeps_preview_and_handles_close() {
     assert_eq!(
         updated_spec.state_json.as_deref(),
         Some(r#"{"path":"src/main.rs","line":10}"#)
+    );
+    assert_eq!(
+        updated_spec.status_summary.as_deref(),
+        Some("Step 1/4: entrypoints")
     );
 
     // restart_terminal rejects a plugin pane.
@@ -543,6 +550,7 @@ async fn tui_server_plugin_pane_wire_flow_renders_fallback_and_rejects_stale_inp
                 title: Some("Code Reader".to_owned()),
                 state_json: Some(r#"{"path":"README.md"}"#.to_owned()),
             }),
+            split_before: false,
         }),
     )
     .await;
@@ -603,6 +611,8 @@ async fn tui_server_plugin_pane_wire_flow_renders_fallback_and_rejects_stale_inp
             state_json: Some(r#"{"path":"AGENTS.md"}"#.to_owned()),
             clear_title: false,
             clear_state_json: false,
+            status_summary: Some("Reading AGENTS.md".to_owned()),
+            clear_status_summary: false,
         }),
     )
     .await;
@@ -610,6 +620,138 @@ async fn tui_server_plugin_pane_wire_flow_renders_fallback_and_rejects_stale_inp
         Some(Body::PluginPaneUpdated(_)) => {}
         other => panic!("expected PluginPaneUpdated, got {other:?}"),
     }
+    assert_eq!(
+        metadata
+            .layout()
+            .plugin_pane(corvid_core::layout::Location {
+                workspace: Uuid::parse_str(&plugin_sel.workspace_id).unwrap(),
+                tab: Uuid::parse_str(&plugin_sel.tab_id).unwrap(),
+                pane: Uuid::parse_str(&plugin_sel.pane_id).unwrap(),
+            })
+            .and_then(|s| s.status_summary.as_deref()),
+        Some("Reading AGENTS.md")
+    );
+
+    // SetTabAutoTitle sets tab auto_name and keeps owner pane.
+    send_req(
+        &mut writer,
+        &session,
+        "auto-title-1",
+        Body::SetTabAutoTitle(SetTabAutoTitle {
+            expected_view_revision: Some(plugin_route.view_revision),
+            location: Some(plugin_sel.clone()),
+            title: Some("Read: PR #1094 · fix".to_owned()),
+            clear: false,
+        }),
+    )
+    .await;
+    match next_structured(&mut reader).await.body {
+        Some(Body::TabAutoTitleUpdated(_)) => {}
+        other => panic!("expected TabAutoTitleUpdated, got {other:?}"),
+    }
+    let current_tab = &metadata.layout().workspaces[0].tabs[0];
+    assert_eq!(
+        current_tab.auto_name.as_deref(),
+        Some("Read: PR #1094 · fix")
+    );
+    assert_eq!(
+        current_tab.auto_name_owner,
+        Some(Uuid::parse_str(&plugin_sel.pane_id).unwrap())
+    );
+
+    // RearrangeTabPanes supports FlipSplitAxis, SwapPanes, and MovePane.
+    send_req(
+        &mut writer,
+        &session,
+        "flip-axis-1",
+        Body::RearrangeTabPanes(RearrangeTabPanes {
+            expected_view_revision: Some(plugin_route.view_revision),
+            workspace_id: plugin_sel.workspace_id.clone(),
+            tab_id: plugin_sel.tab_id.clone(),
+            operation: Some(
+                corvid_protocol::wire::rearrange_tab_panes::Operation::FlipSplitAxis(
+                    FlipSplitAxis {
+                        pane_id: plugin_sel.pane_id.clone(),
+                    },
+                ),
+            ),
+        }),
+    )
+    .await;
+    match next_structured(&mut reader).await.body {
+        Some(Body::TabPanesRearranged(_)) => {}
+        other => panic!("expected TabPanesRearranged for flip, got {other:?}"),
+    }
+    assert!(matches!(
+        metadata.layout().workspaces[0].tabs[0].root,
+        corvid_core::layout::Node::Split {
+            axis: Axis::Vertical,
+            ..
+        }
+    ));
+
+    let other_pane_id = metadata
+        .layout()
+        .panes(
+            Uuid::parse_str(&plugin_sel.workspace_id).unwrap(),
+            Uuid::parse_str(&plugin_sel.tab_id).unwrap(),
+        )
+        .into_iter()
+        .find(|loc| loc.pane.to_string() != plugin_sel.pane_id)
+        .unwrap()
+        .pane
+        .to_string();
+    send_req(
+        &mut writer,
+        &session,
+        "swap-panes-1",
+        Body::RearrangeTabPanes(RearrangeTabPanes {
+            expected_view_revision: Some(plugin_route.view_revision),
+            workspace_id: plugin_sel.workspace_id.clone(),
+            tab_id: plugin_sel.tab_id.clone(),
+            operation: Some(
+                corvid_protocol::wire::rearrange_tab_panes::Operation::SwapPanes(SwapTabPanes {
+                    pane_a_id: plugin_sel.pane_id.clone(),
+                    pane_b_id: other_pane_id.clone(),
+                }),
+            ),
+        }),
+    )
+    .await;
+    match next_structured(&mut reader).await.body {
+        Some(Body::TabPanesRearranged(_)) => {}
+        other => panic!("expected TabPanesRearranged for swap, got {other:?}"),
+    }
+
+    send_req(
+        &mut writer,
+        &session,
+        "move-pane-1",
+        Body::RearrangeTabPanes(RearrangeTabPanes {
+            expected_view_revision: Some(plugin_route.view_revision),
+            workspace_id: plugin_sel.workspace_id.clone(),
+            tab_id: plugin_sel.tab_id.clone(),
+            operation: Some(
+                corvid_protocol::wire::rearrange_tab_panes::Operation::MovePane(MoveTabPane {
+                    source_pane_id: plugin_sel.pane_id.clone(),
+                    target_pane_id: other_pane_id,
+                    edge: PaneArrangeEdge::Right as i32,
+                }),
+            ),
+        }),
+    )
+    .await;
+    match next_structured(&mut reader).await.body {
+        Some(Body::TabPanesRearranged(_)) => {}
+        other => panic!("expected TabPanesRearranged for move, got {other:?}"),
+    }
+    assert!(matches!(
+        metadata.layout().workspaces[0].tabs[0].root,
+        corvid_core::layout::Node::Split {
+            axis: Axis::Horizontal,
+            ..
+        }
+    ));
 
     // Ctrl+] q detaches cleanly from the plugin pane.
     send_req(

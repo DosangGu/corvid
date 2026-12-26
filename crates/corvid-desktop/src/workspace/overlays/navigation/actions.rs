@@ -84,6 +84,15 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(selected) = &self.selected
+            && let Some(plugin_pane) = self.plugin_panes.get(&selected.pane_id)
+            && plugin_pane.read(cx).has_marked_text()
+        {
+            plugin_pane.update(cx, |view, cx| {
+                view.complete_ime_composition(window, cx);
+            });
+            return;
+        }
         if let Some(terminal) = &self.terminal
             && terminal.read(cx).has_marked_text()
         {

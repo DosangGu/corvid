@@ -68,7 +68,11 @@ pub(crate) async fn serve_daemon(
         .collect();
     snapshot_manager.gc_on_startup(&valid_panes);
     let workspaces =
-        Workspaces::new_with_cold_snapshots(updates, Some(Arc::clone(&snapshot_manager)));
+        Workspaces::new_with_cold_snapshots(updates, Some(Arc::clone(&snapshot_manager)))
+            .with_pty_context(
+                identity.host_id.clone(),
+                crate::non_default_runtime_dir(runtime_path),
+            );
     let workspaces = if autostarted {
         workspaces.enable_terminal_hosts(runtime_path)?
     } else {

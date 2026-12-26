@@ -7,7 +7,7 @@ use std::time::Duration;
 use corvid_protocol::wire::{
     WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
     WorkspaceListDirRequest, WorkspaceListDirResponse, WorkspaceReadFileRequest,
-    WorkspaceReadFileResponse,
+    WorkspaceReadFileResponse, WorkspaceScmQueryRequest, WorkspaceScmQueryResponse,
 };
 use corvid_protocol::{
     MAX_GIT_OUTPUT_BYTES, MAX_WORKSPACE_DIR_ENTRIES, MAX_WORKSPACE_READ_BYTES, ProtocolFault,
@@ -19,6 +19,12 @@ use crate::sync::metadata::MetadataView;
 
 const DEFAULT_READ_BYTES: usize = 128 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+const SCM_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SCM_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_SCM_STDERR_BYTES: usize = 8 * 1024;
+const MAX_SCM_COMMENT_BYTES: usize = 16 * 1024;
+const MAX_SCM_PR_LIST: u32 = 30;
+const MAX_SCM_PR_NUMBER: u64 = 999_999_999;
 const MAX_GIT_ARGS: usize = 32;
 const MAX_GIT_ARG_LEN: usize = 256;
 const MAX_WORKSPACE_DIR_SCAN: usize = 8192;
@@ -72,6 +78,13 @@ pub(crate) fn resolve_workspace_root(
     metadata: &MetadataView,
     workspace_id: &str,
 ) -> Result<PathBuf, ProtocolFault> {
+    resolve_workspace_roots(metadata, workspace_id).map(|(_, canonical)| canonical)
+}
+
+pub(crate) fn resolve_workspace_roots(
+    metadata: &MetadataView,
+    workspace_id: &str,
+) -> Result<(PathBuf, PathBuf), ProtocolFault> {
     let ws_uuid = Uuid::parse_str(workspace_id)
         .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid workspace_id"))?;
     let layout = metadata.display_layout();
@@ -87,13 +100,14 @@ pub(crate) fn resolve_workspace_root(
         .ok_or_else(|| {
             ProtocolFault::new("InvalidArgument", "workspace has no configured directory")
         })?;
-    let path = bytes_to_path(raw)?;
-    dunce::canonicalize(&path).map_err(|err| {
+    let raw_path = bytes_to_path(raw)?;
+    let canonical = dunce::canonicalize(&raw_path).map_err(|err| {
         ProtocolFault::new(
             "NotFound",
             &sanitize_fault_message(&format!("workspace root inaccessible: {err}")),
         )
-    })
+    })?;
+    Ok((raw_path, canonical))
 }
 
 fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf, ProtocolFault> {
@@ -202,11 +216,87 @@ pub(crate) fn confine_workspace_path(
     Ok(canonical)
 }
 
+fn is_requested_absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with('\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'/' || bytes[2] == b'\\'))
+}
+
+fn strip_root_lexical(root: &Path, requested: &Path) -> Option<String> {
+    let mut root_parts = root.components();
+    let mut req_parts = requested.components();
+    for root_comp in &mut root_parts {
+        if req_parts.next()? != root_comp {
+            return None;
+        }
+    }
+    let mut rel_segments = Vec::new();
+    for comp in req_parts {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                rel_segments.push(s);
+            }
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    (!rel_segments.is_empty()).then(|| rel_segments.join("/"))
+}
+
+pub(crate) fn confine_workspace_file_request_path(
+    raw_root: &Path,
+    canonical_root: &Path,
+    requested_path: &str,
+) -> Result<PathBuf, ProtocolFault> {
+    if !is_requested_absolute_path(requested_path) {
+        return confine_workspace_path(canonical_root, requested_path, false);
+    }
+    if requested_path.len() > 1024
+        || requested_path.contains('\0')
+        || requested_path.chars().any(char::is_control)
+    {
+        return Err(ProtocolFault::new(
+            "InvalidArgument",
+            "invalid workspace file path",
+        ));
+    }
+    let req_path = Path::new(requested_path);
+    if req_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ProtocolFault::new(
+            "InvalidArgument",
+            "workspace file path must not contain '..'",
+        ));
+    }
+    let rel = strip_root_lexical(canonical_root, req_path)
+        .or_else(|| strip_root_lexical(raw_root, req_path))
+        .ok_or_else(|| ProtocolFault::new("PermissionDenied", "path escapes workspace root"))?;
+    confine_workspace_path(canonical_root, &rel, false)
+}
+
+#[cfg(test)]
 pub(crate) fn read_workspace_file(
     root: &Path,
     req: &WorkspaceReadFileRequest,
 ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
-    let target = confine_workspace_path(root, &req.relative_path, false)?;
+    read_workspace_file_in_roots(root, root, req)
+}
+
+pub(crate) fn read_workspace_file_in_roots(
+    raw_root: &Path,
+    canonical_root: &Path,
+    req: &WorkspaceReadFileRequest,
+) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
+    let target = confine_workspace_file_request_path(raw_root, canonical_root, &req.relative_path)?;
     let max_bytes = req
         .max_bytes
         .map_or(DEFAULT_READ_BYTES, |n| n as usize)
@@ -842,6 +932,155 @@ fn ensure_non_blob_show_revs(root: &Path, revs: &[String]) -> Result<(), Protoco
     Ok(())
 }
 
+pub(crate) fn build_scm_gh_args(
+    req: &WorkspaceScmQueryRequest,
+) -> Result<Vec<String>, ProtocolFault> {
+    let require_pr_number = || -> Result<u64, ProtocolFault> {
+        let num = req
+            .pr_number
+            .ok_or_else(|| ProtocolFault::new("InvalidArgument", "missing pr_number"))?;
+        if num == 0 || num > MAX_SCM_PR_NUMBER {
+            return Err(ProtocolFault::new("InvalidArgument", "invalid pr_number"));
+        }
+        Ok(num)
+    };
+    match req.op.as_str() {
+        "pr_list" => {
+            let state = req.state.as_deref().unwrap_or("open");
+            if !matches!(state, "open" | "closed" | "merged" | "all") {
+                return Err(ProtocolFault::new("InvalidArgument", "invalid PR state"));
+            }
+            let limit = req
+                .limit
+                .unwrap_or(MAX_SCM_PR_LIST)
+                .clamp(1, MAX_SCM_PR_LIST);
+            Ok(vec![
+                "pr".to_owned(),
+                "list".to_owned(),
+                "--state".to_owned(),
+                state.to_owned(),
+                "--limit".to_owned(),
+                limit.to_string(),
+                "--json".to_owned(),
+                "number,title,author,headRefName,baseRefName,state,isDraft,statusCheckRollup"
+                    .to_owned(),
+            ])
+        }
+        "pr_view" => {
+            let num = require_pr_number()?;
+            Ok(vec![
+                "pr".to_owned(),
+                "view".to_owned(),
+                num.to_string(),
+                "--json".to_owned(),
+                "number,title,author,headRefName,baseRefName,state,isDraft,body,files,statusCheckRollup"
+                    .to_owned(),
+            ])
+        }
+        "pr_diff" => {
+            let num = require_pr_number()?;
+            Ok(vec!["pr".to_owned(), "diff".to_owned(), num.to_string()])
+        }
+        "pr_checks" => {
+            let num = require_pr_number()?;
+            Ok(vec![
+                "pr".to_owned(),
+                "checks".to_owned(),
+                num.to_string(),
+                "--json".to_owned(),
+                "name,state,bucket,link".to_owned(),
+            ])
+        }
+        "pr_comment" => {
+            let num = require_pr_number()?;
+            let body = req
+                .body
+                .as_deref()
+                .ok_or_else(|| ProtocolFault::new("InvalidArgument", "missing PR comment body"))?;
+            let trimmed = body.trim();
+            if trimmed.is_empty() || body.len() > MAX_SCM_COMMENT_BYTES || body.contains('\0') {
+                return Err(ProtocolFault::new(
+                    "InvalidArgument",
+                    "invalid PR comment body",
+                ));
+            }
+            Ok(vec![
+                "pr".to_owned(),
+                "comment".to_owned(),
+                num.to_string(),
+                "--body".to_owned(),
+                body.to_owned(),
+            ])
+        }
+        _ => Err(ProtocolFault::new(
+            "InvalidArgument",
+            "unsupported SCM operation",
+        )),
+    }
+}
+
+pub(crate) fn query_workspace_scm(
+    root: &Path,
+    req: &WorkspaceScmQueryRequest,
+) -> Result<WorkspaceScmQueryResponse, ProtocolFault> {
+    let args = build_scm_gh_args(req)?;
+    ensure_inside_git_work_tree(root)?;
+    let max_bytes = (req.max_bytes.unwrap_or(MAX_SCM_OUTPUT_BYTES as u32) as usize)
+        .clamp(1, MAX_SCM_OUTPUT_BYTES);
+    let mut cmd = Command::new("gh");
+    cmd.current_dir(root)
+        .args(&args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("NO_COLOR", "1");
+    let out = corvid_protocol::subprocess::run_bounded(
+        cmd,
+        corvid_protocol::subprocess::RunOptions {
+            stdin: None,
+            max_stdout: Some(max_bytes.saturating_add(1)),
+            max_stderr: Some(MAX_SCM_STDERR_BYTES),
+            timeout: SCM_TIMEOUT,
+            poll_interval: Duration::from_millis(10),
+        },
+    )
+    .map_err(|err| match err {
+        corvid_protocol::subprocess::RunError::Spawn(err) => ProtocolFault::new(
+            "Unavailable",
+            &sanitize_fault_message(&format!("failed to launch gh: {err}")),
+        ),
+        corvid_protocol::subprocess::RunError::TimedOut => {
+            ProtocolFault::new("Timeout", "gh command timed out on target host")
+        }
+        corvid_protocol::subprocess::RunError::Wait(err) => ProtocolFault::new(
+            "Internal",
+            &sanitize_fault_message(&format!("waiting for gh failed: {err}")),
+        ),
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        let msg = if detail.is_empty() {
+            format!("gh exited with status {}", out.status)
+        } else {
+            let clipped: String = detail.chars().take(240).collect();
+            format!("gh failed: {clipped}")
+        };
+        return Err(ProtocolFault::new(
+            "CommandFailed",
+            &sanitize_fault_message(&msg),
+        ));
+    }
+    let mut stdout = out.stdout;
+    let truncated = stdout.len() > max_bytes;
+    if truncated {
+        stdout.truncate(max_bytes);
+    }
+    Ok(WorkspaceScmQueryResponse {
+        stdout,
+        truncated,
+        exit_code: 0,
+    })
+}
+
 pub(crate) fn query_workspace_git(
     root: &Path,
     req: &WorkspaceGitQueryRequest,
@@ -946,6 +1185,52 @@ mod tests {
         assert!(confine_workspace_path(&root, ".aws/credentials", false).is_err());
         assert!(confine_workspace_path(&root, ".kube/config", false).is_err());
         assert!(confine_workspace_path(&root, "id_ed25519_sk", false).is_err());
+
+        // Absolute paths inside workspace root are accepted after lexical stripping.
+        let abs_src = root.join("src.rs");
+        assert!(
+            confine_workspace_file_request_path(&root, &root, &abs_src.to_string_lossy()).is_ok()
+        );
+        let abs_resp = read_workspace_file_in_roots(
+            &root,
+            &root,
+            &WorkspaceReadFileRequest {
+                workspace_id: Uuid::new_v4().to_string(),
+                relative_path: abs_src.to_string_lossy().into_owned(),
+                max_bytes: Some(5),
+                offset: Some(0),
+                host_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(abs_resp.content, b"fn ma");
+
+        // Absolute paths outside root, with '..', or targeting sensitive files are denied.
+        assert!(
+            confine_workspace_file_request_path(
+                &root,
+                &root,
+                &outside.join("leak.txt").to_string_lossy(),
+            )
+            .is_err()
+        );
+        assert!(
+            confine_workspace_file_request_path(
+                &root,
+                &root,
+                &root.join(".env").to_string_lossy(),
+            )
+            .is_err()
+        );
+        assert!(
+            confine_workspace_file_request_path(
+                &root,
+                &root,
+                &format!("{}/../outside/leak.txt", root.display()),
+            )
+            .is_err()
+        );
+        assert!(confine_workspace_file_request_path(&root, &root, "/etc/passwd").is_err());
 
         #[cfg(unix)]
         {
@@ -1108,6 +1393,103 @@ mod tests {
                     host_id: None,
                 },
             )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validates_and_builds_allowlisted_scm_gh_args() {
+        let base = WorkspaceScmQueryRequest {
+            workspace_id: Uuid::new_v4().to_string(),
+            op: "pr_list".into(),
+            state: None,
+            limit: Some(99),
+            pr_number: None,
+            body: None,
+            max_bytes: None,
+            host_id: None,
+        };
+        let list_args = build_scm_gh_args(&base).unwrap();
+        assert_eq!(
+            &list_args[..6],
+            &["pr", "list", "--state", "open", "--limit", "30"]
+        );
+
+        let view_args = build_scm_gh_args(&WorkspaceScmQueryRequest {
+            op: "pr_view".into(),
+            pr_number: Some(42),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(&view_args[..3], &["pr", "view", "42"]);
+
+        let diff_args = build_scm_gh_args(&WorkspaceScmQueryRequest {
+            op: "pr_diff".into(),
+            pr_number: Some(42),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(diff_args, vec!["pr", "diff", "42"]);
+
+        let checks_args = build_scm_gh_args(&WorkspaceScmQueryRequest {
+            op: "pr_checks".into(),
+            pr_number: Some(42),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(&checks_args[..3], &["pr", "checks", "42"]);
+
+        let comment_args = build_scm_gh_args(&WorkspaceScmQueryRequest {
+            op: "pr_comment".into(),
+            pr_number: Some(42),
+            body: Some("Looks clean!".into()),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            comment_args,
+            vec!["pr", "comment", "42", "--body", "Looks clean!"]
+        );
+
+        assert!(
+            build_scm_gh_args(&WorkspaceScmQueryRequest {
+                op: "repo_delete".into(),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            build_scm_gh_args(&WorkspaceScmQueryRequest {
+                op: "pr_list".into(),
+                state: Some("invalid".into()),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            build_scm_gh_args(&WorkspaceScmQueryRequest {
+                op: "pr_diff".into(),
+                pr_number: Some(0),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            build_scm_gh_args(&WorkspaceScmQueryRequest {
+                op: "pr_comment".into(),
+                pr_number: Some(1),
+                body: Some("   ".into()),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            build_scm_gh_args(&WorkspaceScmQueryRequest {
+                op: "pr_comment".into(),
+                pr_number: Some(1),
+                body: Some("bad\0body".into()),
+                ..base
+            })
             .is_err()
         );
     }

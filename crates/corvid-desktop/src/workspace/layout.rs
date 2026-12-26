@@ -4,11 +4,14 @@ use super::*;
 pub(in crate::workspace) struct PaneHoverState {
     pane: Option<String>,
     close: Option<String>,
+    drag: Option<String>,
 }
 
 impl PaneHoverState {
     pub(super) fn is_hovered(&self, pane_id: &str) -> bool {
-        self.pane.as_deref() == Some(pane_id) || self.close.as_deref() == Some(pane_id)
+        self.pane.as_deref() == Some(pane_id)
+            || self.close.as_deref() == Some(pane_id)
+            || self.drag.as_deref() == Some(pane_id)
     }
 
     pub(super) fn set_pane(&mut self, pane_id: &str, hovered: bool) -> bool {
@@ -31,12 +34,111 @@ impl PaneHoverState {
         before != self.is_hovered(pane_id)
     }
 
+    pub(super) fn set_drag(&mut self, pane_id: &str, hovered: bool) -> bool {
+        let before = self.is_hovered(pane_id);
+        if hovered {
+            self.drag = Some(pane_id.to_owned());
+        } else if self.drag.as_deref() == Some(pane_id) {
+            self.drag = None;
+        }
+        before != self.is_hovered(pane_id)
+    }
+
     pub(in crate::workspace) fn clear(&mut self) -> bool {
-        let had = self.pane.is_some() || self.close.is_some();
+        let had = self.pane.is_some() || self.close.is_some() || self.drag.is_some();
         self.pane = None;
         self.close = None;
+        self.drag = None;
         had
     }
+}
+
+pub(in crate::workspace) struct PaneDrag {
+    workspace_id: String,
+    tab_id: String,
+    pane_id: String,
+}
+
+struct PaneDragPreview(String);
+
+impl Render for PaneDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Appearance>().palette();
+        div().pt(ui_px(20.)).child(
+            div()
+                .rounded_md()
+                .bg(rgb(theme.panel))
+                .border_1()
+                .border_color(rgb(theme.accent))
+                .px(ui_px(10.))
+                .py(ui_px(4.))
+                .text_size(ui_px(12.))
+                .text_color(rgb(theme.text))
+                .max_w(ui_px(220.))
+                .truncate()
+                .child(self.0.clone()),
+        )
+    }
+}
+
+pub(in crate::workspace) fn find_swap_partner_pane(
+    inventory: &Inventory,
+    workspace_id: &str,
+    tab_id: &str,
+    pane_id: &str,
+) -> Option<String> {
+    let tab = inventory
+        .workspaces
+        .iter()
+        .find(|w| w.workspace_id == workspace_id)?
+        .tabs
+        .iter()
+        .find(|t| t.tab_id == tab_id)?;
+    // Prefer a direct leaf sibling inside the same parent Split.
+    for node in &tab.nodes {
+        if let Some(Node::Split(split)) = node.body.as_ref() {
+            let direct_leaves: Vec<&str> = split
+                .children
+                .iter()
+                .filter_map(|&child_idx| {
+                    match tab.nodes.get(child_idx as usize)?.body.as_ref()? {
+                        Node::PaneId(id) => Some(id.as_str()),
+                        Node::Split(_) => None,
+                    }
+                })
+                .collect();
+            if let Some(pos) = direct_leaves.iter().position(|id| *id == pane_id)
+                && direct_leaves.len() > 1
+            {
+                let next = direct_leaves[(pos + 1) % direct_leaves.len()];
+                return Some(next.to_owned());
+            }
+        }
+    }
+    // Fallback: first other leaf in the tab.
+    let panes = super::overlays::navigation::collect_panes(tab);
+    panes
+        .into_iter()
+        .find(|entry| entry.pane_id != pane_id)
+        .map(|entry| entry.pane_id)
+}
+
+pub(in crate::workspace) fn tab_pane_count(
+    inventory: &Inventory,
+    workspace_id: &str,
+    tab_id: &str,
+) -> usize {
+    inventory
+        .workspaces
+        .iter()
+        .find(|w| w.workspace_id == workspace_id)
+        .and_then(|w| w.tabs.iter().find(|t| t.tab_id == tab_id))
+        .map_or(0, |tab| {
+            tab.nodes
+                .iter()
+                .filter(|n| matches!(n.body, Some(Node::PaneId(_))))
+                .count()
+        })
 }
 
 impl WorkspaceView {
@@ -164,6 +266,79 @@ impl WorkspaceView {
                             }
                         }))
                     });
+                let plugin_meta = tab
+                    .nodes
+                    .get(index)
+                    .and_then(|node| node.plugin_pane.as_ref());
+                if let Some(plugin_meta) = plugin_meta {
+                    let node_title = tab.nodes.get(index).map(|n| n.title.as_str()).unwrap_or("");
+                    if preview_only {
+                        let leaf = leaf.child(self.plugin_pane_preview_card(
+                            node_title,
+                            plugin_meta,
+                            theme,
+                        ));
+                        return region.child(leaf);
+                    }
+                    let show_hover_close = ui.connected
+                        && ui.can_close()
+                        && self.navigation.is_none()
+                        && !self.leader
+                        && !self.menu_open
+                        && !self.switcher_open
+                        && self.naming.is_none()
+                        && self.creation.is_none()
+                        && self.pane_hover.is_hovered(pane);
+                    let close_target = CloseView {
+                        workspace_id: target.workspace_id.clone(),
+                        tab_id: Some(target.tab_id.clone()),
+                        pane_id: Some(target.pane_id.clone()),
+                        ..CloseView::default()
+                    };
+                    let plugin_body = if let Some(plugin_view) = self.plugin_panes.get(pane) {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .child(plugin_view.clone())
+                    } else {
+                        self.plugin_pane_preview_card(node_title, plugin_meta, theme)
+                    };
+                    let multi_pane =
+                        tab_pane_count(inventory, &target.workspace_id, &target.tab_id) > 1;
+                    let show_drag_handle = show_hover_close && ui.can_write() && multi_pane;
+                    let show_drop_zones = !preview_only
+                        && ui.connected
+                        && ui.can_write()
+                        && multi_pane
+                        && cx.has_active_drag();
+                    let drag_title = if node_title.is_empty() {
+                        plugin_meta.view_kind.clone()
+                    } else {
+                        node_title.to_owned()
+                    };
+                    let leaf = leaf
+                        .child(plugin_body)
+                        .when(highlighted, |leaf| {
+                            leaf.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .border_2()
+                                    .border_color(rgb(theme.accent)),
+                            )
+                        })
+                        .when(show_drop_zones, |leaf| {
+                            leaf.children(self.pane_drop_zones(&target, theme, cx))
+                        })
+                        .when(show_drag_handle, |leaf| {
+                            leaf.child(self.pane_hover_drag_handle(&target, drag_title, theme, cx))
+                        })
+                        .when(show_hover_close, |leaf| {
+                            leaf.child(self.pane_hover_close_button(pane, close_target, theme, cx))
+                        });
+                    return region.child(leaf);
+                }
                 if preview_only {
                     let leaf = leaf
                         .when_some(inventory.exit_status(&target), |leaf, status| {
@@ -182,6 +357,9 @@ impl WorkspaceView {
                     && self.naming.is_none()
                     && self.creation.is_none()
                     && self.pane_hover.is_hovered(pane);
+                let drag_target = target.clone();
+                let multi_pane =
+                    tab_pane_count(inventory, &drag_target.workspace_id, &drag_target.tab_id) > 1;
                 let close_target = CloseView {
                     workspace_id: target.workspace_id.clone(),
                     tab_id: Some(target.tab_id.clone()),
@@ -383,12 +561,214 @@ impl WorkspaceView {
                                 .border_color(rgb(theme.accent)),
                         )
                     })
+                    .when(
+                        !preview_only
+                            && ui.connected
+                            && ui.can_write()
+                            && multi_pane
+                            && cx.has_active_drag(),
+                        |leaf| leaf.children(self.pane_drop_zones(&drag_target, theme, cx)),
+                    )
+                    .when(show_hover_close && ui.can_write() && multi_pane, |leaf| {
+                        let title = tab
+                            .nodes
+                            .get(index)
+                            .map(|n| n.title.clone())
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| "Pane".to_owned());
+                        leaf.child(self.pane_hover_drag_handle(&drag_target, title, theme, cx))
+                    })
                     .when(show_hover_close, |leaf| {
                         leaf.child(self.pane_hover_close_button(pane, close_target, theme, cx))
                     });
                 region.child(leaf)
             }
             None => region,
+        }
+    }
+
+    fn pane_hover_drag_handle(
+        &self,
+        target: &ViewSelection,
+        title: String,
+        theme: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let drag_hover_pane = target.pane_id.clone();
+        let ws = target.workspace_id.clone();
+        let tab = target.tab_id.clone();
+        let pane = target.pane_id.clone();
+        div()
+            .id(SharedString::from(format!("drag-pane-{pane}")))
+            .occlude()
+            .absolute()
+            .top(ui_px(4.))
+            .right(ui_px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(ui_px(20.))
+            .h(ui_px(20.))
+            .rounded_sm()
+            .bg(rgb(theme.panel))
+            .border_1()
+            .border_color(rgb(theme.border))
+            .shadow_sm()
+            .text_size(ui_px(11.))
+            .line_height(ui_px(11.))
+            .text_color(rgb(theme.muted))
+            .cursor_grab()
+            .hover(move |style| {
+                style
+                    .bg(rgb(theme.active_surface))
+                    .border_color(rgb(theme.active_border))
+                    .text_color(rgb(theme.text))
+            })
+            .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                if view.pane_hover.set_drag(&drag_hover_pane, *hovered) {
+                    cx.notify();
+                }
+            }))
+            .on_drag(
+                PaneDrag {
+                    workspace_id: ws,
+                    tab_id: tab,
+                    pane_id: pane,
+                },
+                move |_, _, _, cx| cx.new(|_| PaneDragPreview(title.clone())),
+            )
+            .child("⋮⋮")
+    }
+
+    fn pane_drop_zones(
+        &self,
+        target: &ViewSelection,
+        theme: ThemePalette,
+        cx: &Context<Self>,
+    ) -> [Div; 5] {
+        use corvid_protocol::wire::PaneArrangeEdge;
+        let accent = theme.accent;
+        let tint = gpui::rgba((accent << 8) | 0x38);
+        let specs = [
+            PaneArrangeEdge::Top,
+            PaneArrangeEdge::Bottom,
+            PaneArrangeEdge::Left,
+            PaneArrangeEdge::Right,
+            PaneArrangeEdge::Swap,
+        ];
+        specs.map(|edge| {
+            let ws = target.workspace_id.clone();
+            let tab = target.tab_id.clone();
+            let target_pane = target.pane_id.clone();
+            let drop_ws = ws.clone();
+            let drop_tab = tab.clone();
+            let drop_target = target_pane.clone();
+            div()
+                .absolute()
+                .map(|z| match edge {
+                    PaneArrangeEdge::Top => z.top_0().left_0().right_0().h(gpui::relative(0.25)),
+                    PaneArrangeEdge::Bottom => {
+                        z.bottom_0().left_0().right_0().h(gpui::relative(0.25))
+                    }
+                    PaneArrangeEdge::Left => z
+                        .top(gpui::relative(0.25))
+                        .bottom(gpui::relative(0.25))
+                        .left_0()
+                        .w(gpui::relative(0.28)),
+                    PaneArrangeEdge::Right => z
+                        .top(gpui::relative(0.25))
+                        .bottom(gpui::relative(0.25))
+                        .right_0()
+                        .w(gpui::relative(0.28)),
+                    _ => z
+                        .top(gpui::relative(0.25))
+                        .bottom(gpui::relative(0.25))
+                        .left(gpui::relative(0.28))
+                        .right(gpui::relative(0.28)),
+                })
+                .border_2()
+                .border_color(gpui::transparent_black())
+                .can_drop(move |drag, _, _| {
+                    drag.downcast_ref::<PaneDrag>().is_some_and(|drag| {
+                        drag.workspace_id == ws && drag.tab_id == tab && drag.pane_id != target_pane
+                    })
+                })
+                .drag_over::<PaneDrag>(move |style, _, _, _| {
+                    style.border_color(rgb(accent)).bg(tint)
+                })
+                .on_drop(cx.listener(move |view, drag: &PaneDrag, _, _| {
+                    if drag.workspace_id != drop_ws
+                        || drag.tab_id != drop_tab
+                        || drag.pane_id == drop_target
+                    {
+                        return;
+                    }
+                    if let Some(session) = &view.session {
+                        session.rearrange_tab_panes(corvid_protocol::wire::RearrangeTabPanes {
+                            expected_view_revision: None,
+                            workspace_id: drop_ws.clone(),
+                            tab_id: drop_tab.clone(),
+                            operation: Some(
+                                corvid_protocol::wire::rearrange_tab_panes::Operation::MovePane(
+                                    corvid_protocol::wire::MoveTabPane {
+                                        source_pane_id: drag.pane_id.clone(),
+                                        target_pane_id: drop_target.clone(),
+                                        edge: edge as i32,
+                                    },
+                                ),
+                            ),
+                        });
+                    }
+                }))
+        })
+    }
+
+    pub(in crate::workspace) fn flip_active_split_orientation(&mut self) {
+        let Some(selected) = self.selected.clone() else {
+            return;
+        };
+        if let Some(session) = &self.session {
+            session.rearrange_tab_panes(corvid_protocol::wire::RearrangeTabPanes {
+                expected_view_revision: None,
+                workspace_id: selected.workspace_id,
+                tab_id: selected.tab_id,
+                operation: Some(
+                    corvid_protocol::wire::rearrange_tab_panes::Operation::FlipSplitAxis(
+                        corvid_protocol::wire::FlipSplitAxis {
+                            pane_id: selected.pane_id,
+                        },
+                    ),
+                ),
+            });
+        }
+    }
+
+    pub(in crate::workspace) fn swap_active_pane(&mut self) {
+        let Some((selected, inventory)) = self.navigation_target() else {
+            return;
+        };
+        let Some(partner) = find_swap_partner_pane(
+            &inventory,
+            &selected.workspace_id,
+            &selected.tab_id,
+            &selected.pane_id,
+        ) else {
+            return;
+        };
+        if let Some(session) = &self.session {
+            session.rearrange_tab_panes(corvid_protocol::wire::RearrangeTabPanes {
+                expected_view_revision: None,
+                workspace_id: selected.workspace_id,
+                tab_id: selected.tab_id,
+                operation: Some(
+                    corvid_protocol::wire::rearrange_tab_panes::Operation::SwapPanes(
+                        corvid_protocol::wire::SwapTabPanes {
+                            pane_a_id: selected.pane_id,
+                            pane_b_id: partner,
+                        },
+                    ),
+                ),
+            });
         }
     }
 
@@ -444,6 +824,54 @@ impl WorkspaceView {
             .child("×")
     }
 
+    fn plugin_pane_preview_card(
+        &self,
+        title: &str,
+        meta: &corvid_protocol::wire::PluginPaneState,
+        theme: ThemePalette,
+    ) -> Div {
+        let heading = if title.is_empty() {
+            meta.view_kind.as_str()
+        } else {
+            title
+        };
+        div()
+            .flex()
+            .flex_1()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(ui_px(8.))
+            .p(ui_px(16.))
+            .bg(rgb(theme.background))
+            .child(pill_badge("Plugin pane", theme.active_surface, theme.muted))
+            .child(
+                div()
+                    .text_size(ui_px(15.))
+                    .text_color(rgb(theme.text))
+                    .child(heading.to_owned()),
+            )
+            .child(
+                div()
+                    .text_size(ui_px(12.))
+                    .text_color(rgb(theme.muted))
+                    .child(format!("{} · {}", meta.plugin_id, meta.view_kind)),
+            )
+            .when_some(
+                meta.status_summary.as_deref().filter(|s| !s.is_empty()),
+                |card, summary| {
+                    card.child(
+                        div()
+                            .max_w(ui_px(420.))
+                            .text_center()
+                            .text_size(ui_px(12.))
+                            .text_color(rgb(theme.text))
+                            .child(summary.to_owned()),
+                    )
+                },
+            )
+    }
+
     fn preview_status(&self, message: &'static str, theme: ThemePalette) -> Div {
         div()
             .flex()
@@ -476,7 +904,13 @@ impl WorkspaceView {
     }
 
     fn show_terminal_view(&self, ui: &Ui) -> bool {
-        ui.keeps_terminal_view() && self.terminal.is_some()
+        ui.keeps_terminal_view()
+            && (self.terminal.is_some()
+                || ui
+                    .selected
+                    .as_ref()
+                    .zip(ui.inventory.as_ref())
+                    .is_some_and(|(sel, inv)| inv.is_plugin_pane(sel)))
     }
 
     fn exited_pane_bar(
@@ -556,8 +990,17 @@ impl WorkspaceView {
             return self.terminal_placeholder(Some(ui), cx);
         };
         let show_terminal = self.show_terminal_view(ui);
+        let active_is_plugin = inventory.is_plugin_pane(selected);
         if self.zoom_pane && show_terminal && preview_tab.is_none() {
             let theme = cx.global::<Appearance>().palette();
+            if active_is_plugin {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .children(self.plugin_panes.get(&selected.pane_id).cloned());
+            }
             return div()
                 .flex()
                 .flex_col()
@@ -579,6 +1022,14 @@ impl WorkspaceView {
                 && let Some(Node::PaneId(pane)) = &node.body
             {
                 let theme = cx.global::<Appearance>().palette();
+                if let Some(plugin_meta) = node.plugin_pane.as_ref() {
+                    return div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.plugin_pane_preview_card(&node.title, plugin_meta, theme));
+                }
                 let target = ViewSelection {
                     tab_id: tab.tab_id.clone(),
                     pane_id: pane.clone(),
@@ -611,6 +1062,14 @@ impl WorkspaceView {
         }) && show_terminal
         {
             let theme = cx.global::<Appearance>().palette();
+            if active_is_plugin {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .children(self.plugin_panes.get(&selected.pane_id).cloned());
+            }
             return div()
                 .flex()
                 .flex_col()
@@ -622,8 +1081,18 @@ impl WorkspaceView {
                 .children(self.terminal.iter().cloned());
         }
         let body = match tab {
-            Some(tab) if tab.nodes.iter().any(|node| matches!(&node.body, Some(Node::PaneId(pane)) if *pane == selected.pane_id)) =>
-                self.panes(tab, 0, ui, inventory, cx),
+            Some(tab)
+                if tab
+                    .nodes
+                    .iter()
+                    .any(|node| matches!(&node.body, Some(Node::PaneId(pane)) if *pane == selected.pane_id)) =>
+            {
+                self.panes(tab, 0, ui, inventory, cx)
+            }
+            _ if active_is_plugin => div()
+                .flex_1()
+                .min_h_0()
+                .children(self.plugin_panes.get(&selected.pane_id).cloned()),
             _ => div().flex_1().children(self.terminal.iter().cloned()),
         };
         div()

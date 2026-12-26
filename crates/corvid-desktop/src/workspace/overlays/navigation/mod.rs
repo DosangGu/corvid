@@ -76,6 +76,8 @@ pub(in crate::workspace) enum Command {
     PreviousPrompt,
     CopyLastOutput,
     Zoom,
+    FlipSplitOrientation,
+    SwapPanes,
 }
 
 impl Command {
@@ -89,7 +91,10 @@ impl Command {
             | Self::PreviousTab
             | Self::NextTab
             | Self::RenameTab => "Tab",
-            Self::Workspace(WorkspaceCommand::Panes) | Self::Zoom => "Pane",
+            Self::Workspace(WorkspaceCommand::Panes)
+            | Self::Zoom
+            | Self::FlipSplitOrientation
+            | Self::SwapPanes => "Pane",
             Self::Workspace(WorkspaceCommand::Commands)
             | Self::NewWindow
             | Self::CloseWindow
@@ -121,6 +126,8 @@ impl Command {
             Self::PreviousPrompt => "Previous command",
             Self::CopyLastOutput => "Copy last command output",
             Self::Zoom => "Expand or restore active pane",
+            Self::FlipSplitOrientation => "Flip split orientation",
+            Self::SwapPanes => "Swap panes",
         }
     }
 
@@ -148,6 +155,8 @@ impl Command {
             Self::PreviousPrompt => "core:previous-prompt".into(),
             Self::CopyLastOutput => "core:copy-last-output".into(),
             Self::Zoom => "core:zoom".into(),
+            Self::FlipSplitOrientation => "core:flip-split-orientation".into(),
+            Self::SwapPanes => "core:swap-panes".into(),
         }
     }
 
@@ -341,14 +350,24 @@ impl WorkspaceView {
             );
             return;
         }
-        let target = match request.target {
-            PluginLaunchTarget::NewTab => Target::TabLabel(String::new()),
-            PluginLaunchTarget::SplitHorizontal => Target::SplitAxis(SplitAxis::Horizontal as i32),
-            PluginLaunchTarget::SplitVertical => Target::SplitAxis(SplitAxis::Vertical as i32),
+        let (target, split_before) = match request.target {
+            PluginLaunchTarget::NewTab => (Target::TabLabel(String::new()), false),
+            PluginLaunchTarget::SplitHorizontal => {
+                (Target::SplitAxis(SplitAxis::Horizontal as i32), false)
+            }
+            PluginLaunchTarget::SplitVertical => {
+                (Target::SplitAxis(SplitAxis::Vertical as i32), false)
+            }
+            PluginLaunchTarget::SplitHorizontalBefore => {
+                (Target::SplitAxis(SplitAxis::Horizontal as i32), true)
+            }
+            PluginLaunchTarget::SplitVerticalBefore => {
+                (Target::SplitAxis(SplitAxis::Vertical as i32), true)
+            }
         };
         self.clear_error();
         self.dismiss_overlay(window, cx);
-        self.create_with_launch(target, request.argv);
+        self.create_with_launch(target, request.argv, split_before);
     }
 
     pub(in crate::workspace) fn set_leader(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -358,6 +377,11 @@ impl WorkspaceView {
         self.leader = active;
         if let Some(terminal) = &self.terminal {
             terminal.update(cx, |view, cx| view.set_leader_active(active, cx));
+        }
+        if let Some(selected) = &self.selected
+            && let Some(plugin_pane) = self.plugin_panes.get(&selected.pane_id)
+        {
+            plugin_pane.update(cx, |view, cx| view.set_leader_active(active, cx));
         }
     }
 }
@@ -416,6 +440,7 @@ mod tests {
             restore_results: Vec::new(),
             restore_unavailable: false,
             create_view_launch_supported: false,
+            plugin_panes_supported: false,
             host_id: None,
             epoch: None,
             endpoint: None,

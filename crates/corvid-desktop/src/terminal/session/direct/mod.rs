@@ -690,7 +690,9 @@ mod tests {
             pane.screen.set_colors(&colors).unwrap();
         }
 
-        workspace.create(Target::TabLabel("Second".into())).unwrap();
+        workspace
+            .create(Target::TabLabel("Second".into()), false)
+            .unwrap();
         let reply = workspace
             .active_pane_mut()
             .unwrap()

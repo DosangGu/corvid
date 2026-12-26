@@ -189,14 +189,18 @@ impl PluginSupervisor {
 
         let profile = match plugin.manifest.effective_sandbox_profile() {
             ManifestSandboxProfile::Strict => SandboxProfile::Strict,
+            ManifestSandboxProfile::OffscreenPane => SandboxProfile::OffscreenPane,
             ManifestSandboxProfile::UiSurface => SandboxProfile::UiSurface,
         };
         if self.scope_filter == Some(PluginScope::Remote)
             && plugin.manifest.trust == PluginTrust::User
-            && profile == SandboxProfile::UiSurface
+            && matches!(
+                profile,
+                SandboxProfile::UiSurface | SandboxProfile::OffscreenPane
+            )
         {
             bail!(
-                "refusing to spawn untrusted ui-surface plugin '{plugin_id}' in remote daemon scope"
+                "refusing to spawn untrusted UI/pane plugin '{plugin_id}' in remote daemon scope"
             );
         }
 
@@ -313,6 +317,37 @@ impl PluginSupervisor {
             }
         }
         errors
+    }
+
+    pub fn ensure_pane_plugin_running(
+        &mut self,
+        registry: &ExtensionRegistry,
+        plugin_id: &str,
+        extension_runtime_dir: &Path,
+    ) -> Result<()> {
+        self.reap_exited();
+        if !registry.is_enabled(plugin_id) {
+            bail!("plugin '{plugin_id}' is disabled");
+        }
+        let plugin = registry
+            .plugins()
+            .iter()
+            .find(|p| p.manifest.id == plugin_id)
+            .with_context(|| format!("unknown plugin '{plugin_id}'"))?;
+        if !self
+            .scope_filter
+            .is_none_or(|scope| plugin.manifest.supports_scope(scope))
+        {
+            bail!("plugin '{plugin_id}' does not support this host scope");
+        }
+        if !plugin.manifest.kind.contains(&PluginKind::Pane) {
+            bail!("plugin '{plugin_id}' does not declare kind 'pane'");
+        }
+        let (_, blocked_map) = self.effective_dependency_plan(registry);
+        if let Some(reason) = blocked_map.get(plugin_id) {
+            bail!("plugin '{plugin_id}' is blocked: {reason}");
+        }
+        self.spawn_plugin(plugin, extension_runtime_dir)
     }
 
     pub fn stop_plugin_graceful(&mut self, plugin_id: &str, grace: Duration) {

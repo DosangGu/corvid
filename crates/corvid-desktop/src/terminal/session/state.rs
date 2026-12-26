@@ -739,6 +739,7 @@ impl Drop for ViewChange {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CreateLaunch {
     pub(crate) argv: Vec<String>,
+    pub(crate) split_before: bool,
 }
 
 pub(super) enum Action {
@@ -771,6 +772,14 @@ pub(super) enum Action {
         corvid_protocol::wire::create_view::Target,
         Option<CreateLaunch>,
     ),
+    CreatePluginPane {
+        target: corvid_protocol::wire::create_view::Target,
+        plugin_pane: corvid_protocol::wire::PluginPaneCreate,
+        reply: oneshot::Sender<Result<ViewSelection, corvid_protocol::ProtocolFault>>,
+    },
+    UpdatePluginPane(corvid_protocol::wire::UpdatePluginPane),
+    RearrangeTabPanes(corvid_protocol::wire::RearrangeTabPanes),
+    SetTabAutoTitle(corvid_protocol::wire::SetTabAutoTitle),
     Close(CloseView),
     RestartTerminal(ViewSelection),
     FocusTerminal(FocusRequest),
@@ -816,7 +825,7 @@ pub(super) fn publish_attached_view(
     let ui = Arc::make_mut(&mut state.ui);
     let preserve_cached_screens = ui.reconnecting
         && ui.selected.as_ref() == Some(&selected)
-        && ui.terminal_id.as_deref() == Some(terminal_id.as_str());
+        && ui.terminal_id.as_deref() == (!terminal_id.is_empty()).then_some(terminal_id.as_str());
     if !ui.connected && !preserve_cached_screens {
         if let Ok(mut cache) = images.lock() {
             cache.evict_all();
@@ -831,7 +840,7 @@ pub(super) fn publish_attached_view(
         Arc::make_mut(&mut state.pane_cell_sizes).insert(pane_id, size);
     }
     ui.selected = Some(selected);
-    ui.terminal_id = Some(terminal_id);
+    ui.terminal_id = (!terminal_id.is_empty()).then_some(terminal_id);
     ui.connected = true;
     ui.reconnecting = false;
     ui.reconnect_target = None;

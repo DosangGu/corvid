@@ -1067,12 +1067,23 @@ fn paint_plugin_pane_placeholder(
         .unwrap_or(spec.view_kind.as_str());
     let title = corvid_core::layout::clean_title(title);
     let subtitle = format!("{} · {}", spec.plugin_id, spec.view_kind);
-    let mut lines: Vec<(&str, String)> = Vec::with_capacity(4);
+    let status_summary = spec
+        .status_summary
+        .as_deref()
+        .map(corvid_core::layout::clean_title)
+        .filter(|s| !s.is_empty());
+    let mut lines: Vec<(&str, String)> = Vec::with_capacity(5);
     let title_style = if dimmed { "\x1b[0;2m" } else { "\x1b[0;1;36m" };
     let muted_style = "\x1b[0;2m";
+    let status_style = if dimmed { "\x1b[0;2m" } else { "\x1b[0m" };
     lines.push((title_style, title));
     if height >= 2 {
         lines.push((muted_style, subtitle));
+    }
+    if height >= 3
+        && let Some(summary) = status_summary
+    {
+        lines.push((status_style, summary));
     }
     if height >= 4 {
         lines.push((
@@ -1514,6 +1525,7 @@ mod tests {
             view_kind: "code_reader".into(),
             title: Some("Code Reader".into()),
             state_json: None,
+            status_summary: Some("Reading src/lib.rs · Step 2/4".into()),
         };
         let mut layout = Layout::empty_terminal();
         let term_loc = layout.primary().unwrap();
@@ -1547,6 +1559,7 @@ mod tests {
         );
         assert!(ansi.contains("Code Reader"));
         assert!(ansi.contains("corvid.code-reader"));
+        assert!(ansi.contains("Reading src/lib.rs · Step 2/4"));
         assert!(ansi.contains("rendered in Corvid Desktop"));
         assert!(ansi.contains("Ctrl+] p"));
         assert!(ansi.contains("\x1b[?25l"));
@@ -1564,6 +1577,7 @@ mod tests {
                     view_kind: "file_viewer".into(),
                     title: None,
                     state_json: None,
+                    status_summary: None,
                 },
             )
             .unwrap();

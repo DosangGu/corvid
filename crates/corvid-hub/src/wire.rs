@@ -88,6 +88,7 @@ pub fn terminal_to_wire(record: &HubTerminalRecord) -> WireTerminalRecord {
         workspace_id: record.workspace_id.to_string(),
         tab_id: record.tab_id.to_string(),
         terminal_id: record.terminal_id.map(|id| id.to_string()),
+        workspace_label: record.workspace_label.clone(),
         pane_title: record.pane_title.clone(),
         is_live: record.is_live,
         program_status: record.program_status.clone(),
@@ -112,6 +113,7 @@ pub fn terminal_from_wire(record: &WireTerminalRecord) -> Result<HubTerminalReco
             .as_deref()
             .map(Uuid::parse_str)
             .transpose()?,
+        workspace_label: record.workspace_label.clone(),
         pane_title: record.pane_title.clone(),
         is_live: record.is_live,
         program_status: record.program_status.clone(),
@@ -223,6 +225,7 @@ mod tests {
                 workspace_id: Uuid::new_v4(),
                 tab_id: Uuid::new_v4(),
                 terminal_id: Some(Uuid::new_v4()),
+                workspace_label: Some("main".to_owned()),
                 pane_title: Some(long_title.clone()),
                 is_live: true,
                 program_status: None,
@@ -237,6 +240,8 @@ mod tests {
             terminals.push(terminal_to_wire(&rec));
             events.push(HubEvent::TerminalUpserted(rec));
         }
+        let round_tripped = terminal_from_wire(&terminals[0]).unwrap();
+        assert_eq!(round_tripped.workspace_label.as_deref(), Some("main"));
 
         let budgeted = budget_terminal_list(terminals, 1024);
         assert!(!budgeted.is_empty());

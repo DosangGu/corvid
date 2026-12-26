@@ -170,6 +170,12 @@ pub(super) fn launch_plugin_pane(ctx: &RpcContext<'_>, req: LaunchPluginPane) ->
         let target = match WirePluginLaunchTarget::try_from(req.target) {
             Ok(WirePluginLaunchTarget::SplitHorizontal) => PluginLaunchTarget::SplitHorizontal,
             Ok(WirePluginLaunchTarget::SplitVertical) => PluginLaunchTarget::SplitVertical,
+            Ok(WirePluginLaunchTarget::SplitHorizontalBefore) => {
+                PluginLaunchTarget::SplitHorizontalBefore
+            }
+            Ok(WirePluginLaunchTarget::SplitVerticalBefore) => {
+                PluginLaunchTarget::SplitVerticalBefore
+            }
             Ok(WirePluginLaunchTarget::NewTab | WirePluginLaunchTarget::Unspecified) | Err(_) => {
                 PluginLaunchTarget::NewTab
             }

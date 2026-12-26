@@ -12,8 +12,8 @@ use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{InvokePluginAction, PluginRegistered, RetirePlugin};
 use corvid_protocol::{
     COMMAND_TIMEOUT, DESKTOP_FOCUS_TARGET_CAPABILITY, EXTENSION_HOST_CAPABILITY,
-    EXTENSION_SERVICE_BUS_CAPABILITY, HUB_ACTIONS_CAPABILITY, HUB_EVENTS_CAPABILITY, PeerRole,
-    ProtocolFault,
+    EXTENSION_PLUGIN_PANES_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY, HUB_ACTIONS_CAPABILITY,
+    HUB_EVENTS_CAPABILITY, PeerRole, ProtocolFault,
 };
 use uuid::Uuid;
 
@@ -43,6 +43,7 @@ pub(super) async fn serve_peer(
             &[
                 EXTENSION_HOST_CAPABILITY,
                 EXTENSION_SERVICE_BUS_CAPABILITY,
+                EXTENSION_PLUGIN_PANES_CAPABILITY,
                 DESKTOP_FOCUS_TARGET_CAPABILITY,
                 HUB_EVENTS_CAPABILITY,
                 HUB_ACTIONS_CAPABILITY,
@@ -416,6 +417,11 @@ pub(super) async fn serve_peer(
                     OutboundCommand::ServiceProviderChanged(changed) => {
                         Body::ServiceProviderChanged(changed)
                     }
+                    OutboundCommand::AttachPluginPane(attach) => Body::AttachPluginPane(attach),
+                    OutboundCommand::DetachPluginPane(detach) => Body::DetachPluginPane(detach),
+                    OutboundCommand::ConfigurePaneSurface(cfg) => Body::ConfigurePaneSurface(cfg),
+                    OutboundCommand::PaneFrameAck(ack) => Body::PaneFrameAck(ack),
+                    OutboundCommand::PaneInputEvent(input) => Body::PaneInputEvent(input),
                 };
                 if send_reply(&session, &mut writer, Some(req_id), body)
                     .await
@@ -458,6 +464,9 @@ pub(super) async fn serve_peer(
                 .is_some_and(|peer| peer.generation == generation)
             {
                 inner.peers.remove(&plugin_id);
+                inner.mounted_panes.retain(|_, state| {
+                    !(state.plugin_id == plugin_id && state.peer_generation == generation)
+                });
                 let (outbound, replies) = cleanup_peer_services(inner, &plugin_id, generation);
                 let _ = inner
                     .events_tx

@@ -698,6 +698,10 @@ fn helper_environment(command: &CommandBuilder) -> Vec<(OsString, OsString)> {
             "TERM_PROGRAM",
             "TERM_PROGRAM_VERSION",
             "PATH",
+            "CORVID_HOST_ID",
+            "CORVID_WORKSPACE_ID",
+            "CORVID_PANE_ID",
+            "CORVID_RUNTIME_DIR",
             "CORVID_SHELL_COMMANDS",
             "CORVID_ORIGINAL_ZDOTDIR",
             "ZDOTDIR",
@@ -719,4 +723,48 @@ fn helper_environment(command: &CommandBuilder) -> Vec<(OsString, OsString)> {
                 .map(|value| (key.clone(), value.to_owned()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pty_context_env_is_forwarded_while_internal_tokens_are_scrubbed() {
+        let ws = Uuid::new_v4().to_string();
+        let pane = Uuid::new_v4().to_string();
+        let host_id = Uuid::new_v4().to_string();
+        let rt_dir = PathBuf::from("/tmp/corvid-custom-rt");
+
+        let mut command = CommandBuilder::new("sh");
+        command.env("CORVID_WORKSPACE_ID", &ws);
+        command.env("CORVID_PANE_ID", &pane);
+        command.env("CORVID_HOST_ID", &host_id);
+        command.env("CORVID_RUNTIME_DIR", rt_dir.as_os_str());
+        command.env(corvid_vt::PROGRAM_RESUME_TOKEN_ENV, "secret-token");
+        command.env(super::super::COLD_SEED_ENV, "seed");
+        command.env(super::super::COLD_SEED_BANNER_ENV, "banner");
+
+        let env: std::collections::HashMap<_, _> =
+            helper_environment(&command).into_iter().collect();
+        assert_eq!(
+            env.get(&OsString::from("CORVID_WORKSPACE_ID")),
+            Some(&OsString::from(ws))
+        );
+        assert_eq!(
+            env.get(&OsString::from("CORVID_PANE_ID")),
+            Some(&OsString::from(pane))
+        );
+        assert_eq!(
+            env.get(&OsString::from("CORVID_HOST_ID")),
+            Some(&OsString::from(host_id))
+        );
+        assert_eq!(
+            env.get(&OsString::from("CORVID_RUNTIME_DIR")),
+            Some(&rt_dir.into_os_string())
+        );
+        assert!(!env.contains_key(&OsString::from(corvid_vt::PROGRAM_RESUME_TOKEN_ENV)));
+        assert!(!env.contains_key(&OsString::from(super::super::COLD_SEED_ENV)));
+        assert!(!env.contains_key(&OsString::from(super::super::COLD_SEED_BANNER_ENV)));
+    }
 }

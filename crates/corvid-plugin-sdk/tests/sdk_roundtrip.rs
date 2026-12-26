@@ -40,6 +40,7 @@ fn sample_terminal(host_id: Uuid, epoch: Uuid, term_id: Uuid) -> HubTerminalReco
         terminal_id: Some(term_id),
         workspace_id: Uuid::new_v4(),
         tab_id: Uuid::new_v4(),
+        workspace_label: None,
         pane_title: Some("Saved Claude".into()),
         is_live: false,
         program_status: None,
@@ -378,6 +379,7 @@ fn sdk_service_bus_roundtrip_handles_calls_events_and_provider_lifecycle() {
             service_id: "ai.agents.v1".into(),
             available: true,
             provider_plugin_id: Some("corvid.ai-agents".into()),
+            host_id: None,
         })
     );
 
@@ -428,6 +430,7 @@ fn sdk_service_bus_roundtrip_handles_calls_events_and_provider_lifecycle() {
             service_id: "ai.agents.v1".into(),
             available: false,
             provider_plugin_id: None,
+            host_id: None,
         })
     );
 
@@ -893,6 +896,258 @@ fn sdk_host_targeted_calls_forward_host_and_workspace_ids() {
     assert!(saw_restore);
 
     drop(client);
+    drop(stop_tx);
+    server_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn sdk_remote_service_event_streaming_grant_scoping_and_disconnect_cleanup() {
+    use std::sync::{Arc, Mutex};
+
+    use corvid_extension_host::{ExtensionHostMediator, PluginGrantScope, PluginManifest};
+    use corvid_protocol::ProtocolFault;
+    use corvid_protocol::wire::{
+        ServiceEventBatch, ServiceEventItem, ServiceProviderChanged,
+        WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+        WorkspaceListDirRequest as WireWorkspaceListDirRequest, WorkspaceListDirResponse,
+        WorkspaceReadFileRequest as WireWorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    };
+
+    #[derive(Default)]
+    struct RecordedOps {
+        subscribed: Vec<(Uuid, String, Vec<String>)>,
+        unsubscribed: Vec<(Uuid, String)>,
+    }
+
+    struct StreamMediator {
+        ops: Arc<Mutex<RecordedOps>>,
+    }
+    impl ExtensionHostMediator for StreamMediator {
+        fn subscribe_remote_service(
+            &self,
+            _caller_plugin_id: &str,
+            host_id: Uuid,
+            service_id: &str,
+            topics: Vec<String>,
+        ) -> Result<(), ProtocolFault> {
+            self.ops
+                .lock()
+                .unwrap()
+                .subscribed
+                .push((host_id, service_id.to_owned(), topics));
+            Ok(())
+        }
+
+        fn unsubscribe_remote_service(
+            &self,
+            _caller_plugin_id: &str,
+            host_id: Uuid,
+            service_id: &str,
+        ) -> Result<(), ProtocolFault> {
+            self.ops
+                .lock()
+                .unwrap()
+                .unsubscribed
+                .push((host_id, service_id.to_owned()));
+            Ok(())
+        }
+
+        fn workspace_read_file(
+            &self,
+            _req: WireWorkspaceReadFileRequest,
+        ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
+            Err(ProtocolFault::new("UnsupportedCapability", "unused"))
+        }
+        fn workspace_list_dir(
+            &self,
+            _req: WireWorkspaceListDirRequest,
+        ) -> Result<WorkspaceListDirResponse, ProtocolFault> {
+            Err(ProtocolFault::new("UnsupportedCapability", "unused"))
+        }
+        fn workspace_git_query(
+            &self,
+            _req: WireWorkspaceGitQueryRequest,
+        ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
+            Err(ProtocolFault::new("UnsupportedCapability", "unused"))
+        }
+    }
+
+    let allowed_host = Uuid::new_v4();
+    let denied_host = Uuid::new_v4();
+    let dir = tempfile::tempdir().unwrap();
+    let plugins_dir = dir.path().join("plugins");
+    let p_dir = plugins_dir.join("viewer");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "id": "community.viewer",
+        "name": "Viewer",
+        "version": "0.1.0",
+        "publisher": "community",
+        "trust": "user",
+        "kind": ["background-service"],
+        "scope": ["local"],
+        "min_corvid_version": "0.15.0",
+        "entrypoint": { "unix": "run.sh" },
+        "permissions": ["service.consume"],
+        "requires": ["remote.status.v1"]
+    }))
+    .unwrap();
+    std::fs::write(
+        p_dir.join("plugin.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let mut store_state = corvid_extension_host::PluginStoreState::default();
+    store_state.grants.insert(
+        "community.viewer".to_owned(),
+        PluginGrantScope {
+            allowed_hosts: std::collections::BTreeSet::from([allowed_host.to_string()]),
+            allowed_workspaces: std::collections::BTreeSet::new(),
+        },
+    );
+    let registry = ExtensionRegistry::from_discovered_with_state(
+        discover_in_dirs(&[], &[plugins_dir]),
+        store_state,
+    );
+
+    let ext_dir = dir.path().join("ext");
+    let (server, handle, _events) =
+        ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    let ops = Arc::new(Mutex::new(RecordedOps::default()));
+    handle.set_mediator(Arc::new(StreamMediator {
+        ops: Arc::clone(&ops),
+    }));
+    let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
+    let (ready_tx, ready_rx) = async_channel::bounded::<()>(1);
+    let server_thread = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(server.run(stop_rx, Some(ready_tx)))
+    });
+    ready_rx.recv_blocking().unwrap();
+
+    let (client, events) = HostClient::connect(
+        &ext_dir,
+        "community.viewer",
+        "0.1.0",
+        &[PluginPermission::ServiceConsume],
+    )
+    .unwrap();
+
+    // Unauthorized host is denied by PluginGrantScope.
+    let err = client
+        .subscribe_service_on_host(denied_host, "remote.status.v1", &["changed"])
+        .unwrap_err();
+    assert!(
+        matches!(err, SdkError::Protocol { ref code, .. } if code == "PermissionDenied")
+            || err.to_string().contains("permission denied"),
+        "expected PermissionDenied, got {err}"
+    );
+
+    // Authorized remote subscription invokes mediator.
+    client
+        .subscribe_service_on_host(allowed_host, "remote.status.v1", &["changed"])
+        .unwrap();
+    assert_eq!(
+        ops.lock().unwrap().subscribed,
+        vec![(
+            allowed_host,
+            "remote.status.v1".to_owned(),
+            vec!["changed".to_owned()]
+        )]
+    );
+
+    // Delivered events and offline/online notifications carry remote host_id.
+    handle.deliver_remote_service_events(
+        allowed_host,
+        ServiceEventBatch {
+            events: vec![ServiceEventItem {
+                service_id: "remote.status.v1".into(),
+                topic: "changed".into(),
+                payload_json: br#"{"state":"ok"}"#.to_vec(),
+                sequence: 7,
+                host_id: None,
+            }],
+        },
+    );
+    match events.next() {
+        Some(HostEvent::ServiceEvent(ev)) => {
+            assert_eq!(ev.host_id, Some(allowed_host));
+            assert_eq!(ev.service_id, "remote.status.v1");
+            assert_eq!(ev.topic, "changed");
+            assert_eq!(ev.sequence, 7);
+            assert_eq!(ev.payload_json, br#"{"state":"ok"}"#);
+        }
+        other => panic!("expected remote ServiceEvent, got {other:?}"),
+    }
+
+    handle.deliver_remote_service_provider_changed(
+        allowed_host,
+        ServiceProviderChanged {
+            service_id: "remote.status.v1".into(),
+            available: false,
+            provider_plugin_id: None,
+            host_id: None,
+        },
+    );
+    assert_eq!(
+        events.next(),
+        Some(HostEvent::ServiceProviderChanged {
+            service_id: "remote.status.v1".into(),
+            available: false,
+            provider_plugin_id: None,
+            host_id: Some(allowed_host),
+        })
+    );
+
+    handle.deliver_remote_service_provider_changed(
+        allowed_host,
+        ServiceProviderChanged {
+            service_id: "remote.status.v1".into(),
+            available: true,
+            provider_plugin_id: Some("corvid.remote".into()),
+            host_id: None,
+        },
+    );
+    assert_eq!(
+        events.next(),
+        Some(HostEvent::ServiceProviderChanged {
+            service_id: "remote.status.v1".into(),
+            available: true,
+            provider_plugin_id: Some("corvid.remote".into()),
+            host_id: Some(allowed_host),
+        })
+    );
+
+    // Explicit unsubscribe invokes mediator.
+    client
+        .unsubscribe_service_on_host(allowed_host, "remote.status.v1")
+        .unwrap();
+    assert_eq!(
+        ops.lock().unwrap().unsubscribed,
+        vec![(allowed_host, "remote.status.v1".to_owned())]
+    );
+
+    // Re-subscribe and drop client; disconnect cleanup must unsubscribe.
+    client
+        .subscribe_service_on_host(allowed_host, "remote.status.v1", &["changed"])
+        .unwrap();
+    drop(client);
+    drop(events);
+    let mut cleaned_up = false;
+    for _ in 0..50 {
+        if ops.lock().unwrap().unsubscribed.len() == 2 {
+            cleaned_up = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        cleaned_up,
+        "disconnect cleanup must unsubscribe remote service"
+    );
+
     drop(stop_tx);
     server_thread.join().unwrap().unwrap();
 }

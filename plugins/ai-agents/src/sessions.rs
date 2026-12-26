@@ -489,6 +489,7 @@ mod tests {
             workspace_id: Uuid::from_u128(10),
             tab_id: Uuid::from_u128(20),
             terminal_id: Some(Uuid::from_u128(30)),
+            workspace_label: None,
             pane_title: Some("Pane".into()),
             is_live: true,
             program_status: app.map(|app| ProgramStatusSummary {
@@ -655,6 +656,8 @@ mod tests {
             accent_color: None,
             launch_args: Vec::new(),
             resume_args: vec!["--restore".to_owned(), "{session_id}".to_owned()],
+            prompt_args: Vec::new(),
+            mcp_args: Vec::new(),
         };
         std::fs::write(
             dir.path().join("aider.json"),

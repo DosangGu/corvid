@@ -2,12 +2,20 @@ pub mod env;
 pub mod error;
 pub mod host;
 pub mod hub;
+pub mod pane;
 pub mod types;
 
 pub use env::{ENV_HOST_LIFETIME_STDIN, PluginEnv};
 pub use error::SdkError;
 pub use host::{HostClient, HostEventReceiver};
 pub use hub::{HubClient, HubSubscription};
+pub use pane::{
+    FILE_VIEWER_VIEW_KIND, FileViewerState, OpenPluginPaneRequest, OpenedPluginPane, PANE_MOD_ALT,
+    PANE_MOD_CTRL, PANE_MOD_META, PANE_MOD_SHIFT, PaneAttachInfo, PaneCursorShape, PaneHostEvent,
+    PaneInput, PaneModifiers, PaneOpenTarget, PanePixelRect, PanePointerButton, PanePointerKind,
+    PaneSurface, PaneSurfaceConfig, PaneSurfaceTransport, PaneTabArrangeAction, PaneThemePalette,
+    PresentOptions,
+};
 pub use types::{
     CapabilityBoundary, ExecutionContextEntrySummary, FocusTarget, HostConnection, HostEvent,
     HostInfo, HttpHeader, HttpRequest, HttpResponse, HubEvent, HubTopic, PaneLaunchRequest,
@@ -18,6 +26,7 @@ pub use types::{
     TerminalNotificationActionSummary, TerminalNotificationObservationSummary, TerminalTarget,
     UserVarSummary, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    WorkspaceScmQueryRequest, WorkspaceScmQueryResponse,
 };
 
 #[cfg(any(unix, test))]

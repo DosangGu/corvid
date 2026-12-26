@@ -4,6 +4,7 @@ pub mod server;
 mod spec;
 #[cfg(feature = "plugin-runtime")]
 pub mod supervisor;
+pub mod surface_shm;
 
 #[cfg(feature = "installer")]
 pub use catalog::{
@@ -35,9 +36,9 @@ pub use installer::{
     uninstall_plugin, validate_sha256_hex,
 };
 pub use manifest::{
-    CommandContribution, MAX_MANIFEST_BYTES, MAX_PLUGINS, PluginContributions, PluginEntrypoint,
-    PluginKind, PluginManifest, PluginScope, PluginTrust, SCHEMA_VERSION, SandboxConfig,
-    SandboxProfile, SettingsContribution,
+    CommandContribution, MAX_MANIFEST_BYTES, MAX_PANES_PER_PLUGIN_MANIFEST, MAX_PLUGINS,
+    PaneContribution, PluginContributions, PluginEntrypoint, PluginKind, PluginManifest,
+    PluginScope, PluginTrust, SCHEMA_VERSION, SandboxConfig, SandboxProfile, SettingsContribution,
 };
 pub use permissions::{CapabilityBoundary, PermissionTargetScope, PluginPermission};
 #[cfg(feature = "plugin-runtime")]
@@ -48,13 +49,14 @@ pub use registry::{discovery, state};
 #[cfg(feature = "plugin-runtime")]
 pub use server::{
     ExtensionClientStream, ExtensionHostEvent, ExtensionHostMediator, ExtensionServer,
-    ExtensionServerHandle, ExtensionServerStream, PluginLaunchTarget,
+    ExtensionServerHandle, ExtensionServerStream, MountedPaneState, PluginLaunchTarget,
     PluginNotificationDismissRequest, PluginNotificationFocus, PluginNotificationRequest,
-    PluginPaneLaunchState, SessionRestoreRequest, UnavailableMediator, connect_extension,
+    PluginPaneLaunchState, ServiceEventReceiver, ServiceStreamItem, SessionRestoreRequest,
+    UnavailableMediator, connect_extension,
 };
 #[cfg(feature = "plugin-runtime")]
 pub use server::{http_proxy, storage};
-pub use spec::{env, manifest, permissions};
+pub use spec::{FILE_VIEWER_VIEW_KIND, FileViewerState, env, manifest, permissions};
 pub use state::{PluginGrantScope, PluginStoreState, STATE_SCHEMA_VERSION};
 #[cfg(feature = "plugin-runtime")]
 pub use supervisor::{
@@ -63,3 +65,4 @@ pub use supervisor::{
     ReconcileMode, StoreFingerprint, executable_fingerprint, reconcile_registry_update,
     retire_and_shutdown, run_reconcile_loop, run_watch_reconcile_loop, store_fingerprint,
 };
+pub use surface_shm::{HostSurfaceShm, PluginSurfaceShm, SURFACE_BYTES_PER_PIXEL, SurfaceLayout};

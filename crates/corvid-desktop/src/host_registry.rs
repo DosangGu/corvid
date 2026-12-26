@@ -862,6 +862,7 @@ mod tests {
                 workspace_id: ws_id,
                 tab_id,
                 terminal_id: Some(terminal_id),
+                workspace_label: None,
                 pane_title: Some("Agent".into()),
                 is_live: true,
                 program_status: Some(ProgramStatus {

@@ -127,6 +127,8 @@ pub(crate) struct Inner {
     pub(crate) plugin_snapshot: RefCell<Option<crate::plugin_host::PluginSnapshot>>,
     pub(crate) plugin_error: RefCell<Option<String>>,
     pub(crate) plugin_shutdown: PluginShutdownSlot,
+    pub(crate) plugin_pane_views:
+        RefCell<HashMap<Uuid, WeakEntity<crate::workspace::plugin_pane::PluginPaneView>>>,
     pub(crate) host_router: HostRouter,
     pub(crate) host_registry: RefCell<DesktopHostRegistry>,
     notifications: RefCell<Option<crate::platform::notifications::NotificationService>>,
@@ -167,6 +169,7 @@ impl DesktopWindows {
             plugin_snapshot: RefCell::new(None),
             plugin_error: RefCell::new(None),
             plugin_shutdown: Default::default(),
+            plugin_pane_views: RefCell::new(HashMap::new()),
             host_router,
             host_registry: RefCell::new(host_registry),
             notifications: RefCell::new(None),
@@ -1319,8 +1322,12 @@ impl DesktopWindows {
         update: crate::connection::snapshot_hub::SnapshotUpdate,
         cx: &mut App,
     ) {
+        let is_ready = update.status == crate::connection::snapshot_hub::WatchStatus::Ready;
         let effects = {
             let plugins_guard = self.0.plugins.borrow();
+            if is_ready && let Some(services) = plugins_guard.as_ref() {
+                services.remote_service_events.notify_host_online(host_id);
+            }
             let hub = plugins_guard.as_ref().map(|s| &s.hub_handle);
             self.0
                 .host_registry
@@ -1522,6 +1529,7 @@ impl DesktopWindows {
         }
         pending.extend(self.0.host_registry.borrow_mut().take_shutdown_watchers());
         if let Some(mut services) = self.0.plugins.borrow_mut().take() {
+            services.remote_service_events.shutdown();
             services.supervisor_stop.take();
             let hub_stop = services.hub_stop.take();
             let extension_stop = services.extension_stop.take();

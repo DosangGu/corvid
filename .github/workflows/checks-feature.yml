@@ -245,6 +245,8 @@ jobs:
                   "crates/corvid-extension-host/",
                   "crates/corvid-plugin-sdk/",
                   "crates/corvid-sandbox/",
+                  "plugins/code-guide/",
+                  "plugins/code-reader/",
               ))
               for path in files
           )
@@ -324,8 +326,8 @@ jobs:
       - name: Plugin Platform clippy and tests
         if: needs.changes.outputs.plugins == 'true'
         run: |
-          cargo clippy --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox --all-targets -- -D warnings
-          cargo test --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox
+          cargo clippy --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox -p corvid-code-guide -p corvid-code-reader --all-targets -- -D warnings
+          cargo test --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox -p corvid-code-guide -p corvid-code-reader
       - name: Agent Deck clippy and tests
         if: needs.changes.outputs.agent_deck == 'true' || needs.changes.outputs.platform_linux == 'true'
         run: |
@@ -549,7 +551,7 @@ jobs:
         run: cargo test --locked -p corvid-protocol -p corvid-ghostty-vt-sys -p corvid-ghostty-vt -p corvid-vt -p corvid-daemon -p corvid-update
       - name: Windows plugin platform tests
         if: needs.changes.outputs.plugins == 'true'
-        run: cargo test --locked -p corvid-sandbox -p corvid-extension-host -p corvid-hub -p corvid-plugin-sdk
+        run: cargo test --locked -p corvid-sandbox -p corvid-extension-host -p corvid-hub -p corvid-plugin-sdk -p corvid-code-guide -p corvid-code-reader
       - name: Windows Agent Deck tests
         if: needs.changes.outputs.agent_deck == 'true'
         run: cargo test --locked -p corvid-agent-deck-ui -p corvid-ai-agents

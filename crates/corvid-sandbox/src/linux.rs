@@ -261,12 +261,14 @@ fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>
 
     let mut sock_dirs = vec![policy.runtime_dir.clone()];
 
-    if policy.profile == SandboxProfile::UiSurface {
+    if matches!(
+        policy.profile,
+        SandboxProfile::OffscreenPane | SandboxProfile::UiSurface
+    ) {
         ro.extend([
             PathBuf::from("/etc/fonts"),
             PathBuf::from("/var/cache/fontconfig"),
             PathBuf::from("/usr/share/fonts"),
-            PathBuf::from("/usr/share/icons"),
             PathBuf::from("/sys/dev/char"),
             PathBuf::from("/sys/devices"),
             PathBuf::from("/etc/vulkan"),
@@ -274,23 +276,26 @@ fn collect_landlock_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>
             PathBuf::from("/etc/glvnd"),
             PathBuf::from("/usr/share/glvnd"),
             PathBuf::from("/proc/cpuinfo"),
-            PathBuf::from("/etc/machine-id"),
         ]);
         if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
             let home = PathBuf::from(home);
             ro.push(home.join(".config").join("fontconfig"));
             ro.push(home.join(".local").join("share").join("fonts"));
         }
+        rw.extend([PathBuf::from("/dev/dri"), PathBuf::from("/dev/shm")]);
+    }
+
+    if policy.profile == SandboxProfile::UiSurface {
+        ro.extend([
+            PathBuf::from("/usr/share/icons"),
+            PathBuf::from("/etc/machine-id"),
+        ]);
         if let Some(xauth) = std::env::var_os("XAUTHORITY").filter(|x| !x.is_empty()) {
             ro.push(PathBuf::from(xauth));
         } else if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
             ro.push(PathBuf::from(home).join(".Xauthority"));
         }
-        rw.extend([
-            PathBuf::from("/tmp/.X11-unix"),
-            PathBuf::from("/dev/dri"),
-            PathBuf::from("/dev/shm"),
-        ]);
+        rw.push(PathBuf::from("/tmp/.X11-unix"));
         if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|x| !x.is_empty())
             && let Some(wayland) = std::env::var("WAYLAND_DISPLAY")
                 .ok()
@@ -311,7 +316,10 @@ fn build_static_landlock_ruleset(abi: u32, policy: &SandboxPolicy) -> Result<(Ow
     let mut attr_size = std::mem::size_of::<u64>();
     if abi >= 6 {
         scoped = LANDLOCK_SCOPE_SIGNAL;
-        if policy.profile == SandboxProfile::Strict {
+        if matches!(
+            policy.profile,
+            SandboxProfile::Strict | SandboxProfile::OffscreenPane
+        ) {
             scoped |= LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
         }
         attr_size = std::mem::size_of::<LandlockRulesetAttr>();
@@ -637,6 +645,31 @@ mod tests {
         } else if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
             assert!(ro.contains(&PathBuf::from(home).join(".Xauthority")));
         }
+    }
+
+    #[test]
+    fn collect_landlock_paths_offscreen_pane_allows_fonts_and_shm_without_display() {
+        let policy = SandboxPolicy {
+            plugin_id: "corvid.linux-offscreen-test".into(),
+            executable_path: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            current_dir: None,
+            install_dir: PathBuf::from("/tmp/install"),
+            plugin_data_dir: PathBuf::from("/tmp/data"),
+            runtime_dir: PathBuf::from("/tmp/runtime"),
+            extra_ro_dirs: Vec::new(),
+            env: Vec::new(),
+            profile: SandboxProfile::OffscreenPane,
+            fallback: SandboxFallback::EnforceOrDegrade,
+        };
+        let (ro, rw, sock_dirs) = collect_landlock_paths(&policy);
+        assert!(ro.contains(&PathBuf::from("/usr/share/fonts")));
+        assert!(ro.contains(&PathBuf::from("/etc/fonts")));
+        assert!(rw.contains(&PathBuf::from("/dev/shm")));
+        assert!(rw.contains(&PathBuf::from("/dev/dri")));
+        assert!(!rw.contains(&PathBuf::from("/tmp/.X11-unix")));
+        assert!(!ro.iter().any(|p| p.ends_with(".Xauthority")));
+        assert_eq!(sock_dirs, vec![PathBuf::from("/tmp/runtime")]);
     }
 
     #[test]

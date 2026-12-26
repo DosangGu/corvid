@@ -221,6 +221,35 @@ impl PluginBridge {
             .call_service_from_host(caller_plugin_id, service_id, method, payload_json)
             .await
     }
+
+    pub(crate) fn subscribe_service_stream(
+        &self,
+        service_id: &str,
+        topics: Vec<String>,
+    ) -> std::result::Result<corvid_extension_host::ServiceEventReceiver, ProtocolFault> {
+        let ext_handle = {
+            let guard = self.inner.lock().unwrap();
+            let Some(inner) = guard.as_ref() else {
+                return Err(ProtocolFault::new(
+                    "ServiceUnavailable",
+                    "plugin host is unavailable",
+                ));
+            };
+            inner.ext_handle.clone()
+        };
+        ext_handle.subscribe_service_stream(service_id, topics)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn attach_ext_for_test(&self, ext_handle: ExtensionServerHandle) {
+        let (spawn_tx, _spawn_rx) = async_channel::bounded(1);
+        self.attach(Arc::new(PluginBridgeInner {
+            ext_handle,
+            spawn_tx,
+            pending_launches: Mutex::new(HashMap::new()),
+            next_waiter_id: AtomicU64::new(1),
+        }));
+    }
 }
 
 pub(crate) struct DaemonPlugins {
@@ -599,9 +628,9 @@ impl ExtensionHostMediator for DaemonMediator {
         &self,
         req: WorkspaceReadFileRequest,
     ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
-        let root =
-            crate::workspaces::io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
-        crate::workspaces::io::read_workspace_file(&root, &req)
+        let (raw_root, canonical_root) =
+            crate::workspaces::io::resolve_workspace_roots(&self.metadata, &req.workspace_id)?;
+        crate::workspaces::io::read_workspace_file_in_roots(&raw_root, &canonical_root, &req)
     }
 
     fn workspace_list_dir(
@@ -620,6 +649,15 @@ impl ExtensionHostMediator for DaemonMediator {
         let root =
             crate::workspaces::io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
         crate::workspaces::io::query_workspace_git(&root, &req)
+    }
+
+    fn workspace_scm_query(
+        &self,
+        req: corvid_protocol::wire::WorkspaceScmQueryRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceScmQueryResponse, ProtocolFault> {
+        let root =
+            crate::workspaces::io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
+        crate::workspaces::io::query_workspace_scm(&root, &req)
     }
 }
 

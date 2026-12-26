@@ -12,8 +12,8 @@ use corvid_protocol::wire::{
 };
 use corvid_protocol::{
     CLIPBOARD_WRITE_CAPABILITY, COMMAND_TIMEOUT, CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY,
-    Frame, PANE_PREVIEW_CAPABILITY, ProtocolFault, SESSION_CLIENTS_CAPABILITY,
-    WRITER_RESUME_CAPABILITY, decode_envelope,
+    Frame, PANE_PREVIEW_CAPABILITY, PLUGIN_PANES_CAPABILITY, ProtocolFault,
+    SESSION_CLIENTS_CAPABILITY, WRITER_RESUME_CAPABILITY, decode_envelope,
 };
 use uuid::Uuid;
 
@@ -150,16 +150,17 @@ pub(super) async fn run_reconnecting(
         if ssh {
             if ui.connected {
                 retry = Some(SshRetry::default());
-                target = AttachTarget::Reconnect {
-                    view: selected,
-                    host_id: ui.host_id.clone().context("missing reconnect host")?,
-                    epoch: ui.epoch.clone().context("missing reconnect epoch")?,
-                    terminal_id: ui
-                        .terminal_id
-                        .clone()
-                        .context("missing reconnect terminal")?,
-                    writer_resume_token: requests.writer_resume_token,
-                    endpoint: ui.endpoint.clone(),
+                target = if let Some(terminal_id) = ui.terminal_id.clone() {
+                    AttachTarget::Reconnect {
+                        view: selected,
+                        host_id: ui.host_id.clone().context("missing reconnect host")?,
+                        epoch: ui.epoch.clone().context("missing reconnect epoch")?,
+                        terminal_id,
+                        writer_resume_token: requests.writer_resume_token,
+                        endpoint: ui.endpoint.clone(),
+                    }
+                } else {
+                    AttachTarget::Pane(selected, false)
                 };
             } else if let Some(previous) = &ui.reconnect_target {
                 target = previous.clone();
@@ -243,6 +244,7 @@ fn attach_capabilities(target: &AttachTarget) -> Vec<String> {
         CREATE_VIEW_CAPABILITY,
         PANE_PREVIEW_CAPABILITY,
         DEFAULT_SHELL_CAPABILITY,
+        PLUGIN_PANES_CAPABILITY,
     ]
     .into_iter()
     .map(str::to_owned)
@@ -835,8 +837,11 @@ pub(super) async fn attach_session(
     publish_connected_session(shared, host.clone(), &endpoint, link.session());
 
     let restoring = matches!(target, AttachTarget::Restore(_));
-    let offer_recovery =
-        !reconnecting_terminal && !matches!(target, AttachTarget::RestoreSessions { .. });
+    let is_plugin_target =
+        is_plugin_pane_target(&target, shared.snapshot().ui.inventory.as_deref());
+    let offer_recovery = !reconnecting_terminal
+        && !is_plugin_target
+        && !matches!(target, AttachTarget::RestoreSessions { .. });
     let opening_pane = matches!(target, AttachTarget::OpenPane { .. });
     target = match finalize_attach_target(target, &endpoint, &mut link, terminal, shared).await? {
         Ok(resolved) => resolved,
@@ -844,7 +849,8 @@ pub(super) async fn attach_session(
     };
 
     let grid = sizes.borrow().2;
-    let resume = terminal.is_none()
+    let resume = !is_plugin_target
+        && terminal.is_none()
         && !restoring
         && !reconnect_attempt
         && shared.snapshot().ui.restore_results.is_empty();
@@ -1024,6 +1030,16 @@ pub(super) async fn attach(
             .terminal_capabilities
             .push(WRITER_RESUME_CAPABILITY.into());
     }
+    if link
+        .session()
+        .capabilities
+        .iter()
+        .any(|cap| cap == PLUGIN_PANES_CAPABILITY)
+    {
+        request
+            .terminal_capabilities
+            .push(PLUGIN_PANES_CAPABILITY.into());
+    }
     if request.requested_role == AttachRole::Unspecified as i32 {
         request.requested_role = AttachRole::Writer as i32;
     }
@@ -1076,7 +1092,17 @@ pub(in crate::terminal::session) fn envelope(
 }
 
 pub(super) fn valid_route(route: &RouteToken) -> bool {
-    Uuid::parse_str(&route.client_id).is_ok() && Uuid::parse_str(&route.terminal_id).is_ok()
+    Uuid::parse_str(&route.client_id).is_ok()
+        && (route.terminal_id.is_empty() || Uuid::parse_str(&route.terminal_id).is_ok())
+}
+
+pub(super) fn is_plugin_pane_target(target: &AttachTarget, inventory: Option<&Inventory>) -> bool {
+    match target {
+        AttachTarget::Pane(view, false) => {
+            inventory.is_some_and(|inventory| inventory.is_plugin_pane(view))
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn validate_selection(view: &ViewSelection) -> Result<()> {
@@ -1084,4 +1110,111 @@ pub(super) fn validate_selection(view: &ViewSelection) -> Result<()> {
     Uuid::parse_str(&view.tab_id)?;
     Uuid::parse_str(&view.pane_id)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_route_accepts_plugin_pane_empty_terminal_id_and_rejects_bad_ids() {
+        let client_id = Uuid::new_v4().to_string();
+        assert!(valid_route(&RouteToken {
+            client_id: client_id.clone(),
+            terminal_id: String::new(),
+            connection_generation: 1,
+            view_revision: 1,
+            writer_lease_generation: 1,
+        }));
+        assert!(valid_route(&RouteToken {
+            client_id: client_id.clone(),
+            terminal_id: Uuid::new_v4().to_string(),
+            connection_generation: 1,
+            view_revision: 1,
+            writer_lease_generation: 1,
+        }));
+        assert!(!valid_route(&RouteToken {
+            client_id,
+            terminal_id: "not-a-uuid".into(),
+            connection_generation: 1,
+            view_revision: 1,
+            writer_lease_generation: 1,
+        }));
+    }
+
+    #[test]
+    fn attach_capabilities_includes_plugin_panes_v1() {
+        assert!(
+            attach_capabilities(&AttachTarget::Default).contains(&PLUGIN_PANES_CAPABILITY.into())
+        );
+    }
+
+    #[test]
+    fn is_plugin_pane_target_skips_resume_and_recovery_for_plugin_panes() {
+        use corvid_protocol::wire::{
+            LayoutNodeState, PluginPaneState, TabState, WorkspaceState, layout_node_state,
+        };
+
+        let ws_id = Uuid::new_v4().to_string();
+        let tab_id = Uuid::new_v4().to_string();
+        let plugin_pane_id = Uuid::new_v4().to_string();
+        let term_pane_id = Uuid::new_v4().to_string();
+        let inv = Inventory {
+            workspaces: vec![WorkspaceState {
+                workspace_id: ws_id.clone(),
+                label: "Main".into(),
+                tabs: vec![TabState {
+                    tab_id: tab_id.clone(),
+                    label: "Tab 1".into(),
+                    manual_name: None,
+                    nodes: vec![
+                        LayoutNodeState {
+                            body: Some(layout_node_state::Body::PaneId(plugin_pane_id.clone())),
+                            title: "Code Reader".into(),
+                            plugin_pane: Some(PluginPaneState {
+                                plugin_id: "corvid.code-reader".into(),
+                                view_kind: "code_reader".into(),
+                                state_json: None,
+                                status_summary: None,
+                            }),
+                            resume_info: None,
+                            saved_snapshot_unix_secs: None,
+                        },
+                        LayoutNodeState {
+                            body: Some(layout_node_state::Body::PaneId(term_pane_id.clone())),
+                            title: "Shell".into(),
+                            plugin_pane: None,
+                            resume_info: None,
+                            saved_snapshot_unix_secs: None,
+                        },
+                    ],
+                }],
+            }],
+            ..Inventory::default()
+        };
+
+        let plugin_sel = ViewSelection {
+            workspace_id: ws_id.clone(),
+            tab_id: tab_id.clone(),
+            pane_id: plugin_pane_id,
+        };
+        let term_sel = ViewSelection {
+            workspace_id: ws_id,
+            tab_id,
+            pane_id: term_pane_id,
+        };
+        assert!(is_plugin_pane_target(
+            &AttachTarget::Pane(plugin_sel.clone(), false),
+            Some(&inv)
+        ));
+        assert!(!is_plugin_pane_target(
+            &AttachTarget::Pane(plugin_sel, true),
+            Some(&inv)
+        ));
+        assert!(!is_plugin_pane_target(
+            &AttachTarget::Pane(term_sel, false),
+            Some(&inv)
+        ));
+        assert!(!is_plugin_pane_target(&AttachTarget::Default, Some(&inv)));
+    }
 }

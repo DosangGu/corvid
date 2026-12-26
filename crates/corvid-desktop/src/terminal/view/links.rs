@@ -639,6 +639,7 @@ mod tests {
             LinkTarget::LocalFile {
                 uri: "file:///tmp/src/main.rs".into(),
                 display: "/tmp/src/main.rs".into(),
+                anchor: None,
             }
         );
         let remote = at(&display, grid, false, Some("prod-box"), (0, 2)).unwrap();
@@ -648,6 +649,8 @@ mod tests {
                 uri: "file:///tmp/src/main.rs".into(),
                 host: Some("prod-box".into()),
                 path: "/tmp/src/main.rs".into(),
+                anchor: None,
+                is_unc: false,
             }
         );
         assert_eq!(at(&display, grid, false, None, (0, 15)), None);
@@ -684,6 +687,8 @@ mod tests {
                 uri: "file:///tmp/%ED%95%9C%EA%B8%80/caf%C3%A9.txt".into(),
                 host: Some("prod-box".into()),
                 path: "/tmp/한글/café.txt".into(),
+                anchor: None,
+                is_unc: false,
             }
         );
         let local = at(&unicode, grid, false, None, (0, 1)).unwrap();

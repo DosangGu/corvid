@@ -693,6 +693,7 @@ mod tests {
             terminal_id: Some(term_a),
             workspace_id: Uuid::new_v4(),
             tab_id: Uuid::new_v4(),
+            workspace_label: None,
             pane_title: Some("Aider".to_owned()),
             is_live: true,
             program_status: Some(ProgramStatus {
@@ -794,6 +795,7 @@ mod tests {
                         terminal_id: Some(term_b),
                         workspace_id: Uuid::new_v4(),
                         tab_id: Uuid::new_v4(),
+                        workspace_label: None,
                         pane_title: Some("Claude".to_owned()),
                         is_live: true,
                         program_status: Some(ProgramStatus {
@@ -1051,6 +1053,7 @@ mod tests {
             terminal_id: Some(term_a),
             workspace_id: Uuid::new_v4(),
             tab_id: Uuid::new_v4(),
+            workspace_label: None,
             pane_title: Some("Aider SDK Session".to_owned()),
             is_live: true,
             program_status: Some(ProgramStatus {

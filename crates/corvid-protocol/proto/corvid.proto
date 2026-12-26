@@ -85,6 +85,10 @@ message Envelope {
     TuiAction tui_action = 158;
     UpdatePluginPane update_plugin_pane = 159;
     PluginPaneUpdated plugin_pane_updated = 160;
+    RearrangeTabPanes rearrange_tab_panes = 161;
+    TabPanesRearranged tab_panes_rearranged = 162;
+    SetTabAutoTitle set_tab_auto_title = 163;
+    TabAutoTitleUpdated tab_auto_title_updated = 164;
 
     // Hub service (tags 200..=229)
     SubscribeHubEvents subscribe_hub_events = 200;
@@ -136,6 +140,27 @@ message Envelope {
     DismissPluginNotification dismiss_plugin_notification = 276;
     RegisterPluginCommands register_plugin_commands = 277;
     LaunchPluginPane launch_plugin_pane = 278;
+
+    // Extension host offscreen Plugin Panes (tags 280..=290)
+    OpenPluginPane open_plugin_pane = 280;
+    PluginPaneOpened plugin_pane_opened = 281;
+    AttachPluginPane attach_plugin_pane = 282;
+    DetachPluginPane detach_plugin_pane = 283;
+    ConfigurePaneSurface configure_pane_surface = 284;
+    PaneSurfaceAttached pane_surface_attached = 285;
+    PresentPaneFrame present_pane_frame = 286;
+    PaneFrameAck pane_frame_ack = 287;
+    PaneInputEvent pane_input_event = 288;
+    PaneHostRequest pane_host_request = 289;
+    PaneHostResponse pane_host_response = 290;
+
+    // Cross-host ServiceEvent streaming (tags 291..=292)
+    SubscribeRemoteService subscribe_remote_service = 291;
+    UnsubscribeRemoteService unsubscribe_remote_service = 292;
+
+    // Host-mediated workspace SCM (gh) queries (tags 293..=294)
+    WorkspaceScmQueryRequest workspace_scm_query_request = 293;
+    WorkspaceScmQueryResponse workspace_scm_query_response = 294;
   }
 }
 
@@ -725,6 +750,7 @@ message CreateView {
   }
   optional LaunchCommand launch = 10;
   optional PluginPaneCreate plugin_pane = 11;
+  bool split_before = 12;
 }
 
 message SplitPane {
@@ -1055,6 +1081,7 @@ message HubTerminalRecord {
   optional uint64 program_status_observed_unix_ms = 15;
   optional uint64 last_input_unix_ms = 16;
   optional TerminalNotificationObservation last_notification = 17;
+  optional string workspace_label = 18;
 }
 
 message HubEventItem {
@@ -1167,6 +1194,8 @@ message ServiceResponse {
 message SubscribeService {
   string service_id = 1;
   repeated string topics = 2;
+  optional string host_id = 3;
+  bool unsubscribe = 4;
 }
 
 message ServiceEventItem {
@@ -1174,6 +1203,7 @@ message ServiceEventItem {
   string topic = 2;
   bytes payload_json = 3;
   uint64 sequence = 4;
+  optional string host_id = 5;
 }
 
 message PublishServiceEvent {
@@ -1190,6 +1220,18 @@ message ServiceProviderChanged {
   string service_id = 1;
   bool available = 2;
   optional string provider_plugin_id = 3;
+  optional string host_id = 4;
+}
+
+message SubscribeRemoteService {
+  string service_id = 1;
+  repeated string topics = 2;
+  optional string host_id = 3;
+}
+
+message UnsubscribeRemoteService {
+  string service_id = 1;
+  optional string host_id = 2;
 }
 
 message PluginCommandContribution {
@@ -1208,6 +1250,8 @@ enum PluginLaunchTarget {
   PLUGIN_LAUNCH_TARGET_NEW_TAB = 1;
   PLUGIN_LAUNCH_TARGET_SPLIT_HORIZONTAL = 2;
   PLUGIN_LAUNCH_TARGET_SPLIT_VERTICAL = 3;
+  PLUGIN_LAUNCH_TARGET_SPLIT_HORIZONTAL_BEFORE = 4;
+  PLUGIN_LAUNCH_TARGET_SPLIT_VERTICAL_BEFORE = 5;
 }
 
 message LaunchPluginPane {
@@ -1314,6 +1358,23 @@ message WorkspaceGitQueryResponse {
   int32 exit_code = 3;
 }
 
+message WorkspaceScmQueryRequest {
+  string workspace_id = 1;
+  string op = 2;
+  optional string state = 3;
+  optional uint32 limit = 4;
+  optional uint64 pr_number = 5;
+  optional string body = 6;
+  optional uint32 max_bytes = 7;
+  optional string host_id = 8;
+}
+
+message WorkspaceScmQueryResponse {
+  bytes stdout = 1;
+  bool truncated = 2;
+  int32 exit_code = 3;
+}
+
 message SendPluginNotification {
   string plugin_id = 1;
   optional string notification_id = 2;
@@ -1366,6 +1427,7 @@ message PluginPaneState {
   string plugin_id = 1;
   string view_kind = 2;
   optional string state_json = 3;
+  optional string status_summary = 4;
 }
 
 message PluginPaneCreate {
@@ -1382,6 +1444,293 @@ message UpdatePluginPane {
   optional string state_json = 4;
   bool clear_title = 5;
   bool clear_state_json = 6;
+  optional string status_summary = 7;
+  bool clear_status_summary = 8;
 }
 
 message PluginPaneUpdated {}
+
+enum PaneOpenTarget {
+  PANE_OPEN_TARGET_UNSPECIFIED = 0;
+  PANE_OPEN_TARGET_NEW_TAB = 1;
+  PANE_OPEN_TARGET_SPLIT_HORIZONTAL = 2;
+  PANE_OPEN_TARGET_SPLIT_VERTICAL = 3;
+  PANE_OPEN_TARGET_REUSE_OR_SPLIT = 4;
+}
+
+message OpenPluginPane {
+  string view_kind = 1;
+  optional string title = 2;
+  optional string state_json = 3;
+  PaneOpenTarget target = 4;
+  optional string host_id = 5;
+  optional string workspace_id = 6;
+  bool focus = 7;
+}
+
+message PluginPaneOpened {
+  string pane_id = 1;
+  string tab_id = 2;
+  string workspace_id = 3;
+  string host_id = 4;
+}
+
+message PaneThemePalette {
+  uint32 background_rgb = 1;
+  uint32 surface_rgb = 2;
+  uint32 foreground_rgb = 3;
+  uint32 muted_rgb = 4;
+  uint32 accent_rgb = 5;
+  uint32 border_rgb = 6;
+  bool dark = 7;
+}
+
+message AttachPluginPane {
+  string instance_id = 1;
+  string host_id = 2;
+  string workspace_id = 3;
+  string tab_id = 4;
+  string pane_id = 5;
+  string view_kind = 6;
+  optional string title = 7;
+  optional string state_json = 8;
+  PaneThemePalette theme = 9;
+  uint32 width_px = 10;
+  uint32 height_px = 11;
+  float scale_factor = 12;
+}
+
+message DetachPluginPane {
+  string instance_id = 1;
+}
+
+enum PaneSurfaceTransport {
+  PANE_SURFACE_TRANSPORT_UNSPECIFIED = 0;
+  PANE_SURFACE_TRANSPORT_SHM_DOUBLE_BUFFER_BGRA8 = 1;
+}
+
+message ConfigurePaneSurface {
+  string instance_id = 1;
+  uint64 generation = 2;
+  PaneSurfaceTransport transport = 3;
+  uint32 width_px = 4;
+  uint32 height_px = 5;
+  float scale_factor = 6;
+  string shm_name = 7;
+  uint32 stride_bytes = 8;
+  uint64 slot0_offset = 9;
+  uint64 slot1_offset = 10;
+  uint64 total_bytes = 11;
+}
+
+message PaneSurfaceAttached {
+  string instance_id = 1;
+  uint64 generation = 2;
+}
+
+message PanePixelRect {
+  uint32 x = 1;
+  uint32 y = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+}
+
+enum PaneCursorShape {
+  PANE_CURSOR_SHAPE_DEFAULT = 0;
+  PANE_CURSOR_SHAPE_POINTER = 1;
+  PANE_CURSOR_SHAPE_TEXT = 2;
+  PANE_CURSOR_SHAPE_CROSSHAIR = 3;
+  PANE_CURSOR_SHAPE_MOVE = 4;
+  PANE_CURSOR_SHAPE_EW_RESIZE = 5;
+  PANE_CURSOR_SHAPE_NS_RESIZE = 6;
+  PANE_CURSOR_SHAPE_NOT_ALLOWED = 7;
+}
+
+message PresentPaneFrame {
+  string instance_id = 1;
+  uint64 generation = 2;
+  uint32 slot = 3;
+  uint64 frame_id = 4;
+  repeated PanePixelRect dirty_rects = 5;
+  PaneCursorShape cursor_shape = 6;
+  PanePixelRect ime_cursor_rect = 7;
+  optional string status_summary = 8;
+}
+
+message PaneFrameAck {
+  string instance_id = 1;
+  uint64 generation = 2;
+  uint64 frame_id = 3;
+  uint32 released_slot = 4;
+}
+
+enum PanePointerKind {
+  PANE_POINTER_KIND_UNSPECIFIED = 0;
+  PANE_POINTER_KIND_MOVE = 1;
+  PANE_POINTER_KIND_DOWN = 2;
+  PANE_POINTER_KIND_UP = 3;
+  PANE_POINTER_KIND_LEAVE = 4;
+}
+
+enum PanePointerButton {
+  PANE_POINTER_BUTTON_NONE = 0;
+  PANE_POINTER_BUTTON_LEFT = 1;
+  PANE_POINTER_BUTTON_RIGHT = 2;
+  PANE_POINTER_BUTTON_MIDDLE = 3;
+}
+
+message PanePointerEvent {
+  PanePointerKind kind = 1;
+  PanePointerButton button = 2;
+  float x = 3;
+  float y = 4;
+  uint32 modifiers = 5;
+  uint32 click_count = 6;
+}
+
+message PaneScrollEvent {
+  float delta_x = 1;
+  float delta_y = 2;
+  float x = 3;
+  float y = 4;
+  uint32 modifiers = 5;
+  bool pixel_delta = 6;
+}
+
+message PaneKeyEvent {
+  bool pressed = 1;
+  bool repeat = 2;
+  string key = 3;
+  optional string text = 4;
+  uint32 modifiers = 5;
+}
+
+message PaneImePreeditEvent {
+  string text = 1;
+  uint32 cursor_start = 2;
+  uint32 cursor_end = 3;
+}
+
+message PaneImeCommitEvent {
+  string text = 1;
+}
+
+message PaneImeCancelEvent {}
+
+message PaneFocusEvent {
+  bool focused = 1;
+}
+
+message PaneClipboardPasteEvent {
+  string text = 1;
+}
+
+message PaneResizeEvent {
+  uint32 width_px = 1;
+  uint32 height_px = 2;
+  float scale_factor = 3;
+}
+
+message PaneInputEvent {
+  string instance_id = 1;
+  oneof kind {
+    PanePointerEvent pointer = 2;
+    PaneScrollEvent scroll = 3;
+    PaneKeyEvent key = 4;
+    PaneImePreeditEvent ime_preedit = 5;
+    PaneImeCommitEvent ime_commit = 6;
+    PaneImeCancelEvent ime_cancel = 7;
+    PaneFocusEvent focus = 8;
+    PaneClipboardPasteEvent clipboard_paste = 9;
+    PaneResizeEvent resize = 10;
+    PaneThemePalette theme = 11;
+  }
+}
+
+message PaneSetClipboard {
+  string text = 1;
+}
+
+message PaneUpdateMeta {
+  optional string title = 1;
+  optional string state_json = 2;
+  optional string status_summary = 3;
+  bool clear_title = 4;
+  bool clear_state_json = 5;
+  bool clear_status_summary = 6;
+}
+
+message PaneHostRequest {
+  string instance_id = 1;
+  oneof action {
+    PaneSetClipboard set_clipboard = 2;
+    PaneUpdateMeta update_meta = 3;
+    PaneSetTabAutoTitle set_tab_auto_title = 4;
+    PaneArrangeTab arrange_tab = 5;
+  }
+}
+
+message PaneHostResponse {}
+
+enum PaneArrangeEdge {
+  PANE_ARRANGE_EDGE_UNSPECIFIED = 0;
+  PANE_ARRANGE_EDGE_SWAP = 1;
+  PANE_ARRANGE_EDGE_LEFT = 2;
+  PANE_ARRANGE_EDGE_RIGHT = 3;
+  PANE_ARRANGE_EDGE_TOP = 4;
+  PANE_ARRANGE_EDGE_BOTTOM = 5;
+}
+
+message FlipSplitAxis {
+  string pane_id = 1;
+}
+
+message SwapTabPanes {
+  string pane_a_id = 1;
+  string pane_b_id = 2;
+}
+
+message MoveTabPane {
+  string source_pane_id = 1;
+  string target_pane_id = 2;
+  PaneArrangeEdge edge = 3;
+}
+
+message RearrangeTabPanes {
+  optional uint64 expected_view_revision = 1;
+  string workspace_id = 2;
+  string tab_id = 3;
+  oneof operation {
+    FlipSplitAxis flip_split_axis = 4;
+    SwapTabPanes swap_panes = 5;
+    MoveTabPane move_pane = 6;
+  }
+}
+
+message TabPanesRearranged {
+  uint64 commit_sequence = 1;
+}
+
+message SetTabAutoTitle {
+  optional uint64 expected_view_revision = 1;
+  ViewSelection location = 2;
+  optional string title = 3;
+  bool clear = 4;
+}
+
+message TabAutoTitleUpdated {}
+
+enum PaneTabArrangeAction {
+  PANE_TAB_ARRANGE_ACTION_UNSPECIFIED = 0;
+  PANE_TAB_ARRANGE_ACTION_FLIP_AXIS = 1;
+  PANE_TAB_ARRANGE_ACTION_SWAP_PANES = 2;
+}
+
+message PaneSetTabAutoTitle {
+  optional string title = 1;
+  bool clear = 2;
+}
+
+message PaneArrangeTab {
+  PaneTabArrangeAction action = 1;
+}

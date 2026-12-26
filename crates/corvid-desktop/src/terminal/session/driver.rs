@@ -13,6 +13,7 @@ pub(super) struct DriverCapabilities {
     pub(super) create_view_launch_supported: bool,
     pub(super) restart_supported: bool,
     pub(super) session_clients_supported: bool,
+    pub(super) plugin_panes_supported: bool,
 }
 
 impl DriverCapabilities {
@@ -24,6 +25,7 @@ impl DriverCapabilities {
             create_view_launch_supported: has(corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY),
             restart_supported: has(corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY),
             session_clients_supported: has(corvid_protocol::SESSION_CLIENTS_CAPABILITY),
+            plugin_panes_supported: has(corvid_protocol::PLUGIN_PANES_CAPABILITY),
         }
     }
 
@@ -33,6 +35,7 @@ impl DriverCapabilities {
         ui.create_view_launch_supported = self.create_view_launch_supported;
         ui.restart_supported = self.restart_supported;
         ui.session_clients_supported = self.session_clients_supported;
+        ui.plugin_panes_supported = self.plugin_panes_supported;
     }
 }
 

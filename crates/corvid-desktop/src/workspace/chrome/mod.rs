@@ -324,7 +324,7 @@ impl WorkspaceView {
         WorkspaceMenuCapabilities::compute(
             ui,
             self.selected.as_ref(),
-            self.terminal.is_some(),
+            self.has_active_pane_view(),
             self.is_direct_mode(),
             self.zoom_pane,
             self.creation.is_some(),

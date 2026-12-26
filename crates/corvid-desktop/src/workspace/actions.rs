@@ -149,9 +149,9 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn create_with_launch(&self, target: Target, argv: Vec<String>) {
+    pub(super) fn create_with_launch(&self, target: Target, argv: Vec<String>, split_before: bool) {
         if let Some(session) = &self.session {
-            session.create_with_launch(target, argv);
+            session.create_with_launch(target, argv, split_before);
         }
     }
 
@@ -368,10 +368,12 @@ impl WorkspaceView {
         let preferred = self.preferred_panes.get(&tab.tab_id);
         let mut live: Vec<_> = std::iter::once(first.clone())
             .chain(panes)
-            .filter(|pane| inventory.live(pane))
+            .filter(|pane| inventory.live(pane) || inventory.is_plugin_pane(pane))
             .collect();
         let available = |pane: &ViewSelection| {
-            self.selected.as_ref() == Some(pane) || !inventory.has_writer(pane)
+            inventory.is_plugin_pane(pane)
+                || self.selected.as_ref() == Some(pane)
+                || !inventory.has_writer(pane)
         };
         if let Some(index) = live
             .iter()
@@ -380,11 +382,11 @@ impl WorkspaceView {
         {
             return Some((live.swap_remove(index), false));
         }
-        Some(
-            live.into_iter()
-                .next()
-                .map_or((first, true), |pane| (pane, false)),
-        )
+        let fallback = live.into_iter().next().map_or_else(
+            || (first.clone(), !inventory.is_plugin_pane(&first)),
+            |pane| (pane, false),
+        );
+        Some(fallback)
     }
 
     pub(super) fn key_down(

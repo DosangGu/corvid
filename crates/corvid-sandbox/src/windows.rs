@@ -391,6 +391,13 @@ mod tests {
         let a_pos = decoded.find("corvid_a=2").unwrap();
         let z_pos = decoded.find("CORVID_Z=1").unwrap();
         assert!(a_pos < z_pos);
+
+        let offscreen_policy = SandboxPolicy {
+            profile: SandboxProfile::OffscreenPane,
+            ..policy
+        };
+        let offscreen_env = crate::build_scrubbed_env(&offscreen_policy);
+        assert!(offscreen_env.iter().any(|(k, _)| k == "CORVID_Z"));
     }
 
     #[test]

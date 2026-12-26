@@ -46,6 +46,7 @@ pub struct HubTerminalRecord {
     pub workspace_id: Uuid,
     pub tab_id: Uuid,
     pub terminal_id: Option<Uuid>,
+    pub workspace_label: Option<String>,
     pub pane_title: Option<String>,
     pub is_live: bool,
     pub program_status: Option<corvid_protocol::wire::ProgramStatus>,
@@ -202,6 +203,7 @@ mod tests {
             workspace_id: Uuid::new_v4(),
             tab_id: Uuid::new_v4(),
             terminal_id: Some(terminal_id),
+            workspace_label: Some("main".to_owned()),
             pane_title: Some("demo".to_owned()),
             is_live: true,
             program_status: Some(corvid_protocol::wire::ProgramStatus {

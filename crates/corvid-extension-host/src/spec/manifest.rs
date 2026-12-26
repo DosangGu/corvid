@@ -4,7 +4,8 @@ use std::path::{Component, Path};
 use anyhow::{Context, Result, ensure};
 use corvid_protocol::{
     MAX_HTTP_DOMAINS_PER_PLUGIN, MAX_SERVICES_PER_PLUGIN, valid_command_id, valid_command_title,
-    valid_http_domain, valid_item_id, valid_plugin_id, valid_service_id,
+    valid_http_domain, valid_item_id, valid_plugin_id, valid_plugin_pane_title, valid_service_id,
+    valid_view_kind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_MANIFEST_BYTES: u64 = 32 * 1024;
 pub const MAX_PLUGINS: usize = 32;
 pub const MAX_READ_CONFIG_SUBDIRS: usize = 8;
+pub const MAX_PANES_PER_PLUGIN_MANIFEST: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,6 +28,7 @@ pub enum PluginTrust {
 #[serde(rename_all = "kebab-case")]
 pub enum PluginKind {
     UiSurface,
+    Pane,
     BackgroundService,
 }
 
@@ -65,12 +68,24 @@ pub struct CommandContribution {
     pub action: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneContribution {
+    pub view_kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub handles_file_links: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginContributions {
     #[serde(default)]
     pub settings: Option<SettingsContribution>,
     #[serde(default)]
     pub commands: Vec<CommandContribution>,
+    #[serde(default)]
+    pub panes: Vec<PaneContribution>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +93,7 @@ pub struct PluginContributions {
 pub enum SandboxProfile {
     #[default]
     Strict,
+    OffscreenPane,
     UiSurface,
 }
 
@@ -127,6 +143,8 @@ impl PluginManifest {
         }
         if self.kind.contains(&PluginKind::UiSurface) {
             SandboxProfile::UiSurface
+        } else if self.kind.contains(&PluginKind::Pane) {
+            SandboxProfile::OffscreenPane
         } else {
             SandboxProfile::Strict
         }
@@ -203,6 +221,12 @@ impl PluginManifest {
                 "ui-surface plugin must request ui.surface permission"
             );
         }
+        if self.kind.contains(&PluginKind::Pane) {
+            ensure!(
+                self.permissions.contains(&PluginPermission::UiPane),
+                "pane plugin must request ui.pane permission"
+            );
+        }
 
         self.validate_entrypoint()?;
         self.validate_sandbox()?;
@@ -216,6 +240,12 @@ impl PluginManifest {
             ensure!(
                 self.kind.contains(&PluginKind::UiSurface),
                 "ui-surface sandbox profile requires ui-surface plugin kind"
+            );
+        }
+        if self.sandbox.profile == Some(SandboxProfile::OffscreenPane) {
+            ensure!(
+                self.kind.contains(&PluginKind::Pane),
+                "offscreen-pane sandbox profile requires pane plugin kind"
             );
         }
         ensure!(
@@ -366,6 +396,38 @@ impl PluginManifest {
             ensure!(valid_command_title(&cmd.title), "invalid command title");
             if let Some(action) = &cmd.action {
                 ensure!(valid_command_id(action), "invalid command action id");
+            }
+        }
+
+        ensure!(
+            self.contributions.panes.len() <= MAX_PANES_PER_PLUGIN_MANIFEST,
+            "too many pane contributions (max {MAX_PANES_PER_PLUGIN_MANIFEST})"
+        );
+        if !self.contributions.panes.is_empty() {
+            ensure!(
+                self.kind.contains(&PluginKind::Pane)
+                    && self.permissions.contains(&PluginPermission::UiPane),
+                "pane contributions require pane kind and ui.pane permission"
+            );
+        }
+        let mut seen_view_kinds = BTreeSet::new();
+        for pane in &self.contributions.panes {
+            ensure!(
+                valid_view_kind(&pane.view_kind),
+                "invalid pane contribution view_kind '{}'",
+                pane.view_kind
+            );
+            ensure!(
+                seen_view_kinds.insert(pane.view_kind.as_str()),
+                "duplicate pane contribution view_kind '{}'",
+                pane.view_kind
+            );
+            ensure!(
+                valid_plugin_pane_title(&pane.title),
+                "invalid pane contribution title"
+            );
+            if let Some(icon) = &pane.icon {
+                ensure!(valid_item_id(icon), "invalid pane contribution icon id");
             }
         }
         Ok(())
@@ -683,7 +745,7 @@ pub(crate) mod tests {
         );
         assert!(write("dup-subdir.json", &dup).is_err());
 
-        for folder in ["agent-deck", "ai-agents"] {
+        for folder in ["agent-deck", "ai-agents", "code-guide", "code-reader"] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../plugins/{folder}/plugin.json"));
             if path.is_file() {
@@ -692,5 +754,51 @@ pub(crate) mod tests {
                 assert_eq!(loaded.trust, PluginTrust::Bundled);
             }
         }
+    }
+
+    #[test]
+    fn validates_pane_kind_offscreen_profile_and_contributions() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            PluginManifest::load_from_file(&p, PluginTrust::User)
+        };
+
+        let valid = r#"{
+            "schema_version": 1,
+            "id": "corvid.code-reader",
+            "name": "Code Reader",
+            "version": "0.23.3",
+            "publisher": "corvid",
+            "trust": "user",
+            "kind": ["pane"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "code-reader" },
+            "permissions": ["ui.pane"],
+            "contributions": {
+                "panes": [{ "view_kind": "code_reader", "title": "Code Reader", "icon": "book-open" }]
+            }
+        }"#;
+        let parsed = write("valid-pane.json", valid).unwrap();
+        assert_eq!(
+            parsed.effective_sandbox_profile(),
+            SandboxProfile::OffscreenPane
+        );
+
+        let missing_perm = valid.replace(r#""permissions": ["ui.pane"]"#, r#""permissions": []"#);
+        assert!(write("missing-perm.json", &missing_perm).is_err());
+
+        let bad_profile = valid.replace(
+            r#""kind": ["pane"]"#,
+            r#""kind": ["background-service"], "sandbox": { "profile": "offscreen-pane" }"#,
+        );
+        assert!(write("bad-profile.json", &bad_profile).is_err());
+
+        let dup_view = valid.replace(
+            r#"[{ "view_kind": "code_reader", "title": "Code Reader", "icon": "book-open" }]"#,
+            r#"[{ "view_kind": "code_reader", "title": "One" }, { "view_kind": "code_reader", "title": "Two" }]"#,
+        );
+        assert!(write("dup-view.json", &dup_view).is_err());
     }
 }

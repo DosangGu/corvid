@@ -41,11 +41,20 @@ class PackageTests(unittest.TestCase):
             ai_agents.write_bytes(f"ai-agents:{target}".encode())
             package.record_runtime(ai_agents, directory / "ai-agents-manifest.json",
                                    target, self.version, self.revision)
+            code_guide = binary.with_name(binary.name.replace("corvid", "corvid-code-guide"))
+            code_guide.write_bytes(f"code-guide:{target}".encode())
+            package.record_runtime(code_guide, directory / "code-guide-manifest.json",
+                                   target, self.version, self.revision)
+            guide_cli = binary.with_name(binary.name.replace("corvid", "corvid-guide"))
+            guide_cli.write_bytes(f"guide-cli:{target}".encode())
+            package.record_runtime(guide_cli, directory / "guide-cli-manifest.json",
+                                   target, self.version, self.revision)
             self.runtimes[target] = directory
         self.build = self.root / "build"
         self.build.mkdir()
-        for name in ("corvid-desktop", "corvid-agent-deck", "corvid-ai-agents", "corvid-launch",
-                     "corvid-desktop-launch"):
+        for name in ("corvid-desktop", "corvid-agent-deck", "corvid-ai-agents",
+                     "corvid-code-guide", "corvid-guide", "corvid-code-reader",
+                     "corvid-launch", "corvid-desktop-launch"):
             for suffix in ("", ".exe"):
                 (self.build / (name + suffix)).write_bytes(b"synthetic executable")
         self.output = self.root / "dist"
@@ -96,6 +105,18 @@ class PackageTests(unittest.TestCase):
                                  (package.ROOT / "plugins/agent-deck/plugin.json").read_bytes())
                 self.assertEqual(contents["plugins/agent-deck/LICENSE"],
                                  (package.ROOT / "plugins/agent-deck/LICENSE").read_bytes())
+                suffix = ".exe" if target in package.WINDOWS_TARGETS else ""
+                self.assertEqual(contents[f"corvid-guide{suffix}"], b"synthetic executable")
+                self.assertEqual(contents[f"plugins/code-guide/corvid-code-guide{suffix}"], b"synthetic executable")
+                self.assertEqual(contents["plugins/code-guide/plugin.json"],
+                                 (package.ROOT / "plugins/code-guide/plugin.json").read_bytes())
+                self.assertEqual(contents["plugins/code-guide/LICENSE"],
+                                 (package.ROOT / "plugins/code-guide/LICENSE").read_bytes())
+                self.assertEqual(contents[f"plugins/code-reader/corvid-code-reader{suffix}"], b"synthetic executable")
+                self.assertEqual(contents["plugins/code-reader/plugin.json"],
+                                 (package.ROOT / "plugins/code-reader/plugin.json").read_bytes())
+                self.assertEqual(contents["plugins/code-reader/LICENSE"],
+                                 (package.ROOT / "plugins/code-reader/LICENSE").read_bytes())
                 for remote in package.RUNTIME_TARGETS:
                     manifest = json.loads(contents[f"daemon/{remote}/manifest.json"])
                     self.assertEqual(manifest["target"], remote)
@@ -104,9 +125,11 @@ class PackageTests(unittest.TestCase):
                     plugins_manifest = json.loads(contents[f"daemon/{remote}/plugins/manifest.json"])
                     self.assertEqual(plugins_manifest["target"], remote)
                     entries = plugins_manifest["plugins"]
-                    self.assertEqual(len(entries), 1)
-                    self.assertEqual(entries[0]["id"], "corvid.ai-agents")
-                    ai_bytes = contents[f"daemon/{remote}/plugins/{entries[0]['archive']}"]
+                    self.assertEqual(len(entries), 2)
+                    by_id = {entry["id"]: entry for entry in entries}
+                    self.assertIn("corvid.ai-agents", by_id)
+                    self.assertIn("corvid.code-guide", by_id)
+                    ai_bytes = contents[f"daemon/{remote}/plugins/{by_id['corvid.ai-agents']['archive']}"]
                     with tarfile.open(fileobj=BytesIO(ai_bytes), mode="r:gz") as ai_tar:
                         ai_members = {m.name: ai_tar.extractfile(m).read() for m in ai_tar.getmembers()}
                     ai_bin = "corvid-ai-agents.exe" if remote in package.WINDOWS_TARGETS else "corvid-ai-agents"
@@ -115,6 +138,16 @@ class PackageTests(unittest.TestCase):
                                      (package.ROOT / "plugins/ai-agents/plugin.json").read_bytes())
                     self.assertEqual(ai_members["LICENSE"],
                                      (package.ROOT / "plugins/ai-agents/LICENSE").read_bytes())
+                    cg_bytes = contents[f"daemon/{remote}/plugins/{by_id['corvid.code-guide']['archive']}"]
+                    with tarfile.open(fileobj=BytesIO(cg_bytes), mode="r:gz") as cg_tar:
+                        cg_members = {m.name: cg_tar.extractfile(m).read() for m in cg_tar.getmembers()}
+                    cg_suffix = ".exe" if remote in package.WINDOWS_TARGETS else ""
+                    self.assertEqual(cg_members[f"corvid-code-guide{cg_suffix}"], f"code-guide:{remote}".encode())
+                    self.assertEqual(cg_members[f"corvid-guide{cg_suffix}"], f"guide-cli:{remote}".encode())
+                    self.assertEqual(cg_members["plugin.json"],
+                                     (package.ROOT / "plugins/code-guide/plugin.json").read_bytes())
+                    self.assertEqual(cg_members["LICENSE"],
+                                     (package.ROOT / "plugins/code-guide/LICENSE").read_bytes())
 
     def test_tui_packages_include_bundled_ai_agents_and_gpl_license(self):
         for target in (package.LINUX, package.WINDOWS):
@@ -133,6 +166,12 @@ class PackageTests(unittest.TestCase):
                                  (package.ROOT / "plugins/ai-agents/plugin.json").read_bytes())
                 self.assertEqual(contents["plugins/ai-agents/LICENSE"],
                                  (package.ROOT / "plugins/ai-agents/LICENSE").read_bytes())
+                suffix = ".exe" if target in package.WINDOWS_TARGETS else ""
+                self.assertEqual(contents[f"corvid-guide{suffix}"], f"guide-cli:{target}".encode())
+                self.assertEqual(contents["plugins/code-guide/plugin.json"],
+                                 (package.ROOT / "plugins/code-guide/plugin.json").read_bytes())
+                self.assertEqual(contents["plugins/code-guide/LICENSE"],
+                                 (package.ROOT / "plugins/code-guide/LICENSE").read_bytes())
 
     def test_rejects_swapped_or_missing_arm64_runtimes(self):
         args = self.arguments("desktop", package.WINDOWS_ARM64)

@@ -4,15 +4,25 @@ use anyhow::{Context, Result};
 use corvid_async::mpsc;
 use corvid_extension_host::{
     BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL, DiscoveredPlugin,
-    ExtensionHostEvent, ExtensionRegistry, ExtensionServer, ExtensionServerHandle,
-    PluginSupervisor, ReconcileMode, reconcile_registry_update, run_reconcile_loop,
+    ExtensionHostEvent, ExtensionRegistry, ExtensionServer, ExtensionServerHandle, PluginKind,
+    PluginPermission, PluginScope, PluginSupervisor, ReconcileMode, reconcile_registry_update,
+    run_reconcile_loop,
 };
 use corvid_hub::{HubActionHandler, HubHandle, HubServer, HubTerminalTarget};
-use gpui::{App, WindowId};
+use corvid_protocol::ProtocolFault;
+use corvid_protocol::wire::{OpenPluginPane, PluginPaneOpened};
+use gpui::{App, WeakEntity, WindowId};
 use uuid::Uuid;
 
 use crate::host_registry::HostRouter;
 use crate::windows::DesktopWindows;
+use crate::workspace::plugin_pane::PluginPaneView;
+
+struct OpenPluginPaneRequest {
+    plugin_id: String,
+    req: OpenPluginPane,
+    reply: std::sync::mpsc::SyncSender<Result<PluginPaneOpened, ProtocolFault>>,
+}
 
 #[derive(Clone)]
 pub(crate) struct PluginSnapshot {
@@ -28,6 +38,7 @@ pub(crate) struct PluginServices {
     pub(crate) extension_stop: Option<async_channel::Sender<()>>,
     pub(crate) extension_thread: Option<std::thread::JoinHandle<()>>,
     pub(crate) extension_runtime_dir: PathBuf,
+    pub(crate) remote_service_events: crate::remote_service_events::RemoteServiceEventHub,
     pub(crate) supervisor: std::sync::Arc<std::sync::Mutex<PluginSupervisor>>,
     pub(crate) supervisor_stop: Option<async_channel::Sender<()>>,
     pub(crate) ready: bool,
@@ -52,6 +63,7 @@ impl DesktopWindows {
         let ext_runtime_dir = corvid_protocol::paths::desktop_extension_runtime(None)?.prepare()?;
 
         let (focus_tx, mut focus_rx) = mpsc::channel::<(Uuid, Uuid, Uuid)>(8);
+        let (open_pane_tx, mut open_pane_rx) = mpsc::channel::<OpenPluginPaneRequest>(8);
         let host_router = self.0.host_router.clone();
         let actions = std::sync::Arc::new(DesktopHubActions { focus_tx });
         let hub_id = Uuid::new_v4();
@@ -92,8 +104,14 @@ impl DesktopWindows {
         };
         extension_handle.set_hub(hub_handle.clone(), actions);
         supervisor.set_extension_handle(extension_handle.clone());
+        let remote_service_events = crate::remote_service_events::RemoteServiceEventHub::new(
+            host_router.clone(),
+            extension_handle.clone(),
+        );
         extension_handle.set_mediator(std::sync::Arc::new(DesktopMediator {
             host_router: host_router.clone(),
+            remote_service_events: remote_service_events.clone(),
+            open_pane_tx,
         }));
         let (extension_stop, ext_stop_rx) = async_channel::bounded(1);
         let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
@@ -138,6 +156,7 @@ impl DesktopWindows {
             extension_stop: Some(extension_stop),
             extension_thread: Some(extension_thread),
             extension_runtime_dir: ext_runtime_dir,
+            remote_service_events,
             supervisor: supervisor_arc,
             supervisor_stop: Some(supervisor_stop),
             ready: false,
@@ -267,6 +286,14 @@ impl DesktopWindows {
         cx.spawn(async move |cx| {
             while let Some((host_id, remote_epoch, run_id)) = focus_rx.recv().await {
                 cx.update(|cx| windows.route_plugin_focus(host_id, remote_epoch, run_id, None, cx));
+            }
+        })
+        .detach();
+
+        let windows = self.clone();
+        cx.spawn(async move |cx| {
+            while let Some(request) = open_pane_rx.recv().await {
+                cx.update(|cx| windows.handle_open_plugin_pane(request, cx));
             }
         })
         .detach();
@@ -444,6 +471,136 @@ impl DesktopWindows {
             .as_mut()
             .context("Desktop plugin services are unavailable")?;
         Self::dispatch_plugin_action(services, plugin_id, plugin.as_ref(), action_id)
+    }
+
+    pub(crate) fn extension_handle(&self) -> Option<ExtensionServerHandle> {
+        self.0
+            .plugins
+            .borrow()
+            .as_ref()
+            .map(|services| services.extension_handle.clone())
+    }
+
+    pub(crate) fn register_plugin_pane_view(
+        &self,
+        instance_id: Uuid,
+        view: WeakEntity<PluginPaneView>,
+    ) {
+        self.0
+            .plugin_pane_views
+            .borrow_mut()
+            .insert(instance_id, view);
+    }
+
+    pub(crate) fn unregister_plugin_pane_view(&self, instance_id: Uuid) {
+        self.0.plugin_pane_views.borrow_mut().remove(&instance_id);
+    }
+
+    pub(crate) fn ensure_pane_plugin_running(&self, plugin_id: &str, cx: &mut App) -> Result<()> {
+        self.ensure_plugin_services_available(cx)?;
+        let registry = self.plugin_snapshot().registry;
+        anyhow::ensure!(
+            registry.is_enabled(plugin_id),
+            "plugin '{plugin_id}' is disabled"
+        );
+        let plugin = registry
+            .plugins()
+            .iter()
+            .find(|p| p.manifest.id == plugin_id)
+            .with_context(|| format!("unknown plugin '{plugin_id}'"))?
+            .clone();
+        anyhow::ensure!(
+            plugin.manifest.supports_scope(PluginScope::Local),
+            "plugin '{plugin_id}' does not support Desktop local scope"
+        );
+        anyhow::ensure!(
+            plugin.manifest.kind.contains(&PluginKind::Pane),
+            "plugin '{plugin_id}' does not declare kind 'pane'"
+        );
+        anyhow::ensure!(
+            plugin
+                .manifest
+                .permissions
+                .contains(&PluginPermission::UiPane),
+            "plugin '{plugin_id}' lacks 'ui.pane' permission"
+        );
+        let mut guard = self.0.plugins.borrow_mut();
+        let services = guard
+            .as_mut()
+            .context("Desktop plugin services are unavailable")?;
+        if services.ready {
+            services
+                .supervisor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ensure_pane_plugin_running(
+                    &registry,
+                    plugin_id,
+                    &services.extension_runtime_dir,
+                )?;
+        } else if !services
+            .pending_spawns
+            .iter()
+            .any(|queued| queued.manifest.id == plugin.manifest.id)
+        {
+            services.pending_spawns.push(plugin);
+        }
+        Ok(())
+    }
+
+    fn handle_open_plugin_pane(&self, request: OpenPluginPaneRequest, cx: &mut App) {
+        let OpenPluginPaneRequest {
+            plugin_id,
+            req,
+            reply,
+        } = request;
+        let target_id = self.0.last_action_window.get();
+        let handles: Vec<_> = self
+            .0
+            .entries
+            .borrow()
+            .values()
+            .map(|entry| entry.handle)
+            .collect();
+        let targeted = req.host_id.is_some() || req.workspace_id.is_some();
+        let matches = |handle: &gpui::WindowHandle<crate::workspace::WorkspaceView>| {
+            let host_id = req.host_id.as_deref();
+            let workspace_id = req.workspace_id.as_deref();
+            handle
+                .read_with(cx, |view, _| {
+                    view.matches_plugin_target(host_id, workspace_id)
+                })
+                .unwrap_or(false)
+        };
+        let target = if targeted {
+            target_id
+                .and_then(|id| {
+                    handles
+                        .iter()
+                        .copied()
+                        .find(|h| h.window_id() == id && matches(h))
+                })
+                .or_else(|| handles.into_iter().find(|h| matches(h)))
+        } else {
+            target_id
+                .and_then(|id| handles.iter().copied().find(|h| h.window_id() == id))
+                .or_else(|| handles.into_iter().next())
+        };
+        let Some(handle) = target else {
+            let _ = reply.send(Err(ProtocolFault::new(
+                "NotFound",
+                "no matching Desktop workspace window is open",
+            )));
+            return;
+        };
+        if let Err(error) = handle.update(cx, |view, window, cx| {
+            view.open_plugin_pane_from_plugin(plugin_id, req, reply.clone(), window, cx);
+        }) {
+            let _ = reply.send(Err(ProtocolFault::new(
+                "Offline",
+                &corvid_protocol::sanitize_fault_message(&format!("{error:#}")),
+            )));
+        }
     }
 
     pub fn reload_plugins_async(&self, cx: &mut App) -> gpui::Task<Result<ExtensionRegistry>> {
@@ -656,9 +813,94 @@ impl DesktopWindows {
             ExtensionHostEvent::NotificationDismissRequested(req) => {
                 self.dismiss_plugin_notification(&req.plugin_id, &req.notification_id);
             }
-            ExtensionHostEvent::FocusRequested { .. }
-            | ExtensionHostEvent::PluginConnected { .. }
-            | ExtensionHostEvent::PluginDisconnected { .. } => {}
+            ExtensionHostEvent::PaneSurfaceAttached {
+                instance_id,
+                generation,
+                ..
+            } => {
+                let entity = self
+                    .0
+                    .plugin_pane_views
+                    .borrow()
+                    .get(&instance_id)
+                    .and_then(WeakEntity::upgrade);
+                if let Some(entity) = entity {
+                    entity.update(cx, |view, _| view.on_surface_attached(generation));
+                }
+            }
+            ExtensionHostEvent::PaneFramePresented { frame, .. } => {
+                if let Ok(instance_id) = Uuid::parse_str(&frame.instance_id) {
+                    let entity = self
+                        .0
+                        .plugin_pane_views
+                        .borrow()
+                        .get(&instance_id)
+                        .and_then(WeakEntity::upgrade);
+                    if let Some(entity) = entity {
+                        entity.update(cx, |view, cx| view.on_frame_presented(frame, cx));
+                    }
+                }
+            }
+            ExtensionHostEvent::PaneHostActionRequested { request, .. } => {
+                if let Ok(instance_id) = Uuid::parse_str(&request.instance_id) {
+                    let entity = self
+                        .0
+                        .plugin_pane_views
+                        .borrow()
+                        .get(&instance_id)
+                        .and_then(WeakEntity::upgrade);
+                    if let Some(entity) = entity {
+                        let handles: Vec<_> = self
+                            .0
+                            .entries
+                            .borrow()
+                            .values()
+                            .map(|entry| entry.handle)
+                            .collect();
+                        let owning = handles.into_iter().find(|handle| {
+                            handle
+                                .read_with(cx, |ws, cx| ws.owns_plugin_pane(instance_id, cx))
+                                .unwrap_or(false)
+                        });
+                        if let Some(handle) = owning {
+                            let _ = handle.update(cx, |_, window, cx| {
+                                entity.update(cx, |view, cx| {
+                                    view.on_host_action(request, Some(window), cx);
+                                });
+                            });
+                        } else {
+                            entity.update(cx, |view, cx| view.on_host_action(request, None, cx));
+                        }
+                    }
+                }
+            }
+            ExtensionHostEvent::PluginConnected { plugin_id, .. } => {
+                let views: Vec<_> = self
+                    .0
+                    .plugin_pane_views
+                    .borrow()
+                    .values()
+                    .filter_map(WeakEntity::upgrade)
+                    .filter(|entity| entity.read(cx).plugin_id() == plugin_id)
+                    .collect();
+                for entity in views {
+                    entity.update(cx, |view, cx| view.on_plugin_connected(cx));
+                }
+            }
+            ExtensionHostEvent::PluginDisconnected { plugin_id } => {
+                let views: Vec<_> = self
+                    .0
+                    .plugin_pane_views
+                    .borrow()
+                    .values()
+                    .filter_map(WeakEntity::upgrade)
+                    .filter(|entity| entity.read(cx).plugin_id() == plugin_id)
+                    .collect();
+                for entity in views {
+                    entity.update(cx, |view, cx| view.on_plugin_disconnected(cx));
+                }
+            }
+            ExtensionHostEvent::FocusRequested { .. } => {}
         }
     }
 }
@@ -680,6 +922,8 @@ impl HubActionHandler for DesktopHubActions {
 
 struct DesktopMediator {
     host_router: HostRouter,
+    remote_service_events: crate::remote_service_events::RemoteServiceEventHub,
+    open_pane_tx: mpsc::Sender<OpenPluginPaneRequest>,
 }
 
 impl DesktopMediator {
@@ -780,6 +1024,27 @@ impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
         })
     }
 
+    fn subscribe_remote_service(
+        &self,
+        _caller_plugin_id: &str,
+        host_id: Uuid,
+        service_id: &str,
+        topics: Vec<String>,
+    ) -> Result<(), corvid_protocol::ProtocolFault> {
+        self.remote_service_events
+            .subscribe(host_id, service_id, topics)
+    }
+
+    fn unsubscribe_remote_service(
+        &self,
+        _caller_plugin_id: &str,
+        host_id: Uuid,
+        service_id: &str,
+    ) -> Result<(), corvid_protocol::ProtocolFault> {
+        self.remote_service_events.unsubscribe(host_id, service_id);
+        Ok(())
+    }
+
     fn workspace_read_file(
         &self,
         req: corvid_protocol::wire::WorkspaceReadFileRequest,
@@ -808,6 +1073,39 @@ impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
         let expected_host = Self::parse_expected_host(req.host_id.as_deref())?;
         let endpoint = self.endpoint_for_workspace(&req.workspace_id, expected_host)?;
         self.run_on_endpoint(move || async move { endpoint.workspace_git_query(req).await })
+    }
+
+    fn workspace_scm_query(
+        &self,
+        req: corvid_protocol::wire::WorkspaceScmQueryRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceScmQueryResponse, corvid_protocol::ProtocolFault>
+    {
+        let expected_host = Self::parse_expected_host(req.host_id.as_deref())?;
+        let endpoint = self.endpoint_for_workspace(&req.workspace_id, expected_host)?;
+        self.run_on_endpoint(move || async move { endpoint.workspace_scm_query(req).await })
+    }
+
+    fn open_plugin_pane(
+        &self,
+        caller_plugin_id: &str,
+        req: OpenPluginPane,
+    ) -> Result<PluginPaneOpened, ProtocolFault> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.open_pane_tx
+            .try_send(OpenPluginPaneRequest {
+                plugin_id: caller_plugin_id.to_owned(),
+                req,
+                reply: reply_tx,
+            })
+            .map_err(|_| ProtocolFault::new("Overloaded", "Desktop pane open queue is full"))?;
+        reply_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| {
+                ProtocolFault::new(
+                    "TimedOut",
+                    "timed out waiting for Desktop to open plugin pane",
+                )
+            })?
     }
 }
 

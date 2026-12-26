@@ -13,6 +13,8 @@ mod platform;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod plugin_host;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod remote_service_events;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod terminal;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod ui;

@@ -22,6 +22,7 @@ pub struct ProjectedLocation {
 pub struct ProjectedTerminal {
     pub location: ProjectedLocation,
     pub terminal_id: Option<Uuid>,
+    pub workspace_label: Option<String>,
     pub pane_title: Option<String>,
     pub is_live: bool,
     pub program_status: Option<ProgramStatus>,
@@ -40,6 +41,7 @@ pub struct SnapshotProjection {
     pub epoch: Uuid,
     pub sequence: u64,
     pub panes: BTreeSet<Uuid>,
+    pub workspace_labels: BTreeMap<Uuid, String>,
     pub pane_titles: BTreeMap<Uuid, String>,
     pub terminals: BTreeMap<Uuid, ProjectedTerminal>,
 }
@@ -59,6 +61,7 @@ pub fn project_entities<'a>(
 ) -> Result<SnapshotProjection, ProtocolFault> {
     let entities: Vec<&'a SnapshotEntity> = entities.into_iter().collect();
     let mut panes = BTreeSet::new();
+    let mut workspace_labels = BTreeMap::new();
     let mut pane_titles = BTreeMap::new();
     let mut pane_locations: BTreeMap<Uuid, ProjectedLocation> = BTreeMap::new();
     let mut persisted_resumes: BTreeMap<Uuid, ProgramResumeInfo> = BTreeMap::new();
@@ -68,6 +71,9 @@ pub fn project_entities<'a>(
         match &entry.body {
             Some(Body::Workspace(workspace)) => {
                 let workspace_id = parse_id(&workspace.workspace_id)?;
+                if let Some(label) = sanitize_workspace_label(&workspace.label) {
+                    workspace_labels.insert(workspace_id, label);
+                }
                 for tab in &workspace.tabs {
                     let tab_id = parse_id(&tab.tab_id)?;
                     for node in &tab.nodes {
@@ -117,6 +123,7 @@ pub fn project_entities<'a>(
                         ProjectedTerminal {
                             location,
                             terminal_id: Some(terminal_id),
+                            workspace_label: None,
                             pane_title: None,
                             is_live: terminal.exit_status.is_none(),
                             program_status: terminal.program_status.clone(),
@@ -136,9 +143,12 @@ pub fn project_entities<'a>(
         }
     }
 
-    // Merge persisted pane resume metadata and pane titles into `terminals`,
-    // including empty panes that hold a persisted resume after restart/reboot.
+    // Merge persisted pane resume metadata, workspace labels, and pane titles into
+    // `terminals`, including empty panes that hold a persisted resume after restart/reboot.
     for (&pane_id, terminal) in &mut terminals {
+        terminal.workspace_label = workspace_labels
+            .get(&terminal.location.workspace_id)
+            .cloned();
         terminal.pane_title = pane_titles.get(&pane_id).cloned();
         if terminal.program_resume.is_none() {
             terminal.program_resume = persisted_resumes.get(&pane_id).cloned();
@@ -148,11 +158,13 @@ pub fn project_entities<'a>(
         if !terminals.contains_key(&pane_id)
             && let Some(location) = pane_locations.get(&pane_id).cloned()
         {
+            let workspace_label = workspace_labels.get(&location.workspace_id).cloned();
             terminals.insert(
                 pane_id,
                 ProjectedTerminal {
                     location,
                     terminal_id: None,
+                    workspace_label,
                     pane_title: pane_titles.get(&pane_id).cloned(),
                     is_live: false,
                     program_status: None,
@@ -173,9 +185,35 @@ pub fn project_entities<'a>(
         epoch,
         sequence,
         panes,
+        workspace_labels,
         pane_titles,
         terminals,
     })
+}
+
+const MAX_WORKSPACE_LABEL_BYTES: usize = 128;
+
+fn sanitize_workspace_label(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_WORKSPACE_LABEL_BYTES));
+    for ch in raw.chars() {
+        if crate::is_unsafe_char(ch) {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len().min(MAX_WORKSPACE_LABEL_BYTES));
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > MAX_WORKSPACE_LABEL_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    let out = out.trim_end();
+    (!out.is_empty()).then(|| out.to_owned())
 }
 
 fn parse_id(raw: &str) -> Result<Uuid, ProtocolFault> {
@@ -435,5 +473,74 @@ mod tests {
         let terminal = &projected.terminals[&pane_id];
         assert!(!terminal.is_live);
         assert_eq!(terminal.terminal_id, Some(term_id));
+    }
+
+    #[test]
+    fn sanitizes_and_projects_workspace_label_onto_live_and_empty_terminals() {
+        let host = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let ws_id = Uuid::new_v4();
+        let tab_id = Uuid::new_v4();
+        let live_pane = Uuid::new_v4();
+        let empty_pane = Uuid::new_v4();
+        let term_id = Uuid::new_v4();
+
+        let dirty_label = format!("  \x1b\u{202e}My\u{0007} Repo {}  ", "é".repeat(80));
+        let entities = vec![
+            SnapshotEntity {
+                body: Some(Body::Workspace(WorkspaceState {
+                    workspace_id: ws_id.to_string(),
+                    label: dirty_label,
+                    tabs: vec![TabState {
+                        tab_id: tab_id.to_string(),
+                        nodes: vec![
+                            LayoutNodeState {
+                                title: "Live".into(),
+                                body: Some(NodeBody::PaneId(live_pane.to_string())),
+                                ..Default::default()
+                            },
+                            LayoutNodeState {
+                                title: "Saved".into(),
+                                resume_info: Some(ProgramResumeInfo {
+                                    program: "claude".into(),
+                                    cwd: None,
+                                    reported_unix_secs: 1,
+                                    arg_count: 0,
+                                    osc_7577: true,
+                                }),
+                                body: Some(NodeBody::PaneId(empty_pane.to_string())),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                })),
+            },
+            SnapshotEntity {
+                body: Some(Body::Terminal(TerminalState {
+                    terminal_id: term_id.to_string(),
+                    location: Some(ViewSelection {
+                        workspace_id: ws_id.to_string(),
+                        tab_id: tab_id.to_string(),
+                        pane_id: live_pane.to_string(),
+                    }),
+                    ..Default::default()
+                })),
+            },
+        ];
+
+        let projected = project_entities(host, epoch, 9, &entities).unwrap();
+        let expected = projected.workspace_labels.get(&ws_id).expect("label kept");
+        assert!(expected.starts_with("My Repo "));
+        assert!(expected.len() <= MAX_WORKSPACE_LABEL_BYTES);
+        assert!(!expected.chars().any(crate::is_unsafe_char));
+        assert_eq!(
+            projected.terminals[&live_pane].workspace_label.as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            projected.terminals[&empty_pane].workspace_label.as_deref(),
+            Some(expected.as_str())
+        );
     }
 }

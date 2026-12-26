@@ -129,11 +129,24 @@ async fn run_async(options: Options) -> Result<u32> {
                             }
                         },
                     );
-                    writeln!(
-                        stdout,
-                        "{}  {}  resume={}  {}",
-                        term.key.pane_id, state, resume, title
-                    )?;
+                    let ws = term
+                        .workspace_label
+                        .as_deref()
+                        .map(corvid_core::layout::clean_title)
+                        .filter(|s| !s.is_empty());
+                    if let Some(ws) = ws {
+                        writeln!(
+                            stdout,
+                            "{}  {}  ws={}  resume={}  {}",
+                            term.key.pane_id, state, ws, resume, title
+                        )?;
+                    } else {
+                        writeln!(
+                            stdout,
+                            "{}  {}  resume={}  {}",
+                            term.key.pane_id, state, resume, title
+                        )?;
+                    }
                 }
             }
         }

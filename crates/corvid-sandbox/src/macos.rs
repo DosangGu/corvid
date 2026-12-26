@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -57,16 +57,27 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         escape_sbpl_string(&install_dir)
     );
 
-    if policy.profile == SandboxProfile::UiSurface {
-        sbpl.push_str(
-            "(allow process-info*)\n\
-             (allow mach-register)\n\
-             (allow mach-lookup (global-name-prefix \"com.apple.\"))\n\
-             (allow iokit-open)\n\
-             (allow iokit-get-properties)\n\
-             (allow ipc-posix-shm*)\n\
-             (allow user-preference-read)\n",
-        );
+    match policy.profile {
+        SandboxProfile::Strict => {}
+        SandboxProfile::OffscreenPane => {
+            sbpl.push_str(
+                "(allow mach-lookup\n\
+                   (global-name \"com.apple.FontServer\")\n\
+                   (global-name \"com.apple.fonts\"))\n\
+                 (allow ipc-posix-shm*)\n",
+            );
+        }
+        SandboxProfile::UiSurface => {
+            sbpl.push_str(
+                "(allow process-info*)\n\
+                 (allow mach-register)\n\
+                 (allow mach-lookup (global-name-prefix \"com.apple.\"))\n\
+                 (allow iokit-open)\n\
+                 (allow iokit-get-properties)\n\
+                 (allow ipc-posix-shm*)\n\
+                 (allow user-preference-read)\n",
+            );
+        }
     }
 
     sbpl.push_str(
@@ -108,6 +119,13 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
             ro_paths.push(canonical_or_orig(bundle));
         }
     }
+    if policy.profile == SandboxProfile::OffscreenPane
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        ro_paths.push(canonical_or_orig(
+            &PathBuf::from(home).join("Library/Fonts"),
+        ));
+    }
     for p in &policy.extra_ro_dirs {
         ro_paths.push(canonical_or_orig(p));
     }
@@ -130,6 +148,18 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         }
     }
     sbpl.push_str(")\n");
+
+    if policy.profile == SandboxProfile::OffscreenPane && !policy.extra_ro_dirs.is_empty() {
+        sbpl.push_str("(allow file-map-executable\n");
+        for p in &policy.extra_ro_dirs {
+            let _ = writeln!(
+                sbpl,
+                "  (subpath \"{}\")",
+                escape_sbpl_string(&canonical_or_orig(p))
+            );
+        }
+        sbpl.push_str(")\n");
+    }
 
     sbpl.push_str(
         "(allow file-write*\n\
@@ -221,6 +251,7 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
             backend: "seatbelt".to_owned(),
             detail: Some(match policy.profile {
                 SandboxProfile::Strict => "Seatbelt strict profile".to_owned(),
+                SandboxProfile::OffscreenPane => "Seatbelt offscreen-pane profile".to_owned(),
                 SandboxProfile::UiSurface => "Seatbelt ui-surface profile".to_owned(),
             }),
         },
@@ -231,8 +262,6 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     #[test]
@@ -256,6 +285,45 @@ mod tests {
         assert!(profile.contains("(subpath \"/bin\")"));
         assert!(profile.contains("(subpath \"/usr/bin\")"));
         assert!(profile.contains("(deny network-outbound (remote ip))"));
+    }
+
+    #[test]
+    fn sbpl_offscreen_pane_allows_fonts_and_shm_without_window_server() {
+        let policy = SandboxPolicy {
+            plugin_id: "corvid.offscreen-pane".to_owned(),
+            profile: SandboxProfile::OffscreenPane,
+            fallback: SandboxFallback::FailClosed,
+            executable_path: PathBuf::from("/tmp/plugins/pane/run"),
+            args: Vec::new(),
+            current_dir: None,
+            install_dir: PathBuf::from("/tmp/plugins/pane"),
+            runtime_dir: PathBuf::from("/tmp/r/ext"),
+            plugin_data_dir: PathBuf::from("/tmp/r/plugin-data/corvid.offscreen-pane"),
+            extra_ro_dirs: Vec::new(),
+            env: Vec::new(),
+        };
+
+        let profile = build_sbpl_profile(&policy);
+        assert!(profile.contains("(allow ipc-posix-shm*)"));
+        assert!(profile.contains("com.apple.FontServer"));
+        assert!(profile.contains("com.apple.fonts"));
+        assert!(!profile.contains("(allow mach-register)"));
+        assert!(!profile.contains("(global-name-prefix \"com.apple.\")"));
+        assert!(!profile.contains("(allow iokit-open)"));
+        assert!(!profile.contains("(allow file-map-executable"));
+        assert!(profile.contains("(deny network-outbound (remote ip))"));
+
+        let mut with_grammars = policy;
+        with_grammars.extra_ro_dirs = vec![PathBuf::from("/tmp/corvid-grammars")];
+        let grammars_profile = build_sbpl_profile(&with_grammars);
+        assert!(grammars_profile.contains("(allow file-map-executable"));
+        assert!(grammars_profile.contains("(subpath \"/tmp/corvid-grammars\")"));
+
+        let strict_with_extra = SandboxPolicy {
+            profile: SandboxProfile::Strict,
+            ..with_grammars
+        };
+        assert!(!build_sbpl_profile(&strict_with_extra).contains("(allow file-map-executable"));
     }
 
     #[test]

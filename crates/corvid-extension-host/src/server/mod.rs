@@ -19,7 +19,9 @@ use corvid_protocol::local::{
 };
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    HubEventBatch, ServiceCallRequest, ServiceEventBatch, ServiceProviderChanged, ServiceResponse,
+    AttachPluginPane, ConfigurePaneSurface, DetachPluginPane, HubEventBatch, OpenPluginPane,
+    PaneFrameAck, PaneHostRequest, PaneInputEvent, PluginPaneOpened, PresentPaneFrame,
+    ServiceCallRequest, ServiceEventBatch, ServiceProviderChanged, ServiceResponse,
     WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirRequest,
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
@@ -49,6 +51,8 @@ pub enum PluginLaunchTarget {
     NewTab,
     SplitHorizontal,
     SplitVertical,
+    SplitHorizontalBefore,
+    SplitVerticalBefore,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,7 +99,7 @@ pub struct PluginNotificationDismissRequest {
     pub notification_id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ExtensionHostEvent {
     PluginConnected {
         plugin_id: String,
@@ -119,6 +123,59 @@ pub enum ExtensionHostEvent {
     SessionRestoreRequested(SessionRestoreRequest),
     NotificationRequested(PluginNotificationRequest),
     NotificationDismissRequested(PluginNotificationDismissRequest),
+    PaneSurfaceAttached {
+        plugin_id: String,
+        instance_id: Uuid,
+        generation: u64,
+    },
+    PaneFramePresented {
+        plugin_id: String,
+        frame: PresentPaneFrame,
+    },
+    PaneHostActionRequested {
+        plugin_id: String,
+        request: PaneHostRequest,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServiceStreamItem {
+    Events(ServiceEventBatch),
+    ProviderChanged(ServiceProviderChanged),
+}
+
+pub struct ServiceEventReceiver {
+    service_id: String,
+    id: u64,
+    rx: async_channel::Receiver<ServiceStreamItem>,
+    cmd_tx: async_channel::Sender<actor::ActorOp>,
+}
+
+impl ServiceEventReceiver {
+    pub async fn recv(&self) -> Option<ServiceStreamItem> {
+        self.rx.recv().await.ok()
+    }
+}
+
+impl Drop for ServiceEventReceiver {
+    fn drop(&mut self) {
+        let service_id = std::mem::take(&mut self.service_id);
+        let id = self.id;
+        let _ = self.cmd_tx.try_send(Box::new(move |inner| {
+            if let Some(subs) = inner.external_service_subs.get_mut(&service_id) {
+                subs.retain(|sub| sub.id != id);
+                if subs.is_empty() {
+                    inner.external_service_subs.remove(&service_id);
+                }
+            }
+        }));
+    }
+}
+
+pub(super) struct ExternalServiceSubscription {
+    pub(super) id: u64,
+    pub(super) topics: BTreeSet<String>,
+    pub(super) tx: async_channel::Sender<ServiceStreamItem>,
 }
 
 pub(super) enum OutboundCommand {
@@ -127,6 +184,11 @@ pub(super) enum OutboundCommand {
     ServiceEvents(ServiceEventBatch),
     HubEvents(HubEventBatch),
     ServiceProviderChanged(ServiceProviderChanged),
+    AttachPluginPane(AttachPluginPane),
+    DetachPluginPane(DetachPluginPane),
+    ConfigurePaneSurface(ConfigurePaneSurface),
+    PaneFrameAck(PaneFrameAck),
+    PaneInputEvent(PaneInputEvent),
 }
 
 pub(super) struct ReplyCommand {
@@ -139,14 +201,30 @@ pub(super) type ReplyPair = (async_channel::Sender<ReplyCommand>, ReplyCommand);
 
 pub(super) struct PeerEntry {
     generation: Uuid,
-    tx: async_channel::Sender<OutboundCommand>,
+    pub(super) tx: async_channel::Sender<OutboundCommand>,
     retire_tx: async_channel::Sender<bool>,
     pub(super) reply_tx: async_channel::Sender<ReplyCommand>,
 }
 
+impl PeerEntry {
+    pub(super) fn generation(&self) -> Uuid {
+        self.generation
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountedPaneState {
+    pub plugin_id: String,
+    pub peer_generation: Uuid,
+    pub surface_generation: u64,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub in_flight_frame: Option<u64>,
+}
+
 pub(super) struct ServiceSubscription {
     pub(super) plugin_id: String,
-    generation: Uuid,
+    pub(super) generation: Uuid,
     pub(super) topics: BTreeSet<String>,
 }
 
@@ -186,6 +264,42 @@ pub trait ExtensionHostMediator: Send + Sync {
         ))
     }
 
+    fn subscribe_remote_service(
+        &self,
+        _caller_plugin_id: &str,
+        _host_id: Uuid,
+        _service_id: &str,
+        _topics: Vec<String>,
+    ) -> std::result::Result<(), ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "remote service event streaming is unavailable on this host",
+        ))
+    }
+
+    fn unsubscribe_remote_service(
+        &self,
+        _caller_plugin_id: &str,
+        _host_id: Uuid,
+        _service_id: &str,
+    ) -> std::result::Result<(), ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "remote service event streaming is unavailable on this host",
+        ))
+    }
+
+    fn open_plugin_pane(
+        &self,
+        _plugin_id: &str,
+        _req: OpenPluginPane,
+    ) -> Result<PluginPaneOpened, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "opening plugin panes is unavailable on this host",
+        ))
+    }
+
     fn workspace_read_file(
         &self,
         req: WorkspaceReadFileRequest,
@@ -198,11 +312,31 @@ pub trait ExtensionHostMediator: Send + Sync {
         &self,
         req: WorkspaceGitQueryRequest,
     ) -> Result<WorkspaceGitQueryResponse, ProtocolFault>;
+    fn workspace_scm_query(
+        &self,
+        _req: corvid_protocol::wire::WorkspaceScmQueryRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceScmQueryResponse, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "workspace SCM mediation is unavailable on this host",
+        ))
+    }
 }
 
 pub struct UnavailableMediator;
 
 impl ExtensionHostMediator for UnavailableMediator {
+    fn open_plugin_pane(
+        &self,
+        _plugin_id: &str,
+        _req: OpenPluginPane,
+    ) -> Result<PluginPaneOpened, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "opening plugin panes is unavailable on this host",
+        ))
+    }
+
     fn workspace_read_file(
         &self,
         _req: WorkspaceReadFileRequest,
@@ -245,12 +379,16 @@ pub(super) struct ServerInner {
     pub(super) inflight_bg_rpcs_by_plugin: HashMap<String, usize>,
     pub(super) peers: HashMap<String, PeerEntry>,
     pub(super) dynamic_commands: HashMap<String, (Uuid, Vec<CommandEntryState>)>,
+    pub(super) mounted_panes: HashMap<Uuid, MountedPaneState>,
     pub(super) pending_actions: HashMap<String, Vec<String>>,
     pub(super) notification_rates: HashMap<String, VecDeque<Instant>>,
-    service_providers: HashMap<String, (String, Uuid)>,
-    service_subscriptions: HashMap<String, Vec<ServiceSubscription>>,
+    pub(super) service_providers: HashMap<String, (String, Uuid)>,
+    pub(super) service_subscriptions: HashMap<String, Vec<ServiceSubscription>>,
+    pub(super) remote_service_subscriptions: HashMap<(Uuid, String), Vec<ServiceSubscription>>,
+    pub(super) external_service_subs: HashMap<String, Vec<ExternalServiceSubscription>>,
+    pub(super) next_external_sub_id: u64,
     pub(super) pending_service_calls: HashMap<String, PendingServiceCall>,
-    service_event_seq: u64,
+    pub(super) service_event_seq: u64,
     events_version: corvid_async::watch::Sender<u64>,
     events_tx: async_channel::Sender<ExtensionHostEvent>,
 }
@@ -346,10 +484,14 @@ impl ExtensionServer {
             inflight_bg_rpcs_by_plugin: HashMap::new(),
             peers: HashMap::new(),
             dynamic_commands: HashMap::new(),
+            mounted_panes: HashMap::new(),
             pending_actions: HashMap::new(),
             notification_rates: HashMap::new(),
             service_providers: HashMap::new(),
             service_subscriptions: HashMap::new(),
+            remote_service_subscriptions: HashMap::new(),
+            external_service_subs: HashMap::new(),
+            next_external_sub_id: 1,
             pending_service_calls: HashMap::new(),
             service_event_seq: 0,
             events_version: events_version.clone(),

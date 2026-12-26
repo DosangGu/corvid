@@ -23,6 +23,8 @@ pub enum PluginPermission {
     ReadWorkspaceFiles,
     #[serde(rename = "read.workspace_git")]
     ReadWorkspaceGit,
+    #[serde(rename = "write.pr_comment")]
+    WritePrComment,
     #[serde(rename = "storage.private")]
     StoragePrivate,
     #[serde(rename = "net.http")]
@@ -37,6 +39,8 @@ pub enum PluginPermission {
     UiCommands,
     #[serde(rename = "ui.surface")]
     UiSurface,
+    #[serde(rename = "ui.pane")]
+    UiPane,
     #[serde(rename = "ui.notifications")]
     UiNotifications,
 }
@@ -81,6 +85,7 @@ impl PluginPermission {
         Self::ActionRestoreSession,
         Self::ReadWorkspaceFiles,
         Self::ReadWorkspaceGit,
+        Self::WritePrComment,
         Self::StoragePrivate,
         Self::NetHttp,
         Self::ServiceProvide,
@@ -88,6 +93,7 @@ impl PluginPermission {
         Self::UiSettings,
         Self::UiCommands,
         Self::UiSurface,
+        Self::UiPane,
         Self::UiNotifications,
     ];
 
@@ -101,6 +107,7 @@ impl PluginPermission {
             Self::ActionRestoreSession => "action.restore_session",
             Self::ReadWorkspaceFiles => "read.workspace_files",
             Self::ReadWorkspaceGit => "read.workspace_git",
+            Self::WritePrComment => "write.pr_comment",
             Self::StoragePrivate => "storage.private",
             Self::NetHttp => "net.http",
             Self::ServiceProvide => "service.provide",
@@ -108,6 +115,7 @@ impl PluginPermission {
             Self::UiSettings => "ui.settings",
             Self::UiCommands => "ui.commands",
             Self::UiSurface => "ui.surface",
+            Self::UiPane => "ui.pane",
             Self::UiNotifications => "ui.notifications",
         }
     }
@@ -122,6 +130,7 @@ impl PluginPermission {
             "action.restore_session" => Some(Self::ActionRestoreSession),
             "read.workspace_files" => Some(Self::ReadWorkspaceFiles),
             "read.workspace_git" => Some(Self::ReadWorkspaceGit),
+            "write.pr_comment" => Some(Self::WritePrComment),
             "storage.private" => Some(Self::StoragePrivate),
             "net.http" => Some(Self::NetHttp),
             "service.provide" => Some(Self::ServiceProvide),
@@ -129,6 +138,7 @@ impl PluginPermission {
             "ui.settings" => Some(Self::UiSettings),
             "ui.commands" => Some(Self::UiCommands),
             "ui.surface" => Some(Self::UiSurface),
+            "ui.pane" => Some(Self::UiPane),
             "ui.notifications" => Some(Self::UiNotifications),
             _ => None,
         }
@@ -143,7 +153,9 @@ impl PluginPermission {
             Self::ActionFocus | Self::ActionLaunchPane | Self::ActionRestoreSession => {
                 PermissionTargetScope::Daemon
             }
-            Self::ReadWorkspaceFiles | Self::ReadWorkspaceGit => PermissionTargetScope::Workspace,
+            Self::ReadWorkspaceFiles | Self::ReadWorkspaceGit | Self::WritePrComment => {
+                PermissionTargetScope::Workspace
+            }
             Self::StoragePrivate
             | Self::NetHttp
             | Self::ServiceProvide
@@ -151,6 +163,7 @@ impl PluginPermission {
             | Self::UiSettings
             | Self::UiCommands
             | Self::UiSurface
+            | Self::UiPane
             | Self::UiNotifications => PermissionTargetScope::None,
         }
     }
@@ -163,9 +176,10 @@ impl PluginPermission {
             | Self::ReadUserVars
             | Self::ReadWorkspaceFiles
             | Self::ReadWorkspaceGit => CapabilityBoundary::ReadOnly,
-            Self::ActionFocus | Self::ActionLaunchPane | Self::ActionRestoreSession => {
-                CapabilityBoundary::Mutating
-            }
+            Self::ActionFocus
+            | Self::ActionLaunchPane
+            | Self::ActionRestoreSession
+            | Self::WritePrComment => CapabilityBoundary::Mutating,
             Self::NetHttp | Self::ServiceProvide | Self::ServiceConsume => {
                 CapabilityBoundary::ExternalIo
             }
@@ -173,6 +187,7 @@ impl PluginPermission {
             | Self::UiSettings
             | Self::UiCommands
             | Self::UiSurface
+            | Self::UiPane
             | Self::UiNotifications => CapabilityBoundary::LocalState,
         }
     }
@@ -214,6 +229,14 @@ mod tests {
         assert_eq!(
             PluginPermission::ReadWorkspaceFiles.target_scope(),
             PermissionTargetScope::Workspace
+        );
+        assert_eq!(
+            PluginPermission::WritePrComment.target_scope(),
+            PermissionTargetScope::Workspace
+        );
+        assert_eq!(
+            PluginPermission::WritePrComment.capability_boundary(),
+            CapabilityBoundary::Mutating
         );
         assert_eq!(
             PluginPermission::NetHttp.target_scope(),

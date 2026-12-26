@@ -142,21 +142,37 @@ if grep -Eq '"update_protocol":[[:space:]]*1([[:space:]]*[,}]|[[:space:]]*$)' "$
 fi
 chmod 755 "$stage/package/${payload}corvid"
 [ "$("$stage/package/${payload}corvid" --version)" = "corvid $release_version" ] || fail 'Executable version mismatch'
+has_guide_cli=false
+if [ -f "$stage/package/${payload}corvid-guide" ]; then
+    chmod 755 "$stage/package/${payload}corvid-guide"
+    has_guide_cli=true
+fi
 if [ "$product" = desktop ]; then
     chmod 755 "$stage/package/${payload}corvid-desktop"
     if [ "$platform" = Darwin ]; then
         codesign --verify --deep --strict "$stage/package/Corvid.app" || fail 'App signature mismatch'
     else
-        if [ -f "$stage/package/plugins/agent-deck/corvid-agent-deck" ]; then
-            chmod 755 "$stage/package/plugins/agent-deck/corvid-agent-deck"
-        fi
-        if [ -f "$stage/package/plugins/ai-agents/corvid-ai-agents" ]; then
-            chmod 755 "$stage/package/plugins/ai-agents/corvid-ai-agents"
-        fi
+        for plugin_bin in \
+            "$stage/package/plugins/agent-deck/corvid-agent-deck" \
+            "$stage/package/plugins/ai-agents/corvid-ai-agents" \
+            "$stage/package/plugins/code-guide/corvid-code-guide" \
+            "$stage/package/plugins/code-reader/corvid-code-reader"; do
+            if [ -f "$plugin_bin" ]; then
+                chmod 755 "$plugin_bin"
+            fi
+        done
         for daemon in "$stage/package"/daemon/*-unknown-linux-musl/corvid; do
             chmod 755 "$daemon"
         done
     fi
+else
+    for plugin_bin in \
+        "$stage/package/plugins/ai-agents/corvid-ai-agents" \
+        "$stage/package/plugins/code-guide/corvid-code-guide"; do
+        if [ -f "$plugin_bin" ]; then
+            chmod 755 "$plugin_bin"
+        fi
+    done
 fi
 # Older in-app updaters already pass local verified assets. Their running app
 # is the shell's parent, which lets the new installer identify the exact copy.
@@ -180,6 +196,7 @@ else
 fi
 commands=corvid
 if [ "$product" = desktop ]; then commands='corvid corvid-desktop'; fi
+if "$has_guide_cli"; then commands="$commands corvid-guide"; fi
 for name in $commands; do
     destination="$bin_dir/$name"
     if [ -e "$destination" ] || [ -L "$destination" ]; then

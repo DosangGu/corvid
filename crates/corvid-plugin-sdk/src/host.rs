@@ -15,11 +15,12 @@ use corvid_protocol::wire::{
     SubscribeHubEvents, SubscribeService, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
     WorkspaceListDirRequest as WireWorkspaceListDirRequest,
     WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
+    WorkspaceScmQueryRequest as WireWorkspaceScmQueryRequest,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
-    EXTENSION_HOST_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY, FrameRole, PeerRole,
-    ProtocolFault, check_hello_result, hello,
+    EXTENSION_HOST_CAPABILITY, EXTENSION_PLUGIN_PANES_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY,
+    FrameRole, PeerRole, ProtocolFault, check_hello_result, hello,
 };
 use uuid::Uuid;
 
@@ -31,15 +32,16 @@ use crate::types::{
     PluginNotificationAction, RestoreSessionMode, RestoreSessionRequest, ServiceCall, ServiceEvent,
     TerminalInfo, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    WorkspaceScmQueryRequest, WorkspaceScmQueryResponse,
 };
 
 const SDK_RPC_TIMEOUT: Duration = Duration::from_secs(20);
 const EVENT_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 
 type ReplyTx<T> = async_channel::Sender<Result<T, SdkError>>;
-type ReadyInfo = (Vec<PluginPermission>, bool, Option<u32>);
+type ReadyInfo = (Vec<PluginPermission>, bool, bool, Option<u32>);
 
-enum Outbound {
+pub(crate) enum Outbound {
     Rpc { body: Body, reply: ReplyTx<Body> },
     OneWay { body: Body, reply: ReplyTx<()> },
 }
@@ -49,6 +51,7 @@ pub struct HostClient {
     plugin_id: String,
     granted: Vec<PluginPermission>,
     supports_service_bus: bool,
+    supports_plugin_panes: bool,
     host_pid: Option<u32>,
     tx: async_channel::Sender<Outbound>,
 }
@@ -162,13 +165,14 @@ impl HostClient {
         })
         .map_err(|e| SdkError::Connection(e.to_string()))?;
 
-        let (granted, supports_service_bus, host_pid) =
+        let (granted, supports_service_bus, supports_plugin_panes, host_pid) =
             ready_rx.recv_blocking().map_err(|_| SdkError::Closed)??;
         Ok((
             Self {
                 plugin_id: plugin_id_owned,
                 granted,
                 supports_service_bus,
+                supports_plugin_panes,
                 host_pid,
                 tx: cmd_tx,
             },
@@ -184,12 +188,16 @@ impl HostClient {
         self.supports_service_bus
     }
 
+    pub fn supports_plugin_panes(&self) -> bool {
+        self.supports_plugin_panes
+    }
+
     /// OS process ID of the connected ExtensionHost peer, when authenticated by the local transport.
     pub fn host_pid(&self) -> Option<u32> {
         self.host_pid
     }
 
-    fn call_rpc_sync<T>(
+    pub(crate) fn call_rpc_sync<T>(
         &self,
         body: Body,
         decode: impl FnOnce(Body) -> Result<T, SdkError>,
@@ -205,7 +213,7 @@ impl HostClient {
         decode(body)
     }
 
-    async fn call_rpc_async<T>(
+    pub(crate) async fn call_rpc_async<T>(
         &self,
         body: Body,
         decode: impl FnOnce(Body) -> Result<T, SdkError>,
@@ -492,16 +500,23 @@ impl HostClient {
         .await
     }
 
-    fn subscribe_service_body(service_id: &str, topics: &[&str]) -> Body {
+    fn subscribe_service_body(
+        service_id: &str,
+        topics: &[&str],
+        host_id: Option<Uuid>,
+        unsubscribe: bool,
+    ) -> Body {
         Body::SubscribeService(SubscribeService {
             service_id: service_id.to_owned(),
             topics: topics.iter().map(|s| (*s).to_owned()).collect(),
+            host_id: host_id.map(|id| id.to_string()),
+            unsubscribe,
         })
     }
 
     pub fn subscribe_service(&self, service_id: &str, topics: &[&str]) -> Result<(), SdkError> {
         self.call_rpc_sync(
-            Self::subscribe_service_body(service_id, topics),
+            Self::subscribe_service_body(service_id, topics, None, false),
             decode_unit,
         )
     }
@@ -512,7 +527,70 @@ impl HostClient {
         topics: &[&str],
     ) -> Result<(), SdkError> {
         self.call_rpc_async(
-            Self::subscribe_service_body(service_id, topics),
+            Self::subscribe_service_body(service_id, topics, None, false),
+            decode_unit,
+        )
+        .await
+    }
+
+    pub fn subscribe_service_on_host(
+        &self,
+        host_id: Uuid,
+        service_id: &str,
+        topics: &[&str],
+    ) -> Result<(), SdkError> {
+        self.call_rpc_sync(
+            Self::subscribe_service_body(service_id, topics, Some(host_id), false),
+            decode_unit,
+        )
+    }
+
+    pub async fn subscribe_service_on_host_async(
+        &self,
+        host_id: Uuid,
+        service_id: &str,
+        topics: &[&str],
+    ) -> Result<(), SdkError> {
+        self.call_rpc_async(
+            Self::subscribe_service_body(service_id, topics, Some(host_id), false),
+            decode_unit,
+        )
+        .await
+    }
+
+    pub fn unsubscribe_service(&self, service_id: &str) -> Result<(), SdkError> {
+        self.call_rpc_sync(
+            Self::subscribe_service_body(service_id, &[], None, true),
+            decode_unit,
+        )
+    }
+
+    pub async fn unsubscribe_service_async(&self, service_id: &str) -> Result<(), SdkError> {
+        self.call_rpc_async(
+            Self::subscribe_service_body(service_id, &[], None, true),
+            decode_unit,
+        )
+        .await
+    }
+
+    pub fn unsubscribe_service_on_host(
+        &self,
+        host_id: Uuid,
+        service_id: &str,
+    ) -> Result<(), SdkError> {
+        self.call_rpc_sync(
+            Self::subscribe_service_body(service_id, &[], Some(host_id), true),
+            decode_unit,
+        )
+    }
+
+    pub async fn unsubscribe_service_on_host_async(
+        &self,
+        host_id: Uuid,
+        service_id: &str,
+    ) -> Result<(), SdkError> {
+        self.call_rpc_async(
+            Self::subscribe_service_body(service_id, &[], Some(host_id), true),
             decode_unit,
         )
         .await
@@ -848,6 +926,40 @@ impl HostClient {
         .await
     }
 
+    fn workspace_scm_query_body(request: WorkspaceScmQueryRequest) -> Body {
+        Body::WorkspaceScmQueryRequest(WireWorkspaceScmQueryRequest {
+            workspace_id: request.workspace_id.to_string(),
+            op: request.op,
+            state: request.state,
+            limit: request.limit,
+            pr_number: request.pr_number,
+            body: request.body,
+            max_bytes: request.max_bytes,
+            host_id: request.host_id.map(|id| id.to_string()),
+        })
+    }
+
+    pub fn workspace_scm_query(
+        &self,
+        request: WorkspaceScmQueryRequest,
+    ) -> Result<WorkspaceScmQueryResponse, SdkError> {
+        self.call_rpc_sync(
+            Self::workspace_scm_query_body(request),
+            decode_workspace_scm_query,
+        )
+    }
+
+    pub async fn workspace_scm_query_async(
+        &self,
+        request: WorkspaceScmQueryRequest,
+    ) -> Result<WorkspaceScmQueryResponse, SdkError> {
+        self.call_rpc_async(
+            Self::workspace_scm_query_body(request),
+            decode_workspace_scm_query,
+        )
+        .await
+    }
+
     fn register_commands_body(&self, commands: &[PluginCommand]) -> Body {
         Body::RegisterPluginCommands(RegisterPluginCommands {
             plugin_id: self.plugin_id.clone(),
@@ -879,6 +991,10 @@ impl HostClient {
             PaneLaunchTarget::NewTab => WireLaunchTarget::NewTab as i32,
             PaneLaunchTarget::SplitHorizontal => WireLaunchTarget::SplitHorizontal as i32,
             PaneLaunchTarget::SplitVertical => WireLaunchTarget::SplitVertical as i32,
+            PaneLaunchTarget::SplitHorizontalBefore => {
+                WireLaunchTarget::SplitHorizontalBefore as i32
+            }
+            PaneLaunchTarget::SplitVerticalBefore => WireLaunchTarget::SplitVerticalBefore as i32,
         };
         Body::LaunchPluginPane(LaunchPluginPane {
             plugin_id: self.plugin_id.clone(),
@@ -1086,6 +1202,17 @@ fn decode_workspace_git_query(body: Body) -> Result<WorkspaceGitQueryResponse, S
     }
 }
 
+fn decode_workspace_scm_query(body: Body) -> Result<WorkspaceScmQueryResponse, SdkError> {
+    match body {
+        Body::WorkspaceScmQueryResponse(r) => Ok(WorkspaceScmQueryResponse {
+            stdout: r.stdout,
+            truncated: r.truncated,
+            exit_code: r.exit_code,
+        }),
+        other => Err(unexpected_reply("WorkspaceScmQueryResponse", other)),
+    }
+}
+
 pub(crate) fn decode_hub_hosts(body: Body) -> Result<Vec<HostInfo>, SdkError> {
     match body {
         Body::HubHostList(list) => list
@@ -1214,8 +1341,17 @@ async fn run_host_session(
         .capabilities
         .iter()
         .any(|c| c == EXTENSION_SERVICE_BUS_CAPABILITY);
+    let supports_plugin_panes = session
+        .capabilities
+        .iter()
+        .any(|c| c == EXTENSION_PLUGIN_PANES_CAPABILITY);
     let _ = ready_tx
-        .send(Ok((granted, supports_service_bus, host_pid)))
+        .send(Ok((
+            granted,
+            supports_service_bus,
+            supports_plugin_panes,
+            host_pid,
+        )))
         .await;
 
     // Dedicated reader task so CompioFrameReader is never cancelled mid-frame by select!.
@@ -1310,6 +1446,10 @@ async fn run_host_session(
                     }
                     Some(Body::ServiceEventBatch(batch)) => {
                         for ev in batch.events {
+                            let host_id = ev
+                                .host_id
+                                .as_deref()
+                                .and_then(|raw| Uuid::parse_str(raw).ok());
                             stage_event(
                                 &event_tx,
                                 &event_rx,
@@ -1318,11 +1458,16 @@ async fn run_host_session(
                                     topic: ev.topic,
                                     payload_json: ev.payload_json,
                                     sequence: ev.sequence,
+                                    host_id,
                                 }),
                             );
                         }
                     }
                     Some(Body::ServiceProviderChanged(changed)) => {
+                        let host_id = changed
+                            .host_id
+                            .as_deref()
+                            .and_then(|raw| Uuid::parse_str(raw).ok());
                         stage_event(
                             &event_tx,
                             &event_rx,
@@ -1330,6 +1475,7 @@ async fn run_host_session(
                                 service_id: changed.service_id,
                                 available: changed.available,
                                 provider_plugin_id: changed.provider_plugin_id,
+                                host_id,
                             },
                         );
                     }
@@ -1344,7 +1490,12 @@ async fn run_host_session(
                             stage_event(&event_tx, &event_rx, HostEvent::HubEvents(events));
                         }
                     }
-                    _ => {}
+                    Some(other) => {
+                        if let Some(pane_ev) = crate::pane::decode_pane_host_event(other) {
+                            stage_event(&event_tx, &event_rx, HostEvent::Pane(pane_ev));
+                        }
+                    }
+                    None => {}
                 }
             }
             outbound = cmd_rx.recv() => {

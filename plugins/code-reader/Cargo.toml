@@ -1,0 +1,38 @@
+[package]
+name = "corvid-code-reader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+repository.workspace = true
+description = "Offscreen File Viewer and Guided Code Reader plugin for Corvid"
+publish.workspace = true
+
+[[bin]]
+name = "corvid-code-reader"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+corvid-code-guide.workspace = true
+corvid-plugin-sdk.workspace = true
+cosmic-text.workspace = true
+libloading.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+streaming-iterator.workspace = true
+taffy.workspace = true
+tiny-skia.workspace = true
+tree-sitter.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-channel.workspace = true
+compio.workspace = true
+corvid-extension-host = { workspace = true, default-features = false, features = ["plugin-runtime"] }
+corvid-protocol.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -87,6 +87,10 @@ pub struct ProviderDescriptor {
     pub launch_args: Vec<String>,
     #[serde(default)]
     pub resume_args: Vec<String>,
+    #[serde(default)]
+    pub prompt_args: Vec<String>,
+    #[serde(default)]
+    pub mcp_args: Vec<String>,
 }
 
 pub type ProviderCatalogEntry = ProviderDescriptor;
@@ -98,6 +102,14 @@ pub struct ResolvedLaunchSpec {
     pub provider_id: ProviderId,
     pub display_name: String,
     pub argv: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedGuidedLaunchSpec {
+    pub provider_id: ProviderId,
+    pub display_name: String,
+    pub argv: Vec<String>,
+    pub prompt_passed_via_argv: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +145,8 @@ impl ProviderCatalog {
                     accent_color: None,
                     launch_args: Vec::new(),
                     resume_args: vec!["--resume".to_owned(), "{session_id}".to_owned()],
+                    prompt_args: vec!["{prompt}".to_owned()],
+                    mcp_args: Vec::new(),
                 },
                 ProviderDescriptor {
                     id: ProviderId::parse("codex").expect("valid codex provider id"),
@@ -144,6 +158,8 @@ impl ProviderCatalog {
                     accent_color: None,
                     launch_args: Vec::new(),
                     resume_args: vec!["resume".to_owned(), "{session_id}".to_owned()],
+                    prompt_args: vec!["{prompt}".to_owned()],
+                    mcp_args: Vec::new(),
                 },
                 ProviderDescriptor {
                     id: ProviderId::parse("antigravity").expect("valid antigravity provider id"),
@@ -155,6 +171,8 @@ impl ProviderCatalog {
                     accent_color: None,
                     launch_args: Vec::new(),
                     resume_args: Vec::new(),
+                    prompt_args: Vec::new(),
+                    mcp_args: Vec::new(),
                 },
             ],
         }
@@ -228,6 +246,46 @@ impl ProviderCatalog {
             provider_id: entry.id.clone(),
             display_name: entry.display_name.clone(),
             argv,
+        })
+    }
+
+    pub fn resolve_guided_launch_spec(
+        &self,
+        id: &ProviderId,
+        prompt: Option<&str>,
+        mcp_config_path: Option<&str>,
+    ) -> Option<ResolvedGuidedLaunchSpec> {
+        let entry = self
+            .providers
+            .iter()
+            .find(|entry| &entry.id == id && entry.launchable)?;
+        let program = entry.command_names.first()?.clone();
+        let mut argv = Vec::with_capacity(
+            1 + entry.launch_args.len() + entry.mcp_args.len() + entry.prompt_args.len(),
+        );
+        argv.push(program);
+        argv.extend(entry.launch_args.iter().cloned());
+        if let Some(cfg_path) = mcp_config_path.filter(|s| !s.is_empty())
+            && !entry.mcp_args.is_empty()
+        {
+            for arg in &entry.mcp_args {
+                argv.push(arg.replace("{mcp_config}", cfg_path));
+            }
+        }
+        let mut prompt_passed_via_argv = false;
+        if let Some(prompt_text) = prompt.filter(|s| !s.is_empty())
+            && !entry.prompt_args.is_empty()
+        {
+            for arg in &entry.prompt_args {
+                argv.push(arg.replace("{prompt}", prompt_text));
+            }
+            prompt_passed_via_argv = true;
+        }
+        Some(ResolvedGuidedLaunchSpec {
+            provider_id: entry.id.clone(),
+            display_name: entry.display_name.clone(),
+            argv,
+            prompt_passed_via_argv,
         })
     }
 
@@ -354,6 +412,8 @@ pub fn valid_descriptor(descriptor: &ProviderDescriptor) -> bool {
         && valid_aliases(&descriptor.command_names)
         && valid_launch_args(&descriptor.launch_args)
         && valid_resume_args(&descriptor.resume_args)
+        && valid_prompt_args(&descriptor.prompt_args)
+        && valid_mcp_args(&descriptor.mcp_args)
         && descriptor
             .command_names
             .iter()
@@ -376,6 +436,21 @@ fn valid_resume_args(args: &[String]) -> bool {
     args.len() <= MAX_ALIASES
         && args.iter().all(|arg| valid_bounded_text(arg, 64))
         && (args.is_empty() || args.iter().any(|arg| arg.contains("{session_id}")))
+}
+
+fn valid_prompt_args(args: &[String]) -> bool {
+    args.len() <= MAX_ALIASES
+        && args.iter().all(|arg| {
+            valid_bounded_text(arg, 64)
+                && !matches!(arg.as_str(), "-p" | "--print" | "--prompt-noninteractive")
+        })
+        && (args.is_empty() || args.iter().any(|arg| arg.contains("{prompt}")))
+}
+
+fn valid_mcp_args(args: &[String]) -> bool {
+    args.len() <= MAX_ALIASES
+        && args.iter().all(|arg| valid_bounded_text(arg, 64))
+        && (args.is_empty() || args.iter().any(|arg| arg.contains("{mcp_config}")))
 }
 
 fn is_safe_direct_command(cmd: &str) -> bool {
@@ -413,8 +488,61 @@ mod tests {
                 accent_color: None,
                 launch_args: Vec::new(),
                 resume_args: Vec::new(),
+                prompt_args: Vec::new(),
+                mcp_args: Vec::new(),
             };
             assert!(!valid_descriptor(&desc), "{wrapper} must be rejected");
+        }
+    }
+
+    #[test]
+    fn guided_launch_templates_reject_headless_flags_and_support_clipboard_fallback() {
+        let catalog = ProviderCatalog::builtin();
+        let claude = catalog
+            .resolve_guided_launch_spec(
+                &ProviderId::parse("claude").unwrap(),
+                Some("Explain main.rs"),
+                None,
+            )
+            .unwrap();
+        assert!(claude.prompt_passed_via_argv);
+        assert_eq!(claude.argv, vec!["claude", "Explain main.rs"]);
+
+        let codex = catalog
+            .resolve_guided_launch_spec(
+                &ProviderId::parse("codex").unwrap(),
+                Some("Trace flow"),
+                None,
+            )
+            .unwrap();
+        assert!(codex.prompt_passed_via_argv);
+        assert_eq!(codex.argv, vec!["codex", "Trace flow"]);
+
+        let agy = catalog
+            .resolve_guided_launch_spec(
+                &ProviderId::parse("antigravity").unwrap(),
+                Some("Explain"),
+                None,
+            )
+            .unwrap();
+        assert!(!agy.prompt_passed_via_argv);
+        assert_eq!(agy.argv, vec!["agy"]);
+
+        for flag in ["-p", "--print"] {
+            let bad = ProviderDescriptor {
+                id: ProviderId::parse("bad-headless").unwrap(),
+                display_name: "Bad".to_owned(),
+                osc_app_names: Vec::new(),
+                command_names: vec!["agent".to_owned()],
+                launchable: true,
+                icon_hint: None,
+                accent_color: None,
+                launch_args: Vec::new(),
+                resume_args: Vec::new(),
+                prompt_args: vec![flag.to_owned(), "{prompt}".to_owned()],
+                mcp_args: Vec::new(),
+            };
+            assert!(!valid_descriptor(&bad), "{flag} must be rejected");
         }
     }
 

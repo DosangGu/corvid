@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "corvid.code-guide",
+  "name": "Code Guide",
+  "version": "0.23.3",
+  "publisher": "corvid",
+  "trust": "bundled",
+  "kind": ["background-service"],
+  "scope": ["local", "remote"],
+  "min_corvid_version": "0.23.0",
+  "entrypoint": {
+    "unix": "corvid-code-guide",
+    "windows": "corvid-code-guide.exe",
+    "args": []
+  },
+  "sandbox": {
+    "profile": "strict"
+  },
+  "provides": ["code.guide.v1", "scm.pr.v1"],
+  "permissions": [
+    "service.provide",
+    "read.workspace_files",
+    "read.workspace_git"
+  ]
+}

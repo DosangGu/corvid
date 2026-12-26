@@ -406,6 +406,7 @@ impl WorkspaceView {
 
         self.restore_picker_shown = false;
         self.clear_error();
+        self.clear_plugin_panes(cx);
         self.terminal = None;
         self.selected = None;
         self.pane_hover.clear();
@@ -539,6 +540,7 @@ impl WorkspaceView {
         self.last_ui_message = None;
         self.toast = None;
         self.dismissed_restore_errors.clear();
+        self.clear_plugin_panes(cx);
         self.terminal = None;
         self.selected = None;
         self.pane_hover.clear();
@@ -660,6 +662,7 @@ impl WorkspaceView {
             if let Some(session) = &self.session {
                 session.drop_all_images(Some(window), cx);
             }
+            self.clear_plugin_panes(cx);
             self.naming = None;
             self.selected = None;
             self.pane_hover.clear();
@@ -696,6 +699,7 @@ impl WorkspaceView {
             self.restore_picker_shown = true;
             self.show_switcher(window, cx);
         }
+        self.sync_plugin_panes(&ui, window, cx);
         if !self.sync_selected_terminal(&ui, window, cx)
             && ui.connected
             && !ui.changing
@@ -729,6 +733,95 @@ impl WorkspaceView {
         }
     }
 
+    fn sync_plugin_panes(&mut self, ui: &Ui, window: &mut Window, cx: &mut Context<Self>) {
+        if !ui.connected || ui.closed_view {
+            self.clear_plugin_panes(cx);
+            return;
+        }
+        let Some(inventory) = &ui.inventory else {
+            return;
+        };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let mut active_nodes = Vec::new();
+        for workspace in &inventory.workspaces {
+            for tab in &workspace.tabs {
+                for node in &tab.nodes {
+                    if let Some(corvid_protocol::wire::layout_node_state::Body::PaneId(pane_id)) =
+                        &node.body
+                        && let Some(meta) = &node.plugin_pane
+                    {
+                        let selection = ViewSelection {
+                            workspace_id: workspace.workspace_id.clone(),
+                            tab_id: tab.tab_id.clone(),
+                            pane_id: pane_id.clone(),
+                        };
+                        active_nodes.push((
+                            pane_id.clone(),
+                            selection,
+                            node.title.clone(),
+                            meta.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        let active_ids: HashSet<&str> = active_nodes
+            .iter()
+            .map(|(pane_id, _, _, _)| pane_id.as_str())
+            .collect();
+        let stale: Vec<String> = self
+            .plugin_panes
+            .keys()
+            .filter(|id| !active_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in stale {
+            if let Some(pane) = self.plugin_panes.remove(&id) {
+                pane.update(cx, |view, _| view.detach_and_cleanup());
+            }
+        }
+        let workspace = cx.weak_entity();
+        let leader = self.leader;
+        for (pane_id, selection, title, meta) in active_nodes {
+            if let Some(existing) = self.plugin_panes.get(&pane_id) {
+                existing.update(cx, |view, cx| {
+                    view.sync_metadata(title, meta.state_json, meta.status_summary, cx);
+                });
+                continue;
+            }
+            let workspace_for_leader = workspace.clone();
+            let workspace_for_select = workspace.clone();
+            let view = cx.new(|cx| {
+                let mut pane = plugin_pane::PluginPaneView::new(
+                    session.clone(),
+                    selection,
+                    meta.plugin_id,
+                    meta.view_kind,
+                    title,
+                    meta.state_json,
+                    meta.status_summary,
+                    self.windows.clone(),
+                    window,
+                    cx,
+                );
+                pane.set_leader_active(leader, cx);
+                pane.set_leader_handler(Rc::new(move |text, window, cx| {
+                    let _ = workspace_for_leader
+                        .update(cx, |view, cx| view.leader_text(text, window, cx));
+                }));
+                pane.set_select_handler(Rc::new(move |target, window, cx| {
+                    let _ = workspace_for_select.update(cx, |view, cx| {
+                        view.select(target.clone(), false, window, cx);
+                    });
+                }));
+                pane
+            });
+            self.plugin_panes.insert(pane_id, view);
+        }
+    }
+
     pub(super) fn sync_selected_terminal(
         &mut self,
         ui: &Ui,
@@ -750,6 +843,28 @@ impl WorkspaceView {
             .insert(selected.tab_id.clone(), selected.pane_id.clone());
         let pane = selected.pane_id.clone();
         self.naming = None;
+        let is_plugin = ui
+            .inventory
+            .as_ref()
+            .is_some_and(|inventory| inventory.is_plugin_pane(selected));
+        if is_plugin {
+            self.pending_pane_pointer = None;
+            self.clear_error();
+            self.selected = Some(selected.clone());
+            let leader = self.leader;
+            if let Some(plugin_pane) = self.plugin_panes.get(&pane) {
+                plugin_pane.update(cx, |view, cx| view.set_leader_active(leader, cx));
+            }
+            if self.should_focus_terminal() {
+                self.focus_terminal(window, cx);
+                cx.defer_in(window, |view, window, cx| {
+                    if view.should_focus_terminal() {
+                        view.focus_terminal(window, cx);
+                    }
+                });
+            }
+            return true;
+        }
         let session = self.session.clone().expect("connected session");
         let pending = self
             .pending_pane_pointer
@@ -767,12 +882,18 @@ impl WorkspaceView {
             });
         } else {
             let workspace = cx.weak_entity();
+            let workspace_links = cx.weak_entity();
             self.terminal = Some(cx.new(|cx| {
                 let mut view = TerminalView::new(session, pane, self.windows.clone(), window, cx);
                 view.set_pending_pane_pointer(pending);
                 view.set_leader_active(leader, cx);
                 view.set_leader_handler(Rc::new(move |text, window, cx| {
                     let _ = workspace.update(cx, |view, cx| view.leader_text(text, window, cx));
+                }));
+                view.set_file_link_handler(Rc::new(move |req, window, cx| {
+                    workspace_links
+                        .update(cx, |view, cx| view.open_file_in_viewer(req, window, cx))
+                        .unwrap_or(false)
                 }));
                 view
             }));
