@@ -317,7 +317,9 @@ impl WorkspaceView {
             return;
         }
         if !self
-            .extensions
+            .windows
+            .plugin_snapshot()
+            .registry
             .has_permission(&request.plugin_id, PluginPermission::ActionLaunchPane)
         {
             self.set_error(

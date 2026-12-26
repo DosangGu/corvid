@@ -124,6 +124,7 @@ pub(crate) struct Inner {
     pub(super) ready_to_quit: Cell<bool>,
     pub(super) closing: RefCell<Vec<watch::Receiver<()>>>,
     pub(crate) plugins: RefCell<Option<PluginServices>>,
+    pub(crate) plugin_snapshot: RefCell<Option<crate::plugin_host::PluginSnapshot>>,
     pub(crate) plugin_error: RefCell<Option<String>>,
     pub(crate) plugin_shutdown: PluginShutdownSlot,
     pub(crate) host_router: HostRouter,
@@ -133,7 +134,7 @@ pub(crate) struct Inner {
     pub(super) last_action_window: Cell<Option<WindowId>>,
     last_placement_window: Cell<Option<Uuid>>,
     update: RefCell<Option<Entity<crate::windows::update::DesktopUpdate>>>,
-    plugins_window: RefCell<Option<WindowHandle<crate::windows::plugins::PluginsView>>>,
+    pub(crate) plugins_window: RefCell<Option<WindowHandle<crate::windows::plugins::PluginsView>>>,
     plugins_opening: RefCell<Option<PendingWindowOpen<Option<WorkspaceOrigin>>>>,
     settings_window: RefCell<Option<WindowHandle<crate::windows::settings::SettingsView>>>,
     settings_opening: RefCell<Option<PendingWindowOpen<SettingsOpenTarget>>>,
@@ -163,6 +164,7 @@ impl DesktopWindows {
             ready_to_quit: Cell::new(false),
             closing: RefCell::new(Vec::new()),
             plugins: RefCell::new(None),
+            plugin_snapshot: RefCell::new(None),
             plugin_error: RefCell::new(None),
             plugin_shutdown: Default::default(),
             host_router,
@@ -684,6 +686,7 @@ impl DesktopWindows {
                 },
             );
             self.0.last_placement_window.set(Some(id));
+            let _ = handle.update(cx, |_, _, cx| cx.notify());
             Ok(())
         })
     }
@@ -1382,7 +1385,7 @@ impl DesktopWindows {
         }
     }
 
-    fn notify_workspace_views(&self, cx: &mut App) {
+    pub(crate) fn notify_workspace_views(&self, cx: &mut App) {
         let handles: Vec<_> = self
             .0
             .entries

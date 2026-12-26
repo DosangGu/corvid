@@ -14,6 +14,12 @@ use uuid::Uuid;
 use crate::host_registry::HostRouter;
 use crate::windows::DesktopWindows;
 
+#[derive(Clone)]
+pub(crate) struct PluginSnapshot {
+    pub(crate) registry: std::rc::Rc<ExtensionRegistry>,
+    pub(crate) commands: std::rc::Rc<Vec<corvid_extension_host::CommandEntryState>>,
+}
+
 pub(crate) struct PluginServices {
     pub(crate) hub_handle: HubHandle,
     pub(crate) hub_stop: Option<async_channel::Sender<()>>,
@@ -137,6 +143,8 @@ impl DesktopWindows {
             ready: false,
             pending_spawns: Vec::new(),
         });
+        self.set_plugin_snapshot(registry.clone(), registry.command_entries().to_vec());
+        self.notify_workspace_views(cx);
         self.hydrate_hub_from_host_registry();
 
         let windows = self.clone();
@@ -197,6 +205,8 @@ impl DesktopWindows {
                             cx,
                         );
                     }
+                    windows.reset_plugin_commands_to_static();
+                    windows.notify_workspace_views(cx);
                 });
                 return;
             }
@@ -264,18 +274,74 @@ impl DesktopWindows {
         Ok(())
     }
 
-    pub fn current_extensions(&self) -> ExtensionRegistry {
-        if let Some(services) = self.0.plugins.borrow().as_ref() {
-            return services.extension_handle.registry_clone();
+    pub(crate) fn plugin_snapshot(&self) -> PluginSnapshot {
+        if let Some(snapshot) = self.0.plugin_snapshot.borrow().as_ref() {
+            return snapshot.clone();
         }
-        ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref())
+        let (registry, commands) = {
+            let guard = self.0.plugins.borrow();
+            if let Some(services) = guard.as_ref() {
+                (
+                    services.extension_handle.registry_clone(),
+                    services.extension_handle.command_entries(),
+                )
+            } else {
+                let registry =
+                    ExtensionRegistry::discover_default(std::env::current_exe().ok().as_deref());
+                let commands = registry.command_entries().to_vec();
+                (registry, commands)
+            }
+        };
+        self.set_plugin_snapshot(registry, commands)
     }
 
-    pub fn current_command_entries(&self) -> Vec<corvid_extension_host::CommandEntryState> {
-        if let Some(services) = self.0.plugins.borrow().as_ref() {
-            return services.extension_handle.command_entries();
+    fn set_plugin_snapshot(
+        &self,
+        registry: ExtensionRegistry,
+        commands: Vec<corvid_extension_host::CommandEntryState>,
+    ) -> PluginSnapshot {
+        let snapshot = PluginSnapshot {
+            registry: std::rc::Rc::new(registry),
+            commands: std::rc::Rc::new(commands),
+        };
+        *self.0.plugin_snapshot.borrow_mut() = Some(snapshot.clone());
+        snapshot
+    }
+
+    fn update_plugin_commands(&self, commands: Vec<corvid_extension_host::CommandEntryState>) {
+        let existing_registry = self
+            .0
+            .plugin_snapshot
+            .borrow()
+            .as_ref()
+            .map(|snapshot| std::rc::Rc::clone(&snapshot.registry));
+        let registry = existing_registry.unwrap_or_else(|| {
+            let guard = self.0.plugins.borrow();
+            if let Some(services) = guard.as_ref() {
+                std::rc::Rc::new(services.extension_handle.registry_clone())
+            } else {
+                std::rc::Rc::new(ExtensionRegistry::discover_default(
+                    std::env::current_exe().ok().as_deref(),
+                ))
+            }
+        });
+        *self.0.plugin_snapshot.borrow_mut() = Some(PluginSnapshot {
+            registry,
+            commands: std::rc::Rc::new(commands),
+        });
+    }
+
+    fn reset_plugin_commands_to_static(&self) {
+        let next = self.0.plugin_snapshot.borrow().as_ref().map(|existing| {
+            let commands = existing.registry.command_entries().to_vec();
+            PluginSnapshot {
+                registry: std::rc::Rc::clone(&existing.registry),
+                commands: std::rc::Rc::new(commands),
+            }
+        });
+        if let Some(snapshot) = next {
+            *self.0.plugin_snapshot.borrow_mut() = Some(snapshot);
         }
-        self.current_extensions().command_entries().to_vec()
     }
 
     fn ensure_plugin_services_available(&self, cx: &mut App) -> Result<()> {
@@ -367,7 +433,7 @@ impl DesktopWindows {
                 .set(Some(origin.window.window_id()));
         }
         self.ensure_plugin_services_available(cx)?;
-        let registry = self.current_extensions();
+        let registry = self.plugin_snapshot().registry;
         let plugin = registry
             .plugins()
             .iter()
@@ -394,7 +460,8 @@ impl DesktopWindows {
         let windows = self.clone();
         cx.spawn(async move |cx| {
             let exe = std::env::current_exe().ok();
-            cx.background_executor()
+            let fallback_registry = cx
+                .background_executor()
                 .spawn(async move {
                     let registry = ExtensionRegistry::discover_default(exe.as_deref());
                     if let Some((extension_handle, supervisor, ext_dir)) = services {
@@ -407,25 +474,34 @@ impl DesktopWindows {
                         ) {
                             eprintln!("Could not reconcile plugin '{plugin_id}': {error:#}");
                         }
+                        None
+                    } else {
+                        Some(registry)
                     }
                 })
                 .await;
             cx.update(|cx| {
-                let live = windows.current_extensions();
-                let commands = windows.current_command_entries();
-                let handles: Vec<_> = windows
-                    .0
-                    .entries
-                    .borrow()
-                    .values()
-                    .map(|entry| entry.handle)
-                    .collect();
-                for handle in handles {
-                    let registry = live.clone();
-                    let commands = commands.clone();
-                    let _ = handle.update(cx, |view, _, cx| {
-                        view.apply_plugin_registry_reload(registry, commands, cx);
-                    });
+                let (live, commands) = {
+                    let guard = windows.0.plugins.borrow();
+                    if let Some(services) = guard.as_ref() {
+                        (
+                            services.extension_handle.registry_clone(),
+                            services.extension_handle.command_entries(),
+                        )
+                    } else {
+                        let live = fallback_registry.unwrap_or_else(|| {
+                            ExtensionRegistry::discover_default(
+                                std::env::current_exe().ok().as_deref(),
+                            )
+                        });
+                        let commands = live.command_entries().to_vec();
+                        (live, commands)
+                    }
+                };
+                windows.set_plugin_snapshot(live.clone(), commands);
+                windows.notify_workspace_views(cx);
+                if let Some(handle) = *windows.0.plugins_window.borrow() {
+                    let _ = handle.update(cx, |_, _, cx| cx.notify());
                 }
                 Ok(live)
             })
@@ -444,19 +520,15 @@ impl DesktopWindows {
                 self.route_plugin_focus(host_id, remote_epoch, terminal_id, peer_pid, cx);
             }
             ExtensionHostEvent::CommandsUpdated { .. } => {
-                let commands = self.current_command_entries();
-                let handles: Vec<_> = self
+                let commands = self
                     .0
-                    .entries
+                    .plugins
                     .borrow()
-                    .values()
-                    .map(|entry| entry.handle)
-                    .collect();
-                for handle in handles {
-                    let commands = commands.clone();
-                    let _ = handle.update(cx, |view, _, cx| {
-                        view.apply_plugin_commands_update(commands, cx);
-                    });
+                    .as_ref()
+                    .map(|services| services.extension_handle.command_entries());
+                if let Some(commands) = commands {
+                    self.update_plugin_commands(commands);
+                    self.notify_workspace_views(cx);
                 }
             }
             ExtensionHostEvent::PaneLaunchRequested(req) => {
@@ -786,5 +858,115 @@ mod tests {
             Some("aider")
         );
         assert_eq!(terminal.program_status_observed_unix_ms, Some(1_000));
+    }
+
+    fn test_registry_with_static_command() -> ExtensionRegistry {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("agent-deck");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.agent-deck",
+                "name": "Agent Deck",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "bundled",
+                "kind": ["ui-surface", "background-service"],
+                "min_corvid_version": "0.15.0",
+                "entrypoint": { "unix": "corvid-agent-deck" },
+                "permissions": ["ui.commands", "ui.surface"],
+                "contributions": {
+                    "commands": [
+                        { "id": "open-agents", "title": "Agents" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let discovered = corvid_extension_host::discover_in_dirs(&[dir.path().to_path_buf()], &[]);
+        ExtensionRegistry::from_discovered(discovered)
+    }
+
+    #[test]
+    fn plugin_snapshot_shares_cached_rc_and_reflects_command_updates_without_registered_windows() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let windows = DesktopWindows::new(state_dir.path().to_path_buf()).unwrap();
+        assert!(windows.0.entries.borrow().is_empty());
+
+        let registry = test_registry_with_static_command();
+        let static_commands = registry.command_entries().to_vec();
+        windows.set_plugin_snapshot(registry, static_commands);
+
+        let first = windows.plugin_snapshot();
+        let second = windows.plugin_snapshot();
+        assert!(std::rc::Rc::ptr_eq(&first.registry, &second.registry));
+        assert!(std::rc::Rc::ptr_eq(&first.commands, &second.commands));
+        assert_eq!(first.commands.len(), 1);
+        assert_eq!(first.commands[0].command_id, "open-agents");
+
+        let mut updated = (*first.commands).clone();
+        for (command_id, title) in [
+            ("launch-claude", "Launch Claude Code"),
+            ("launch-codex", "Launch Codex"),
+            ("launch-antigravity", "Launch Antigravity"),
+        ] {
+            updated.push(corvid_extension_host::CommandEntryState {
+                plugin_id: "corvid.ai-agents".to_owned(),
+                plugin_name: "AI Agents".to_owned(),
+                command_id: command_id.to_owned(),
+                title: title.to_owned(),
+                action_id: command_id.to_owned(),
+            });
+        }
+        windows.update_plugin_commands(updated);
+
+        let after_update = windows.plugin_snapshot();
+        assert!(std::rc::Rc::ptr_eq(&first.registry, &after_update.registry));
+        let ids: Vec<&str> = after_update
+            .commands
+            .iter()
+            .map(|entry| entry.command_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "open-agents",
+                "launch-claude",
+                "launch-codex",
+                "launch-antigravity",
+            ]
+        );
+    }
+
+    #[test]
+    fn reset_plugin_commands_to_static_clears_dynamic_commands() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let windows = DesktopWindows::new(state_dir.path().to_path_buf()).unwrap();
+
+        let registry = test_registry_with_static_command();
+        let static_commands = registry.command_entries().to_vec();
+        windows.set_plugin_snapshot(registry, static_commands);
+
+        let mut with_dynamic = (*windows.plugin_snapshot().commands).clone();
+        with_dynamic.push(corvid_extension_host::CommandEntryState {
+            plugin_id: "corvid.ai-agents".to_owned(),
+            plugin_name: "AI Agents".to_owned(),
+            command_id: "launch-claude".to_owned(),
+            title: "Launch Claude Code".to_owned(),
+            action_id: "launch-claude".to_owned(),
+        });
+        windows.update_plugin_commands(with_dynamic);
+        assert_eq!(windows.plugin_snapshot().commands.len(), 2);
+
+        windows.reset_plugin_commands_to_static();
+        let after_reset = windows.plugin_snapshot();
+        let ids: Vec<&str> = after_reset
+            .commands
+            .iter()
+            .map(|entry| entry.command_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["open-agents"]);
     }
 }

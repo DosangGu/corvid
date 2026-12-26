@@ -227,7 +227,8 @@ impl PluginsView {
 
         let open_actions: HashMap<String, (String, String)> = self
             .windows
-            .current_extensions()
+            .plugin_snapshot()
+            .registry
             .settings_entries()
             .iter()
             .map(|e| {
