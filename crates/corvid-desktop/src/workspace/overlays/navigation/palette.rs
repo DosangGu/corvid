@@ -51,23 +51,24 @@ impl WorkspaceView {
             && self.session.as_ref().is_some_and(|s| {
                 s.ui().connected && !s.ui().direct_mode && s.ui().create_view_launch_supported
             });
-        for entry in &self.plugin_commands {
-            let local_supported = self
-                .extensions
+        let plugins = self.windows.plugin_snapshot();
+        for entry in plugins.commands.iter() {
+            let local_supported = plugins
+                .registry
                 .plugins()
                 .iter()
                 .find(|plugin| plugin.manifest.id == entry.plugin_id)
                 .is_some_and(|plugin| plugin.manifest.supports_scope(PluginScope::Local));
             if !local_supported
-                || self
-                    .extensions
+                || plugins
+                    .registry
                     .authorize_action(&entry.plugin_id, ActionOrigin::Command)
                     .is_err()
             {
                 continue;
             }
-            let needs_launch_pane = self
-                .extensions
+            let needs_launch_pane = plugins
+                .registry
                 .has_permission(&entry.plugin_id, PluginPermission::ActionLaunchPane);
             if needs_launch_pane && !can_launch_pane {
                 continue;

@@ -1,26 +1,6 @@
 use super::*;
 
 impl WorkspaceView {
-    pub(crate) fn apply_plugin_registry_reload(
-        &mut self,
-        registry: corvid_extension_host::ExtensionRegistry,
-        commands: Vec<corvid_extension_host::CommandEntryState>,
-        cx: &mut Context<Self>,
-    ) {
-        self.extensions = registry;
-        self.plugin_commands = commands;
-        cx.notify();
-    }
-
-    pub(crate) fn apply_plugin_commands_update(
-        &mut self,
-        commands: Vec<corvid_extension_host::CommandEntryState>,
-        cx: &mut Context<Self>,
-    ) {
-        self.plugin_commands = commands;
-        cx.notify();
-    }
-
     pub(crate) fn invoke_plugin_action(
         &mut self,
         plugin_id: &str,
@@ -30,15 +10,16 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_overlay(window, cx);
-        if let Err(err) = self.extensions.authorize_action(plugin_id, origin) {
+        let plugins = self.windows.plugin_snapshot();
+        if let Err(err) = plugins.registry.authorize_action(plugin_id, origin) {
             self.set_error(
                 crate::error_format::sanitize_desktop_message(&err.to_string()),
                 cx,
             );
             return;
         }
-        if let Some(plugin) = self
-            .extensions
+        if let Some(plugin) = plugins
+            .registry
             .plugins()
             .iter()
             .find(|p| p.manifest.id == plugin_id)
@@ -48,7 +29,7 @@ impl WorkspaceView {
                 .manifest
                 .kind
                 .contains(&corvid_extension_host::PluginKind::UiSurface)
-                && let Err(err) = self.extensions.authorize_surface(plugin_id)
+                && let Err(err) = plugins.registry.authorize_surface(plugin_id)
             {
                 self.set_error(
                     crate::error_format::sanitize_desktop_message(&err.to_string()),

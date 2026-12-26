@@ -297,7 +297,7 @@ impl PluginsView {
             .live_origin()
             .map(|o| o.window.window_id())
             .unwrap_or_else(|| window.window_handle().window_id());
-        let extensions = self.windows.current_extensions();
+        let extensions = self.windows.plugin_snapshot().registry;
         if let Err(error) = extensions.authorize_action(plugin_id, origin) {
             drop(window.prompt(
                 gpui::PromptLevel::Warning,
