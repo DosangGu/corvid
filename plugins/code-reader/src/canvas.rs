@@ -1,4 +1,10 @@
-use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
+use cosmic_text::{
+    Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
+};
+use tiny_skia::{
+    FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapMut, Rect, Stroke,
+    Transform,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PixelClip {
@@ -8,7 +14,44 @@ pub struct PixelClip {
     pub y1: i32,
 }
 
+#[inline]
+fn bgra_skia_color(rgb: u32, alpha: u8) -> tiny_skia::Color {
+    let r = ((rgb >> 16) & 0xff) as u8;
+    let g = ((rgb >> 8) & 0xff) as u8;
+    let b = (rgb & 0xff) as u8;
+    // tiny-skia assumes RGBA byte order; swapping R and B writes premultiplied BGRA8 directly.
+    tiny_skia::Color::from_rgba8(b, g, r, alpha)
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let radius = r.clamp(0.0, w.min(h) * 0.5);
+    if radius <= 0.01 {
+        let rect = Rect::from_xywh(x, y, w, h)?;
+        return Some(PathBuilder::from_rect(rect));
+    }
+    // Cubic Bezier approximation of a quarter-circle arc: (4/3) * (sqrt(2) - 1).
+    let k = radius * 0.552_284_8;
+    let x1 = x + w;
+    let y1 = y + h;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + radius, y);
+    pb.line_to(x1 - radius, y);
+    pb.cubic_to(x1 - radius + k, y, x1, y + radius - k, x1, y + radius);
+    pb.line_to(x1, y1 - radius);
+    pb.cubic_to(x1, y1 - radius + k, x1 - radius + k, y1, x1 - radius, y1);
+    pb.line_to(x + radius, y1);
+    pb.cubic_to(x + radius - k, y1, x, y1 - radius + k, x, y1 - radius);
+    pb.line_to(x, y + radius);
+    pb.cubic_to(x, y + radius - k, x + radius - k, y, x + radius, y);
+    pb.close();
+    pb.finish()
+}
+
 /// Framework-neutral software canvas targeting a double-buffered BGRA8 slice.
+/// Uses `tiny-skia` for anti-aliased vector shapes directly in premultiplied BGRA8.
 pub struct OffscreenCanvas<'a> {
     buf: &'a mut [u8],
     width: i32,
@@ -41,6 +84,10 @@ impl<'a> OffscreenCanvas<'a> {
 
     pub fn height(&self) -> u32 {
         self.height.max(0) as u32
+    }
+
+    pub fn clip(&self) -> PixelClip {
+        self.clip
     }
 
     pub fn with_clip(&mut self, x: i32, y: i32, w: i32, h: i32, draw: impl FnOnce(&mut Self)) {
@@ -109,6 +156,111 @@ impl<'a> OffscreenCanvas<'a> {
             self.buf[idx + 1] = ((sg * a + u32::from(self.buf[idx + 1]) * inv) / 255) as u8;
             self.buf[idx + 2] = ((sr * a + u32::from(self.buf[idx + 2]) * inv) / 255) as u8;
             self.buf[idx + 3] = 255;
+        }
+    }
+
+    #[inline]
+    fn blend_premul_bgra(&mut self, x: i32, y: i32, b: u8, g: u8, r: u8, a: u8) {
+        if a == 0 || x < self.clip.x0 || x >= self.clip.x1 || y < self.clip.y0 || y >= self.clip.y1
+        {
+            return;
+        }
+        let idx = (y as usize)
+            .saturating_mul(self.stride)
+            .saturating_add((x as usize).saturating_mul(4));
+        if idx + 4 > self.buf.len() {
+            return;
+        }
+        if a == 255 {
+            self.buf[idx] = b;
+            self.buf[idx + 1] = g;
+            self.buf[idx + 2] = r;
+            self.buf[idx + 3] = 255;
+        } else {
+            let inv = 255 - u32::from(a);
+            self.buf[idx] =
+                (u32::from(b) + (u32::from(self.buf[idx]) * inv + 127) / 255).min(255) as u8;
+            self.buf[idx + 1] =
+                (u32::from(g) + (u32::from(self.buf[idx + 1]) * inv + 127) / 255).min(255) as u8;
+            self.buf[idx + 2] =
+                (u32::from(r) + (u32::from(self.buf[idx + 2]) * inv + 127) / 255).min(255) as u8;
+            self.buf[idx + 3] = 255;
+        }
+    }
+
+    fn is_tightly_packed(&self) -> bool {
+        self.width > 0 && self.height > 0 && self.stride == (self.width as usize).saturating_mul(4)
+    }
+
+    fn paint_path(
+        &mut self,
+        path: &Path,
+        bounds: PixelClip,
+        stroke: Option<&Stroke>,
+        rgb: u32,
+        alpha: u8,
+    ) {
+        if alpha == 0 {
+            return;
+        }
+        let cx0 = bounds.x0.max(self.clip.x0).max(0);
+        let cy0 = bounds.y0.max(self.clip.y0).max(0);
+        let cx1 = bounds.x1.min(self.clip.x1).min(self.width);
+        let cy1 = bounds.y1.min(self.clip.y1).min(self.height);
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return;
+        }
+
+        let mut paint = Paint::default();
+        paint.set_color(bgra_skia_color(rgb, alpha));
+        paint.anti_alias = true;
+
+        let fully_inside_clip = bounds.x0 >= self.clip.x0
+            && bounds.y0 >= self.clip.y0
+            && bounds.x1 <= self.clip.x1
+            && bounds.y1 <= self.clip.y1;
+
+        if self.is_tightly_packed()
+            && fully_inside_clip
+            && let Some(mut pixmap) =
+                PixmapMut::from_bytes(self.buf, self.width as u32, self.height as u32)
+        {
+            if let Some(stroke) = stroke {
+                pixmap.stroke_path(path, &paint, stroke, Transform::identity(), None);
+            } else {
+                pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            return;
+        }
+
+        let cw = (cx1 - cx0) as u32;
+        let ch = (cy1 - cy0) as u32;
+        let Some(mut scratch) = Pixmap::new(cw, ch) else {
+            return;
+        };
+        let transform = Transform::from_translate(-(cx0 as f32), -(cy0 as f32));
+        if let Some(stroke) = stroke {
+            scratch.stroke_path(path, &paint, stroke, transform, None);
+        } else {
+            scratch.fill_path(path, &paint, FillRule::Winding, transform, None);
+        }
+        let data = scratch.data();
+        for sy in 0..ch as usize {
+            let row = sy * cw as usize * 4;
+            for sx in 0..cw as usize {
+                let i = row + sx * 4;
+                let a = data[i + 3];
+                if a != 0 {
+                    self.blend_premul_bgra(
+                        cx0 + sx as i32,
+                        cy0 + sy as i32,
+                        data[i],
+                        data[i + 1],
+                        data[i + 2],
+                        a,
+                    );
+                }
+            }
         }
     }
 
@@ -181,26 +333,127 @@ impl<'a> OffscreenCanvas<'a> {
         rgb: u32,
         alpha: u8,
     ) {
-        if r <= 0 || w < r * 2 || h < r * 2 {
+        if alpha == 0 || w <= 0 || h <= 0 {
+            return;
+        }
+        if r <= 0 {
             self.fill_rect(x, y, w, h, rgb, alpha);
             return;
         }
-        self.fill_rect(x + r, y, w - r * 2, h, rgb, alpha);
-        self.fill_rect(x, y + r, r, h - r * 2, rgb, alpha);
-        self.fill_rect(x + w - r, y + r, r, h - r * 2, rgb, alpha);
-        let r2 = r * r;
-        for dy in 0..r {
-            for dx in 0..r {
-                let cx = r - 1 - dx;
-                let cy = r - 1 - dy;
-                if cx * cx + cy * cy <= r2 {
-                    self.blend_pixel(x + dx, y + dy, rgb, alpha);
-                    self.blend_pixel(x + w - 1 - dx, y + dy, rgb, alpha);
-                    self.blend_pixel(x + dx, y + h - 1 - dy, rgb, alpha);
-                    self.blend_pixel(x + w - 1 - dx, y + h - 1 - dy, rgb, alpha);
-                }
-            }
+        let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, r as f32) else {
+            return;
+        };
+        let bounds = PixelClip {
+            x0: x.saturating_sub(1),
+            y0: y.saturating_sub(1),
+            x1: x.saturating_add(w).saturating_add(1),
+            y1: y.saturating_add(h).saturating_add(1),
+        };
+        self.paint_path(&path, bounds, None, rgb, alpha);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_rounded_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: f32,
+        stroke_width: f32,
+        rgb: u32,
+        alpha: u8,
+    ) {
+        if alpha == 0 || w <= 0 || h <= 0 || stroke_width <= 0.0 {
+            return;
         }
+        let inset = stroke_width * 0.5;
+        let sw = (w as f32 - stroke_width).max(0.0);
+        let sh = (h as f32 - stroke_width).max(0.0);
+        if sw <= 0.0 || sh <= 0.0 {
+            self.fill_rounded_rect(x, y, w, h, r.round() as i32, rgb, alpha);
+            return;
+        }
+        let Some(path) = rounded_rect_path(
+            x as f32 + inset,
+            y as f32 + inset,
+            sw,
+            sh,
+            (r - inset).max(0.0),
+        ) else {
+            return;
+        };
+        let stroke = Stroke {
+            width: stroke_width,
+            ..Stroke::default()
+        };
+        let pad = stroke_width.ceil() as i32 + 1;
+        let bounds = PixelClip {
+            x0: x.saturating_sub(pad),
+            y0: y.saturating_sub(pad),
+            x1: x.saturating_add(w).saturating_add(pad),
+            y1: y.saturating_add(h).saturating_add(pad),
+        };
+        self.paint_path(&path, bounds, Some(&stroke), rgb, alpha);
+    }
+
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, rgb: u32, alpha: u8) {
+        if alpha == 0 || r <= 0.0 {
+            return;
+        }
+        let Some(path) = PathBuilder::from_circle(cx, cy, r) else {
+            return;
+        };
+        let pad = r.ceil() as i32 + 2;
+        let bounds = PixelClip {
+            x0: (cx.floor() as i32).saturating_sub(pad),
+            y0: (cy.floor() as i32).saturating_sub(pad),
+            x1: (cx.ceil() as i32).saturating_add(pad),
+            y1: (cy.ceil() as i32).saturating_add(pad),
+        };
+        self.paint_path(&path, bounds, None, rgb, alpha);
+    }
+
+    pub fn stroke_polyline(
+        &mut self,
+        points: &[(f32, f32)],
+        stroke_width: f32,
+        rgb: u32,
+        alpha: u8,
+    ) {
+        if alpha == 0 || points.len() < 2 || stroke_width <= 0.0 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(points[0].0, points[0].1);
+        let mut min_x = points[0].0;
+        let mut min_y = points[0].1;
+        let mut max_x = points[0].0;
+        let mut max_y = points[0].1;
+        for &(px, py) in &points[1..] {
+            pb.line_to(px, py);
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+        let Some(path) = pb.finish() else {
+            return;
+        };
+        let stroke = Stroke {
+            width: stroke_width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        let pad = stroke_width.ceil() as i32 + 2;
+        let bounds = PixelClip {
+            x0: (min_x.floor() as i32).saturating_sub(pad),
+            y0: (min_y.floor() as i32).saturating_sub(pad),
+            x1: (max_x.ceil() as i32).saturating_add(pad),
+            y1: (max_y.ceil() as i32).saturating_add(pad),
+        };
+        self.paint_path(&path, bounds, Some(&stroke), rgb, alpha);
     }
 
     pub fn draw_hline(&mut self, x: i32, y: i32, w: i32, rgb: u32, alpha: u8) {
@@ -258,6 +511,32 @@ impl TextRenderer {
         rgb: u32,
         monospace: bool,
     ) -> i32 {
+        self.draw_text_weight(
+            canvas,
+            x,
+            y,
+            text,
+            font_size_px,
+            line_height_px,
+            rgb,
+            monospace,
+            Weight::NORMAL,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_weight(
+        &mut self,
+        canvas: &mut OffscreenCanvas<'_>,
+        x: i32,
+        y: i32,
+        text: &str,
+        font_size_px: f32,
+        line_height_px: f32,
+        rgb: u32,
+        monospace: bool,
+        weight: Weight,
+    ) -> i32 {
         if text.is_empty() {
             return 0;
         }
@@ -275,7 +554,7 @@ impl TextRenderer {
         } else {
             Family::SansSerif
         };
-        let attrs = Attrs::new().family(family);
+        let attrs = Attrs::new().family(family).weight(weight);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
@@ -300,7 +579,98 @@ impl TextRenderer {
         max_w.ceil() as i32
     }
 
+    /// Draws word-wrapped text bounded by `(max_w, max_h)` and returns the rendered height in pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_wrapped(
+        &mut self,
+        canvas: &mut OffscreenCanvas<'_>,
+        x: i32,
+        y: i32,
+        max_w: f32,
+        max_h: f32,
+        text: &str,
+        font_size_px: f32,
+        line_height_px: f32,
+        rgb: u32,
+        monospace: bool,
+        weight: Weight,
+    ) -> i32 {
+        if text.is_empty() || max_w <= 4.0 || max_h <= 4.0 {
+            return 0;
+        }
+        let lh = line_height_px.max(font_size_px + 2.0);
+        if !self.has_fonts {
+            let mut cy = y;
+            let cols = (max_w / 6.0).floor().max(1.0) as usize;
+            let mut line = String::new();
+            for word in text.split_whitespace() {
+                if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > cols {
+                    if cy + lh as i32 > y + max_h as i32 {
+                        break;
+                    }
+                    draw_bitmap_fallback(canvas, x, cy, &line, rgb);
+                    cy += lh as i32;
+                    line.clear();
+                }
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(word);
+            }
+            if !line.is_empty() && cy < y + max_h as i32 {
+                draw_bitmap_fallback(canvas, x, cy, &line, rgb);
+                cy += lh as i32;
+            }
+            return (cy - y).max(0);
+        }
+
+        let metrics = Metrics::new(font_size_px.max(8.0), lh);
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_wrap(Wrap::Word);
+        buffer.set_size(Some(max_w), Some(max_h));
+        let family = if monospace {
+            Family::Monospace
+        } else {
+            Family::SansSerif
+        };
+        let attrs = Attrs::new().family(family).weight(weight);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let color = Color::rgb(
+            ((rgb >> 16) & 0xff) as u8,
+            ((rgb >> 8) & 0xff) as u8,
+            (rgb & 0xff) as u8,
+        );
+        let line_count = buffer.layout_runs().count();
+        let draw_h = max_h.ceil() as i32;
+        let draw_w = max_w.ceil() as i32;
+        canvas.with_clip(x, y, draw_w, draw_h, |c| {
+            buffer.draw(
+                &mut self.font_system,
+                &mut self.swash_cache,
+                color,
+                |px, py, _w, _h, col| {
+                    let c_rgb =
+                        (u32::from(col.r()) << 16) | (u32::from(col.g()) << 8) | u32::from(col.b());
+                    c.blend_pixel(x.saturating_add(px), y.saturating_add(py), c_rgb, col.a());
+                },
+            );
+        });
+        ((line_count as f32) * lh).ceil().min(max_h) as i32
+    }
+
     pub fn measure_text(&mut self, text: &str, font_size_px: f32, monospace: bool) -> i32 {
+        self.measure_text_weight(text, font_size_px, monospace, Weight::NORMAL)
+    }
+
+    pub fn measure_text_weight(
+        &mut self,
+        text: &str,
+        font_size_px: f32,
+        monospace: bool,
+        weight: Weight,
+    ) -> i32 {
         if text.is_empty() {
             return 0;
         }
@@ -315,7 +685,7 @@ impl TextRenderer {
         } else {
             Family::SansSerif
         };
-        let attrs = Attrs::new().family(family);
+        let attrs = Attrs::new().family(family).weight(weight);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer
@@ -373,33 +743,83 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offscreen_canvas_clears_and_renders_rects_and_text() {
+    fn offscreen_canvas_clears_and_renders_vector_shapes_and_text() {
         let width = 128;
-        let height = 48;
+        let height = 64;
         let stride = width * 4;
         let mut buf = vec![0u8; (stride * height) as usize];
         let mut canvas = OffscreenCanvas::new(&mut buf, width, height, stride);
         canvas.clear(0x102030);
         assert_eq!(&canvas.buf[0..4], &[0x30, 0x20, 0x10, 0xff]);
-        canvas.fill_rounded_rect(4, 4, 40, 20, 4, 0x4488cc, 255);
+
+        // Verify tiny-skia writes exact BGRA8 order without swapping R and B.
+        canvas.fill_rounded_rect(4, 4, 40, 20, 6, 0x4488cc, 255);
+        let center = ((14 * width + 24) * 4) as usize;
+        assert_eq!(&canvas.buf[center..center + 4], &[0xcc, 0x88, 0x44, 0xff]);
+
+        canvas.stroke_rounded_rect(4, 4, 40, 20, 6.0, 1.0, 0xe0e8f0, 255);
+        canvas.fill_circle(80.0, 20.0, 6.0, 0x4ade80, 255);
+        let dot = ((20 * width + 80) * 4) as usize;
+        assert_eq!(&canvas.buf[dot..dot + 4], &[0x80, 0xde, 0x4a, 0xff]);
+
+        canvas.stroke_polyline(
+            &[(96.0, 10.0), (104.0, 18.0), (112.0, 10.0)],
+            1.5,
+            0xffffff,
+            255,
+        );
+
         let mut text = TextRenderer::new();
-        let adv = text.draw_text(
+        let adv = text.draw_text_weight(
             &mut canvas,
             10,
-            8,
+            34,
             "src/main.rs:10",
             13.0,
             18.0,
             0xffffff,
             true,
+            Weight::SEMIBOLD,
         );
         assert!(adv > 0);
+        let wrapped_h = text.draw_text_wrapped(
+            &mut canvas,
+            10,
+            48,
+            60.0,
+            16.0,
+            "hello world wrapped line",
+            11.0,
+            14.0,
+            0xaaaaaa,
+            false,
+            Weight::NORMAL,
+        );
+        assert!(wrapped_h > 0);
+
         let non_bg = buf
             .as_chunks::<4>()
             .0
             .iter()
             .filter(|px| **px != [0x30, 0x20, 0x10, 0xff])
             .count();
-        assert!(non_bg > 50);
+        assert!(non_bg > 200);
+    }
+
+    #[test]
+    fn clipped_vector_draw_respects_clip_bounds() {
+        let width = 64;
+        let height = 40;
+        let stride = width * 4;
+        let mut buf = vec![0u8; (stride * height) as usize];
+        let mut canvas = OffscreenCanvas::new(&mut buf, width, height, stride);
+        canvas.clear(0x000000);
+        canvas.with_clip(10, 10, 16, 16, |c| {
+            c.fill_rounded_rect(0, 0, 40, 40, 8, 0xff0000, 255);
+        });
+        let outside = ((5 * width + 5) * 4) as usize;
+        assert_eq!(&buf[outside..outside + 4], &[0x00, 0x00, 0x00, 0xff]);
+        let inside = ((18 * width + 18) * 4) as usize;
+        assert_eq!(&buf[inside..inside + 4], &[0x00, 0x00, 0xff, 0xff]);
     }
 }

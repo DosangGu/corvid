@@ -3,31 +3,21 @@ use corvid_plugin_sdk::{
     PanePointerKind, PaneThemePalette, PresentOptions, WorkspaceReadFileRequest,
 };
 
+use cosmic_text::Weight;
+
 use crate::canvas::{OffscreenCanvas, TextRenderer, mix_rgb};
 use crate::syntax::{GrammarPackRegistry, StyledSpan, TokenKind, token_color};
+use crate::ui::{
+    ButtonVariant, STATUS_H, UiRect, compute_viewer_shell, draw_badge_pill, draw_button,
+    draw_scrollbar,
+};
 
 pub const READ_PAGE_BYTES: u32 = 128 * 1024;
-const HEADER_HEIGHT_PX: i32 = 40;
-const STATUS_BAR_HEIGHT_PX: i32 = 24;
+const HEADER_HEIGHT_PX: i32 = 42;
+const STATUS_BAR_HEIGHT_PX: i32 = STATUS_H;
 const LINE_HEIGHT_PX: i32 = 20;
 const FONT_SIZE_PX: f32 = 13.0;
-const UI_FONT_SIZE_PX: f32 = 12.0;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ButtonRect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-
-impl ButtonRect {
-    fn contains(self, px: f32, py: f32) -> bool {
-        let x = px as i32;
-        let y = py as i32;
-        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
-    }
-}
+const UI_FONT_SIZE_PX: f32 = 11.5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewerContent {
@@ -54,9 +44,9 @@ pub enum ViewerAction {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct HeaderButtons {
-    load_more: Option<ButtonRect>,
-    copy_path: ButtonRect,
-    reload: ButtonRect,
+    load_more: Option<UiRect>,
+    copy_path: UiRect,
+    reload: UiRect,
 }
 
 pub struct FileViewerModel {
@@ -523,8 +513,8 @@ impl FileViewerModel {
         text_renderer: &mut TextRenderer,
         grammars: &GrammarPackRegistry,
     ) -> PresentOptions {
+        let shell = compute_viewer_shell(self.width_px, self.height_px);
         let w = self.width_px as i32;
-        let h = self.height_px as i32;
         let bg = self.theme.background_rgb;
         let surface = self.theme.surface_rgb;
         let fg = self.theme.foreground_rgb;
@@ -537,8 +527,9 @@ impl FileViewerModel {
         canvas.clear(bg);
 
         // Header bar
-        canvas.fill_rect(0, 0, w, HEADER_HEIGHT_PX, surface, 255);
-        canvas.draw_hline(0, HEADER_HEIGHT_PX - 1, w, border, 255);
+        let header = shell.header;
+        canvas.fill_rect(header.x, header.y, header.w, header.h, surface, 255);
+        canvas.draw_hline(header.x, header.y + header.h - 1, header.w, border, 255);
 
         self.ensure_highlights(grammars);
         let path_label = self
@@ -552,42 +543,34 @@ impl FileViewerModel {
             .map(|s| grammars.badge_for_path(&s.path))
             .unwrap_or_else(|| "plain".to_owned());
 
-        let mut right_x = w - 10;
-        let reload_w = 58;
-        let reload_rect = ButtonRect {
-            x: right_x - reload_w,
-            y: 8,
-            w: reload_w,
-            h: 24,
-        };
+        // Leave breathing room on the far right for Desktop's floating pane close button (`×`).
+        let mut right_x = header.x + header.w - 34;
+        let btn_y = header.y + 8;
+        let btn_h = 26;
+
+        let reload_w = 60;
+        let reload_rect = UiRect::new(right_x - reload_w, btn_y, reload_w, btn_h);
         draw_button(
             &mut canvas,
             text_renderer,
             reload_rect,
             "Reload",
-            surface,
-            border,
-            fg,
-            accent,
+            11.0,
+            ButtonVariant::Secondary,
+            &self.theme,
         );
         right_x = reload_rect.x - 6;
 
         let copy_w = 78;
-        let copy_rect = ButtonRect {
-            x: right_x - copy_w,
-            y: 8,
-            w: copy_w,
-            h: 24,
-        };
+        let copy_rect = UiRect::new(right_x - copy_w, btn_y, copy_w, btn_h);
         draw_button(
             &mut canvas,
             text_renderer,
             copy_rect,
             "Copy Path",
-            surface,
-            border,
-            fg,
-            accent,
+            11.0,
+            ButtonVariant::Secondary,
+            &self.theme,
         );
         right_x = copy_rect.x - 6;
 
@@ -599,21 +582,15 @@ impl FileViewerModel {
             }
         ) {
             let lm_w = 82;
-            let rect = ButtonRect {
-                x: right_x - lm_w,
-                y: 8,
-                w: lm_w,
-                h: 24,
-            };
+            let rect = UiRect::new(right_x - lm_w, btn_y, lm_w, btn_h);
             draw_button(
                 &mut canvas,
                 text_renderer,
                 rect,
                 "Load More",
-                surface,
-                accent,
-                accent,
-                accent,
+                11.0,
+                ButtonVariant::Primary,
+                &self.theme,
             );
             right_x = rect.x - 6;
             Some(rect)
@@ -626,93 +603,104 @@ impl FileViewerModel {
             reload: reload_rect,
         };
 
-        let badge_w = text_renderer.measure_text(&syntax_badge, 11.0, true) + 14;
-        let badge_x = right_x - badge_w;
-        let title_right = if badge_x > 140 {
-            canvas.fill_rounded_rect(
-                badge_x,
-                10,
-                badge_w,
-                20,
-                4,
-                mix_rgb(surface, accent, 45),
-                255,
-            );
-            text_renderer.draw_text(
+        let est_badge_w =
+            text_renderer.measure_text_weight(&syntax_badge, 11.0, true, Weight::MEDIUM) + 20;
+        let title_right = if right_x - est_badge_w > 136 {
+            let badge_x = right_x - est_badge_w;
+            let badge_fill = mix_rgb(surface, accent, 38);
+            let badge_border = mix_rgb(border, accent, 120);
+            draw_badge_pill(
                 &mut canvas,
-                badge_x + 7,
-                11,
+                text_renderer,
+                badge_x,
+                header.y + 10,
+                22,
                 &syntax_badge,
-                11.0,
-                18.0,
+                None,
                 accent,
+                badge_fill,
+                Some(badge_border),
                 true,
             );
-            badge_x
+            badge_x - 8
         } else {
-            right_x
+            right_x - 6
         };
 
-        let title_clip_w = (title_right - 18).max(0);
+        let title_clip_w = (title_right - 14).max(0);
         if title_clip_w > 16 {
-            canvas.with_clip(12, 0, title_clip_w, HEADER_HEIGHT_PX, |c| {
-                text_renderer.draw_text(c, 12, 10, path_label, FONT_SIZE_PX, 20.0, fg, true);
+            canvas.with_clip(14, header.y, title_clip_w, header.h, |c| {
+                text_renderer.draw_text_weight(
+                    c,
+                    14,
+                    header.y + 11,
+                    path_label,
+                    FONT_SIZE_PX,
+                    20.0,
+                    fg,
+                    true,
+                    Weight::MEDIUM,
+                );
             });
         }
 
         // Body
-        let body_y = HEADER_HEIGHT_PX;
-        let body_h = (h - HEADER_HEIGHT_PX - STATUS_BAR_HEIGHT_PX).max(0);
+        let body = shell.body;
+        let body_y = body.y;
+        let body_h = body.h;
         match &self.content {
             ViewerContent::Empty => {
-                text_renderer.draw_text(
+                draw_state_card(
                     &mut canvas,
-                    24,
-                    body_y + 24,
-                    "Click a remote OSC 8 file:// link or open a file from a workspace.",
-                    FONT_SIZE_PX,
-                    20.0,
+                    text_renderer,
+                    shell.empty_card,
+                    "File Viewer",
+                    "Click a remote OSC 8 file:// link or open a file from a workspace to preview it here.",
+                    fg,
                     muted,
-                    false,
+                    surface,
+                    border,
                 );
             }
             ViewerContent::Binary { total_bytes } => {
-                let msg = format!("Binary file ({total_bytes} bytes) — preview disabled.");
-                text_renderer.draw_text(
+                let msg = format!("Binary file ({total_bytes} bytes) — text preview is disabled.");
+                draw_state_card(
                     &mut canvas,
-                    24,
-                    body_y + 24,
+                    text_renderer,
+                    shell.empty_card,
+                    "Binary File",
                     &msg,
-                    FONT_SIZE_PX,
-                    20.0,
+                    fg,
                     muted,
-                    false,
+                    surface,
+                    border,
                 );
             }
             ViewerContent::Error(err) => {
-                let msg = format!("Unable to read file: {err}");
                 let err_color = if dark { 0xf87171 } else { 0xb91c1c };
-                text_renderer.draw_text(
+                let msg = format!("Unable to read file: {err}");
+                draw_state_card(
                     &mut canvas,
-                    24,
-                    body_y + 24,
+                    text_renderer,
+                    shell.empty_card,
+                    "Read Error",
                     &msg,
-                    FONT_SIZE_PX,
-                    20.0,
                     err_color,
-                    false,
+                    muted,
+                    surface,
+                    mix_rgb(border, err_color, 90),
                 );
             }
             ViewerContent::Text { lines, .. } => {
                 let digits = lines.len().max(1).to_string().len().max(3);
                 self.gutter_width_px = (digits as i32 * 9 + 20).clamp(48, 96);
-                let gutter_bg = mix_rgb(bg, surface, 120);
+                let gutter_bg = mix_rgb(bg, surface, 100);
                 canvas.fill_rect(0, body_y, self.gutter_width_px, body_h, gutter_bg, 255);
                 canvas.draw_vline(self.gutter_width_px - 1, body_y, body_h, border, 255);
 
                 let visible = self.visible_rows();
-                let anchor_bg = mix_rgb(bg, accent, 48);
-                let match_bg = mix_rgb(bg, 0xeab308, 64);
+                let anchor_bg = mix_rgb(bg, accent, 44);
+                let match_bg = mix_rgb(bg, 0xeab308, 60);
 
                 for row_offset in 0..visible {
                     let idx = self.scroll_line + row_offset;
@@ -763,7 +751,7 @@ impl FileViewerModel {
                             &fallback
                         }
                     };
-                    let code_x = self.gutter_width_px + 10;
+                    let code_x = self.gutter_width_px + 12;
                     canvas.with_clip(code_x, y, (w - code_x - 10).max(0), LINE_HEIGHT_PX, |c| {
                         let mut cx = code_x;
                         for span in spans {
@@ -804,21 +792,23 @@ impl FileViewerModel {
                     });
                 }
 
-                // Scrollbar
-                if lines.len() > visible && body_h > 12 {
-                    let bar_h = ((body_h as usize * visible) / lines.len()).max(20) as i32;
-                    let max_scroll = lines.len().saturating_sub(visible).max(1);
-                    let bar_y =
-                        body_y + ((body_h - bar_h) * self.scroll_line as i32) / max_scroll as i32;
-                    canvas.fill_rounded_rect(w - 7, bar_y, 5, bar_h, 2, muted, 150);
-                }
+                draw_scrollbar(
+                    &mut canvas,
+                    w - 2,
+                    body_y + 4,
+                    (body_h - 8).max(0),
+                    lines.len(),
+                    visible,
+                    self.scroll_line,
+                    muted,
+                );
             }
         }
 
         // Status bar
-        let status_y = h - STATUS_BAR_HEIGHT_PX;
-        canvas.fill_rect(0, status_y, w, STATUS_BAR_HEIGHT_PX, surface, 255);
-        canvas.draw_hline(0, status_y, w, border, 255);
+        let status = shell.status_bar;
+        canvas.fill_rect(status.x, status.y, status.w, status.h, surface, 255);
+        canvas.draw_hline(status.x, status.y, status.w, border, 255);
         let status_text = if self.search_active {
             format!(
                 "/{}  ({} matches)",
@@ -833,16 +823,18 @@ impl FileViewerModel {
                 self.status_summary()
             )
         };
-        text_renderer.draw_text(
-            &mut canvas,
-            10,
-            status_y + 3,
-            &status_text,
-            UI_FONT_SIZE_PX,
-            18.0,
-            muted,
-            false,
-        );
+        canvas.with_clip(12, status.y, (status.w - 24).max(0), status.h, |c| {
+            text_renderer.draw_text(
+                c,
+                12,
+                status.y + 4,
+                &status_text,
+                UI_FONT_SIZE_PX,
+                17.0,
+                muted,
+                false,
+            );
+        });
 
         PresentOptions {
             dirty_rects: Vec::new(),
@@ -854,27 +846,45 @@ impl FileViewerModel {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_button(
+fn draw_state_card(
     canvas: &mut OffscreenCanvas<'_>,
-    text_renderer: &mut TextRenderer,
-    rect: ButtonRect,
-    label: &str,
+    text: &mut TextRenderer,
+    rect: UiRect,
+    title: &str,
+    message: &str,
+    title_rgb: u32,
+    body_rgb: u32,
     surface: u32,
     border: u32,
-    fg: u32,
-    _accent: u32,
 ) {
-    canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4, surface, 255);
-    canvas.stroke_rect(rect.x, rect.y, rect.w, rect.h, border, 255);
-    let tw = text_renderer.measure_text(label, 11.0, false);
-    text_renderer.draw_text(
+    if rect.w < 40 || rect.h < 40 {
+        return;
+    }
+    canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 10, surface, 255);
+    canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 10.0, 1.0, border, 255);
+    let inner = rect.inset(20);
+    text.draw_text_weight(
         canvas,
-        rect.x + ((rect.w - tw) / 2).max(4),
-        rect.y + 4,
-        label,
-        11.0,
-        16.0,
-        fg,
+        inner.x,
+        inner.y,
+        title,
+        15.0,
+        20.0,
+        title_rgb,
         false,
+        Weight::SEMIBOLD,
+    );
+    text.draw_text_wrapped(
+        canvas,
+        inner.x,
+        inner.y + 28,
+        inner.w as f32,
+        (inner.h - 28).max(16) as f32,
+        message,
+        12.5,
+        18.0,
+        body_rgb,
+        false,
+        Weight::NORMAL,
     );
 }

@@ -1346,7 +1346,9 @@ dependencies = [
  "serde",
  "serde_json",
  "streaming-iterator",
+ "taffy",
  "tempfile",
+ "tiny-skia",
  "tree-sitter",
  "uuid",
 ]

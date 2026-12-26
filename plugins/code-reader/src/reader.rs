@@ -15,17 +15,21 @@ use corvid_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use cosmic_text::Weight;
+
 use crate::canvas::{OffscreenCanvas, TextRenderer, mix_rgb};
 use crate::markdown::{MarkdownBlock, parse_safe_markdown};
 use crate::prompts::{PRESET_PROMPTS, build_guided_reading_prompt};
 use crate::syntax::{GrammarPackRegistry, token_color};
+use crate::ui::{
+    ButtonVariant, ReaderShellLayout, UiRect, compute_reader_shell, compute_starter_card,
+    draw_badge_pill, draw_button, draw_checkmark, draw_chevron_left, draw_chevron_right,
+    draw_scrollbar, draw_segmented_pill,
+};
 use crate::viewer::{FileViewerModel, ViewerContent};
 
 pub const CODE_READER_VIEW_KIND: &str = "code_reader";
 const AI_AGENTS_SERVICE_ID: &str = "ai.agents.v1";
-const TOP_BAR_H: i32 = 42;
-const BANNER_H: i32 = 28;
-const STATUS_H: i32 = 24;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,44 +69,28 @@ pub struct HistoryEntry {
     pub step_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-
-impl Rect {
-    fn contains(self, px: f32, py: f32) -> bool {
-        let x = px as i32;
-        let y = py as i32;
-        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 struct HitMap {
-    tab_starter: Rect,
-    tab_walkthrough: Rect,
-    tab_diff: Rect,
-    tab_questions: Rect,
-    follow_toggle: Rect,
-    banner_follow: Option<Rect>,
-    history_back: Rect,
-    history_fwd: Rect,
-    focus_agent: Rect,
-    scope_files: Rect,
-    scope_topic: Rect,
-    scope_diff: Rect,
-    scope_pr: Rect,
-    pr_rows: Vec<(Rect, u64)>,
-    launch_agent: Rect,
-    copy_prompt: Rect,
-    submit_question: Rect,
-    presets: Vec<(Rect, usize)>,
-    steps: Vec<(Rect, String)>,
-    jump_chips: Vec<(Rect, String, u32, Option<u32>)>,
+    tab_starter: UiRect,
+    tab_walkthrough: UiRect,
+    tab_diff: UiRect,
+    tab_questions: UiRect,
+    follow_toggle: UiRect,
+    banner_follow: Option<UiRect>,
+    history_back: UiRect,
+    history_fwd: UiRect,
+    focus_agent: UiRect,
+    scope_files: UiRect,
+    scope_topic: UiRect,
+    scope_diff: UiRect,
+    scope_pr: UiRect,
+    pr_rows: Vec<(UiRect, u64)>,
+    launch_agent: UiRect,
+    copy_prompt: UiRect,
+    submit_question: UiRect,
+    presets: Vec<(UiRect, usize)>,
+    steps: Vec<(UiRect, String)>,
+    jump_chips: Vec<(UiRect, String, u32, Option<u32>)>,
 }
 
 pub enum ReaderAction {
@@ -154,6 +142,7 @@ pub struct CodeReaderModel {
     pub height_px: u32,
     pub scale_factor: f32,
     hits: HitMap,
+    last_ime_rect: Option<PanePixelRect>,
 }
 
 impl CodeReaderModel {
@@ -198,6 +187,7 @@ impl CodeReaderModel {
             height_px,
             scale_factor: scale_factor.max(1.0),
             hits: HitMap::default(),
+            last_ime_rect: None,
         }
     }
 
@@ -976,20 +966,46 @@ impl CodeReaderModel {
 
     pub fn ime_cursor_rect(&self) -> Option<PanePixelRect> {
         if self.mode == ReaderMode::Starter {
+            if let Some(rect) = self.last_ime_rect {
+                return Some(rect);
+            }
+            let shell = compute_reader_shell(
+                self.width_px,
+                self.height_px,
+                self.pending_spotlight.is_some(),
+                false,
+                false,
+            );
+            let card = compute_starter_card(
+                shell.body,
+                self.starter_scope == StarterScopeKind::PullRequest,
+            );
             return Some(PanePixelRect {
-                x: 28,
-                y: (TOP_BAR_H + 120) as u32,
-                width: 2,
-                height: 20,
-            });
-        }
-        if self.question_composer_open {
-            return Some(PanePixelRect {
-                x: 28,
-                y: self.height_px.saturating_sub(STATUS_H as u32 + 44),
+                x: (card.prompt_box.x + 12).max(0) as u32,
+                y: (card.prompt_box.y + 12).max(0) as u32,
                 width: 2,
                 height: 18,
             });
+        }
+        if self.question_composer_open {
+            if let Some(rect) = self.last_ime_rect {
+                return Some(rect);
+            }
+            let shell = compute_reader_shell(
+                self.width_px,
+                self.height_px,
+                self.pending_spotlight.is_some(),
+                self.mode == ReaderMode::Walkthrough,
+                true,
+            );
+            if let Some(cmp) = shell.composer {
+                return Some(PanePixelRect {
+                    x: (cmp.x + 20).max(0) as u32,
+                    y: (cmp.y + 16).max(0) as u32,
+                    width: 2,
+                    height: 18,
+                });
+            }
         }
         None
     }
@@ -1001,8 +1017,13 @@ impl CodeReaderModel {
         text_renderer: &mut TextRenderer,
         grammars: &GrammarPackRegistry,
     ) -> PresentOptions {
-        let w = self.width_px as i32;
-        let h = self.height_px as i32;
+        let shell = compute_reader_shell(
+            self.width_px,
+            self.height_px,
+            self.pending_spotlight.is_some(),
+            self.mode == ReaderMode::Walkthrough,
+            self.mode == ReaderMode::Walkthrough && self.question_composer_open,
+        );
         let bg = self.theme.background_rgb;
         let surface = self.theme.surface_rgb;
         let fg = self.theme.foreground_rgb;
@@ -1013,32 +1034,29 @@ impl CodeReaderModel {
         let mut canvas = OffscreenCanvas::new(buf, self.width_px, self.height_px, stride_bytes);
         canvas.clear(bg);
         self.hits = HitMap::default();
+        self.last_ime_rect = None;
 
         // Top bar
-        canvas.fill_rect(0, 0, w, TOP_BAR_H, surface, 255);
-        canvas.draw_hline(0, TOP_BAR_H - 1, w, border, 255);
+        let top_bar = shell.top_bar;
+        canvas.fill_rect(top_bar.x, top_bar.y, top_bar.w, top_bar.h, surface, 255);
+        canvas.draw_hline(top_bar.x, top_bar.y + top_bar.h - 1, top_bar.w, border, 255);
 
-        let mut rx = w - 10;
-        let mut right_limit = w - 10;
-        let show_right = w >= 420;
-        if show_right {
-            let focus_r = Rect {
-                x: rx - 88,
-                y: 8,
-                w: 88,
-                h: 26,
-            };
-            canvas.fill_rounded_rect(focus_r.x, focus_r.y, focus_r.w, focus_r.h, 4, surface, 255);
-            canvas.stroke_rect(focus_r.x, focus_r.y, focus_r.w, focus_r.h, border, 255);
-            text_renderer.draw_text(
+        // Leave breathing room on the far right for Desktop's floating pane close button (`×`).
+        let mut rx = top_bar.x + top_bar.w - 34;
+        let btn_y = top_bar.y + 8;
+        let btn_h = 28;
+        let mut right_limit = top_bar.x + top_bar.w - 12;
+
+        if top_bar.w >= 460 {
+            let focus_r = UiRect::new(rx - 58, btn_y, 58, btn_h);
+            draw_button(
                 &mut canvas,
-                focus_r.x + 8,
-                focus_r.y + 5,
-                "Focus Agent",
-                11.0,
-                16.0,
-                fg,
-                false,
+                text_renderer,
+                focus_r,
+                "Agent",
+                11.5,
+                ButtonVariant::Ghost,
+                &self.theme,
             );
             self.hits.focus_agent = focus_r;
             rx = focus_r.x - 6;
@@ -1048,178 +1066,170 @@ impl CodeReaderModel {
             } else {
                 "Detour"
             };
-            let follow_r = Rect {
-                x: rx - 62,
-                y: 8,
-                w: 62,
-                h: 26,
-            };
-            let f_fill = if self.following_agent {
-                mix_rgb(surface, accent, 55)
+            let dot_col = if self.following_agent {
+                0x4ade80
             } else {
-                surface
+                muted
             };
-            canvas.fill_rounded_rect(
-                follow_r.x, follow_r.y, follow_r.w, follow_r.h, 4, f_fill, 255,
-            );
-            canvas.stroke_rect(
+            let follow_bg = if self.following_agent {
+                mix_rgb(surface, accent, 38)
+            } else {
+                mix_rgb(surface, bg, 60)
+            };
+            let follow_border = if self.following_agent {
+                mix_rgb(border, accent, 120)
+            } else {
+                border
+            };
+            let follow_w =
+                text_renderer.measure_text_weight(follow_label, 11.0, false, Weight::MEDIUM) + 28;
+            let follow_r = UiRect::new(rx - follow_w, btn_y + 2, follow_w, 24);
+            draw_badge_pill(
+                &mut canvas,
+                text_renderer,
                 follow_r.x,
                 follow_r.y,
-                follow_r.w,
                 follow_r.h,
-                if self.following_agent { accent } else { border },
-                255,
-            );
-            text_renderer.draw_text(
-                &mut canvas,
-                follow_r.x + 12,
-                follow_r.y + 5,
                 follow_label,
-                11.0,
-                16.0,
-                if self.following_agent { accent } else { fg },
+                Some(dot_col),
+                if self.following_agent { fg } else { muted },
+                follow_bg,
+                Some(follow_border),
                 false,
             );
             self.hits.follow_toggle = follow_r;
-            rx = follow_r.x - 6;
+            rx = follow_r.x - 8;
 
-            if w >= 520 {
-                let fwd_r = Rect {
-                    x: rx - 26,
-                    y: 8,
-                    w: 26,
-                    h: 26,
-                };
-                let back_r = Rect {
-                    x: fwd_r.x - 30,
-                    y: 8,
-                    w: 26,
-                    h: 26,
-                };
-                canvas.stroke_rect(back_r.x, back_r.y, back_r.w, back_r.h, border, 255);
-                canvas.stroke_rect(fwd_r.x, fwd_r.y, fwd_r.w, fwd_r.h, border, 255);
-                text_renderer.draw_text(
-                    &mut canvas,
-                    back_r.x + 8,
-                    back_r.y + 5,
-                    "<",
-                    12.0,
-                    16.0,
-                    fg,
-                    true,
-                );
-                text_renderer.draw_text(
-                    &mut canvas,
-                    fwd_r.x + 8,
-                    fwd_r.y + 5,
-                    ">",
-                    12.0,
-                    16.0,
-                    fg,
-                    true,
-                );
+            if top_bar.w >= 560 {
+                let fwd_r = UiRect::new(rx - 26, btn_y + 1, 26, 26);
+                let back_r = UiRect::new(fwd_r.x - 30, btn_y + 1, 26, 26);
+                let nav_bg = mix_rgb(surface, bg, 40);
+                for nav_r in [back_r, fwd_r] {
+                    canvas.fill_rounded_rect(nav_r.x, nav_r.y, nav_r.w, nav_r.h, 6, nav_bg, 255);
+                    canvas.stroke_rounded_rect(
+                        nav_r.x, nav_r.y, nav_r.w, nav_r.h, 6.0, 1.0, border, 255,
+                    );
+                }
+                let can_back = !self.history.is_empty() && self.history_idx > 0;
+                let can_fwd = self.history_idx + 1 < self.history.len();
+                draw_chevron_left(&mut canvas, back_r, if can_back { fg } else { muted });
+                draw_chevron_right(&mut canvas, fwd_r, if can_fwd { fg } else { muted });
                 self.hits.history_back = back_r;
                 self.hits.history_fwd = fwd_r;
-                right_limit = back_r.x - 8;
+                right_limit = back_r.x - 10;
             } else {
-                right_limit = follow_r.x - 8;
+                right_limit = follow_r.x - 10;
             }
         }
 
-        let mut tx = 10;
-        for (label, target_mode, slot) in [
-            ("Starter", ReaderMode::Starter, 0),
-            ("Walkthrough", ReaderMode::Walkthrough, 1),
-            ("Diff", ReaderMode::Diff, 2),
-            ("Questions", ReaderMode::Questions, 3),
-        ] {
-            let tw = text_renderer.measure_text(label, 12.0, false) + 18;
-            if tx + tw > right_limit {
-                break;
-            }
-            let rect = Rect {
-                x: tx,
-                y: 8,
-                w: tw,
-                h: 26,
-            };
-            let active = self.mode == target_mode;
-            let fill = if active {
-                mix_rgb(surface, accent, 70)
-            } else {
-                surface
-            };
-            let stroke = if active { accent } else { border };
-            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4, fill, 255);
-            canvas.stroke_rect(rect.x, rect.y, rect.w, rect.h, stroke, 255);
-            text_renderer.draw_text(
-                &mut canvas,
-                rect.x + 9,
-                rect.y + 5,
-                label,
-                12.0,
-                16.0,
-                if active { accent } else { fg },
-                false,
+        let avail_tabs_w = (right_limit - 12).max(120);
+        let tab_labels: [&str; 4] = if avail_tabs_w < 300 {
+            ["Start", "Tour", "Diff", "Ask"]
+        } else {
+            ["Starter", "Walkthrough", "Diff", "Questions"]
+        };
+        let tab_w = avail_tabs_w.min(340);
+        let tabs_rect = UiRect::new(12, top_bar.y + 7, tab_w, 30);
+        let active_tab = match self.mode {
+            ReaderMode::Starter => 0,
+            ReaderMode::Walkthrough => 1,
+            ReaderMode::Diff => 2,
+            ReaderMode::Questions => 3,
+        };
+        let tab_hits = draw_segmented_pill(
+            &mut canvas,
+            text_renderer,
+            tabs_rect,
+            &tab_labels,
+            active_tab,
+            11.5,
+            &self.theme,
+        );
+        if tab_hits.len() == 4 {
+            self.hits.tab_starter = tab_hits[0];
+            self.hits.tab_walkthrough = tab_hits[1];
+            self.hits.tab_diff = tab_hits[2];
+            self.hits.tab_questions = tab_hits[3];
+        }
+
+        if let (Some(banner), Some(spot)) = (shell.banner, &self.pending_spotlight) {
+            canvas.fill_rect(
+                banner.x,
+                banner.y,
+                banner.w,
+                banner.h,
+                mix_rgb(surface, accent, 36),
+                255,
             );
-            match slot {
-                0 => self.hits.tab_starter = rect,
-                1 => self.hits.tab_walkthrough = rect,
-                2 => self.hits.tab_diff = rect,
-                _ => self.hits.tab_questions = rect,
-            }
-            tx += tw + 6;
-        }
-
-        let mut content_y = TOP_BAR_H;
-        if let Some(spot) = &self.pending_spotlight {
-            canvas.fill_rect(0, content_y, w, BANNER_H, mix_rgb(surface, accent, 42), 255);
+            canvas.draw_hline(
+                banner.x,
+                banner.y + banner.h - 1,
+                banner.w,
+                mix_rgb(border, accent, 90),
+                255,
+            );
+            canvas.fill_circle(
+                banner.x as f32 + 16.0,
+                banner.y as f32 + banner.h as f32 * 0.5,
+                3.5,
+                accent,
+                255,
+            );
             let msg = format!(
-                "Agent -> {}:{}",
+                "Agent spotlight: {}:{}",
                 spot.target.relative_path, spot.target.start_line
             );
-            text_renderer.draw_text(&mut canvas, 12, content_y + 5, &msg, 12.0, 18.0, fg, true);
-            let btn = Rect {
-                x: w - 76,
-                y: content_y + 3,
-                w: 66,
-                h: 22,
-            };
-            canvas.fill_rounded_rect(btn.x, btn.y, btn.w, btn.h, 4, accent, 255);
-            text_renderer.draw_text(
+            let btn = UiRect::new(banner.x + banner.w - 78, banner.y + 4, 66, 24);
+            canvas.with_clip(
+                banner.x + 26,
+                banner.y,
+                (btn.x - (banner.x + 34)).max(0),
+                banner.h,
+                |c| {
+                    text_renderer.draw_text_weight(
+                        c,
+                        banner.x + 26,
+                        banner.y + 8,
+                        &msg,
+                        11.5,
+                        16.0,
+                        fg,
+                        true,
+                        Weight::MEDIUM,
+                    );
+                },
+            );
+            draw_button(
                 &mut canvas,
-                btn.x + 12,
-                btn.y + 3,
+                text_renderer,
+                btn,
                 "Follow",
                 11.0,
-                16.0,
-                bg,
-                false,
+                ButtonVariant::Primary,
+                &self.theme,
             );
             self.hits.banner_follow = Some(btn);
-            content_y += BANNER_H;
         }
 
-        let body_h = (h - content_y - STATUS_H).max(0);
         match self.mode {
             ReaderMode::Starter => {
-                self.render_starter(&mut canvas, text_renderer, content_y, w);
+                self.render_starter(&mut canvas, text_renderer, shell.body);
             }
             ReaderMode::Walkthrough => {
-                self.render_walkthrough(&mut canvas, text_renderer, grammars, content_y, body_h, w);
+                self.render_walkthrough(&mut canvas, text_renderer, grammars, shell);
             }
             ReaderMode::Diff => {
-                self.render_diff(&mut canvas, text_renderer, grammars, content_y, body_h, w);
+                self.render_diff(&mut canvas, text_renderer, grammars, shell.body);
             }
             ReaderMode::Questions => {
-                self.render_questions(&mut canvas, text_renderer, content_y, w);
+                self.render_questions(&mut canvas, text_renderer, shell.body);
             }
         }
 
         // Status bar
-        let sy = h - STATUS_H;
-        canvas.fill_rect(0, sy, w, STATUS_H, surface, 255);
-        canvas.draw_hline(0, sy, w, border, 255);
+        let status = shell.status_bar;
+        canvas.fill_rect(status.x, status.y, status.w, status.h, surface, 255);
+        canvas.draw_hline(status.x, status.y, status.w, border, 255);
         let status_text = if let Some(notice) = &self.notice {
             format!("{notice} · {}", self.status_summary())
         } else {
@@ -1228,8 +1238,8 @@ impl CodeReaderModel {
                 self.status_summary()
             )
         };
-        canvas.with_clip(10, sy, (w - 20).max(0), STATUS_H, |c| {
-            text_renderer.draw_text(c, 10, sy + 3, &status_text, 11.0, 18.0, muted, false);
+        canvas.with_clip(12, status.y, (status.w - 24).max(0), status.h, |c| {
+            text_renderer.draw_text(c, 12, status.y + 4, &status_text, 11.0, 17.0, muted, false);
         });
 
         PresentOptions {
@@ -1244,125 +1254,109 @@ impl CodeReaderModel {
         &mut self,
         canvas: &mut OffscreenCanvas<'_>,
         text: &mut TextRenderer,
-        top: i32,
-        w: i32,
+        body: UiRect,
     ) {
         let fg = self.theme.foreground_rgb;
         let muted = self.theme.muted_rgb;
         let surface = self.theme.surface_rgb;
+        let bg = self.theme.background_rgb;
         let accent = self.theme.accent_rgb;
         let border = self.theme.border_rgb;
 
-        text.draw_text(
+        let show_pr = self.starter_scope == StarterScopeKind::PullRequest;
+        let layout = compute_starter_card(body, show_pr);
+        let card = layout.card;
+        let card_bg = mix_rgb(bg, surface, 210);
+        let card_border = mix_rgb(border, fg, 18);
+        canvas.fill_rounded_rect(card.x, card.y, card.w, card.h, 12, card_bg, 255);
+        canvas.stroke_rounded_rect(card.x, card.y, card.w, card.h, 12.0, 1.0, card_border, 255);
+
+        text.draw_text_weight(
             canvas,
-            20,
-            top + 16,
+            layout.title.x,
+            layout.title.y,
             "Guided Code Reading",
-            16.0,
+            17.0,
             22.0,
             fg,
             false,
+            Weight::SEMIBOLD,
         );
-        canvas.with_clip(20, top + 42, (w - 40).max(0), 20, |c| {
-            text.draw_text(
-                c,
-                20,
-                top + 42,
-                "Choose scope, write an instruction, and launch your official CLI agent alongside this pane.",
-                12.0,
-                18.0,
-                muted,
-                false,
-            );
-        });
+        text.draw_text_wrapped(
+            canvas,
+            layout.subtitle.x,
+            layout.subtitle.y,
+            layout.subtitle.w as f32,
+            layout.subtitle.h as f32,
+            "Choose scope, write an instruction, and launch your official CLI agent alongside this pane.",
+            12.0,
+            17.0,
+            muted,
+            false,
+            Weight::NORMAL,
+        );
 
-        let mut sx = 20;
-        for (label, kind, slot) in [
-            ("Files", StarterScopeKind::Files, 0),
-            ("Topic", StarterScopeKind::Topic, 1),
-            ("Git Diff", StarterScopeKind::GitDiff, 2),
-            ("PR", StarterScopeKind::PullRequest, 3),
-        ] {
-            let r = Rect {
-                x: sx,
-                y: top + 72,
-                w: 82,
-                h: 28,
-            };
-            let active = self.starter_scope == kind;
-            canvas.fill_rounded_rect(
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                4,
-                if active {
-                    mix_rgb(surface, accent, 65)
-                } else {
-                    surface
-                },
-                255,
-            );
-            canvas.stroke_rect(
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                if active { accent } else { border },
-                255,
-            );
-            text.draw_text(
-                canvas,
-                r.x + 14,
-                r.y + 6,
-                label,
-                12.0,
-                16.0,
-                if active { accent } else { fg },
-                false,
-            );
-            match slot {
-                0 => self.hits.scope_files = r,
-                1 => self.hits.scope_topic = r,
-                2 => self.hits.scope_diff = r,
-                _ => self.hits.scope_pr = r,
-            }
-            sx += 90;
+        let scope_idx = match self.starter_scope {
+            StarterScopeKind::Files => 0,
+            StarterScopeKind::Topic => 1,
+            StarterScopeKind::GitDiff => 2,
+            StarterScopeKind::PullRequest => 3,
+        };
+        let scope_hits = draw_segmented_pill(
+            canvas,
+            text,
+            layout.scope_bar,
+            &["Files", "Topic", "Git Diff", "PR"],
+            scope_idx,
+            11.5,
+            &self.theme,
+        );
+        if scope_hits.len() == 4 {
+            self.hits.scope_files = scope_hits[0];
+            self.hits.scope_topic = scope_hits[1];
+            self.hits.scope_diff = scope_hits[2];
+            self.hits.scope_pr = scope_hits[3];
         }
 
-        let box_w = (w - 40).max(160);
-        let mut cursor_y = top + 114;
-        if self.starter_scope == StarterScopeKind::PullRequest {
-            let panel_h = 112;
-            canvas.fill_rounded_rect(20, cursor_y, box_w, panel_h, 6, surface, 255);
-            canvas.stroke_rect(20, cursor_y, box_w, panel_h, border, 255);
-            let mut ry = cursor_y + 8;
-            let text_w = (box_w - 20).max(0);
+        if let Some(panel) = layout.pr_panel {
+            let panel_bg = mix_rgb(bg, surface, 110);
+            canvas.fill_rounded_rect(panel.x, panel.y, panel.w, panel.h, 8, panel_bg, 255);
+            canvas.stroke_rounded_rect(panel.x, panel.y, panel.w, panel.h, 8.0, 1.0, border, 255);
+            let inner = panel.inset(10);
+            let mut ry = inner.y;
+            let content_h = (inner.h - if self.can_post_pr_comment { 0 } else { 18 }).max(16);
             if let Some(err) = &self.pr_error {
-                canvas.with_clip(30, ry, text_w, panel_h - 32, |c| {
-                    text.draw_text(c, 30, ry, err, 11.0, 16.0, muted, false);
-                });
+                let err_col = if self.theme.dark { 0xfca5a5 } else { 0xb91c1c };
+                text.draw_text_wrapped(
+                    canvas,
+                    inner.x,
+                    ry,
+                    inner.w as f32,
+                    content_h as f32,
+                    err,
+                    11.0,
+                    15.5,
+                    err_col,
+                    false,
+                    Weight::NORMAL,
+                );
             } else if self.pr_list.is_empty() {
-                canvas.with_clip(30, ry, text_w, 18, |c| {
-                    text.draw_text(
-                        c,
-                        30,
-                        ry,
-                        "No open pull requests loaded from scm.pr.v1.",
-                        11.0,
-                        16.0,
-                        muted,
-                        false,
-                    );
-                });
+                text.draw_text_wrapped(
+                    canvas,
+                    inner.x,
+                    ry,
+                    inner.w as f32,
+                    content_h as f32,
+                    "No open pull requests loaded from scm.pr.v1.",
+                    11.5,
+                    16.0,
+                    muted,
+                    false,
+                    Weight::NORMAL,
+                );
             } else {
                 for pr in self.pr_list.iter().take(3) {
-                    let row = Rect {
-                        x: 26,
-                        y: ry,
-                        w: (box_w - 12).max(40),
-                        h: 24,
-                    };
+                    let row = UiRect::new(panel.x + 6, ry, (panel.w - 12).max(40), 24);
                     let selected = self.selected_pr == Some(pr.number);
                     if selected {
                         canvas.fill_rounded_rect(
@@ -1370,34 +1364,35 @@ impl CodeReaderModel {
                             row.y,
                             row.w,
                             row.h,
-                            4,
-                            mix_rgb(surface, accent, 55),
+                            6,
+                            mix_rgb(surface, accent, 48),
                             255,
                         );
                     }
-                    let badge = format!("[{}]", ci_badge_label(pr.ci_status));
-                    let badge_col = ci_badge_color(pr.ci_status, accent, fg, muted);
+                    let dot_col = ci_badge_color(pr.ci_status, accent, fg, muted);
+                    canvas.fill_circle(row.x as f32 + 10.0, row.y as f32 + 12.0, 3.2, dot_col, 255);
                     let draft = if pr.is_draft { " (draft)" } else { "" };
-                    let label = format!("#{}{} {}", pr.number, draft, pr.title);
-                    canvas.with_clip(row.x + 6, row.y + 3, row.w - 12, 18, |c| {
-                        let bw = text.draw_text(
+                    let num_label = format!("#{}{draft}", pr.number);
+                    canvas.with_clip(row.x + 20, row.y, (row.w - 28).max(0), row.h, |c| {
+                        let nw = text.draw_text_weight(
                             c,
-                            row.x + 6,
-                            row.y + 3,
-                            &badge,
-                            11.0,
+                            row.x + 20,
+                            row.y + 4,
+                            &num_label,
+                            11.5,
                             16.0,
-                            badge_col,
+                            if selected { accent } else { muted },
                             true,
+                            Weight::MEDIUM,
                         );
                         text.draw_text(
                             c,
-                            row.x + 12 + bw,
-                            row.y + 3,
-                            &label,
-                            11.0,
+                            row.x + 26 + nw,
+                            row.y + 4,
+                            &pr.title,
+                            11.5,
                             16.0,
-                            if selected { accent } else { fg },
+                            fg,
                             false,
                         );
                     });
@@ -1406,110 +1401,121 @@ impl CodeReaderModel {
                 }
             }
             if !self.can_post_pr_comment {
-                canvas.with_clip(30, cursor_y + panel_h - 20, text_w, 16, |c| {
+                canvas.with_clip(inner.x, panel.y + panel.h - 22, inner.w, 16, |c| {
                     text.draw_text(
                         c,
-                        30,
-                        cursor_y + panel_h - 20,
+                        inner.x,
+                        panel.y + panel.h - 22,
                         "Read-only PR mode (opt-in write.pr_comment not granted)",
-                        10.0,
+                        10.5,
                         14.0,
                         muted,
                         false,
                     );
                 });
             }
-            cursor_y += panel_h + 10;
         }
 
-        let input_h = if self.starter_scope == StarterScopeKind::PullRequest {
-            58
+        let prompt_box = layout.prompt_box;
+        let input_bg = mix_rgb(bg, surface, 100);
+        canvas.fill_rounded_rect(
+            prompt_box.x,
+            prompt_box.y,
+            prompt_box.w,
+            prompt_box.h,
+            8,
+            input_bg,
+            255,
+        );
+        let focus_border = if !self.starter_instruction.is_empty() || !self.ime_preedit.is_empty() {
+            mix_rgb(border, accent, 120)
         } else {
-            86
+            border
         };
-        canvas.fill_rounded_rect(20, cursor_y, box_w, input_h, 6, surface, 255);
-        canvas.stroke_rect(20, cursor_y, box_w, input_h, border, 255);
-        let displayed = if self.starter_instruction.is_empty() && self.ime_preedit.is_empty() {
+        canvas.stroke_rounded_rect(
+            prompt_box.x,
+            prompt_box.y,
+            prompt_box.w,
+            prompt_box.h,
+            8.0,
+            1.0,
+            focus_border,
+            255,
+        );
+        let p_inner = prompt_box.inset(12);
+        let is_placeholder = self.starter_instruction.is_empty() && self.ime_preedit.is_empty();
+        let displayed = if is_placeholder {
             "e.g. Explain how OSC 7577 resume tokens work end-to-end...".to_owned()
         } else {
             format!("{}{}", self.starter_instruction, self.ime_preedit)
         };
-        let color = if self.starter_instruction.is_empty() && self.ime_preedit.is_empty() {
-            muted
-        } else {
-            fg
-        };
-        canvas.with_clip(
-            30,
-            cursor_y + 10,
-            (box_w - 20).max(0),
-            (input_h - 16).max(0),
-            |c| {
-                text.draw_text(c, 30, cursor_y + 10, &displayed, 13.0, 18.0, color, false);
-            },
+        let p_color = if is_placeholder { muted } else { fg };
+        text.draw_text_wrapped(
+            canvas,
+            p_inner.x,
+            p_inner.y,
+            p_inner.w as f32,
+            p_inner.h as f32,
+            &displayed,
+            12.5,
+            18.0,
+            p_color,
+            false,
+            Weight::NORMAL,
         );
+        self.last_ime_rect = Some(PanePixelRect {
+            x: p_inner.x.max(0) as u32,
+            y: p_inner.y.max(0) as u32,
+            width: 2,
+            height: 18,
+        });
 
-        let mut px = 20;
-        let py = cursor_y + input_h + 12;
+        let mut px = layout.presets_row.x;
+        let py = layout.presets_row.y;
+        let p_right = layout.presets_row.x + layout.presets_row.w;
         for (idx, (label, _)) in PRESET_PROMPTS.iter().enumerate() {
-            let pw = text.measure_text(label, 11.0, false) + 18;
-            if px + pw > w - 20 {
+            let est_w = text.measure_text_weight(label, 11.0, false, Weight::MEDIUM) + 16;
+            if px + est_w > p_right {
                 break;
             }
-            let r = Rect {
-                x: px,
-                y: py,
-                w: pw,
-                h: 24,
-            };
-            canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 4, surface, 255);
-            canvas.stroke_rect(r.x, r.y, r.w, r.h, border, 255);
-            text.draw_text(canvas, r.x + 9, r.y + 4, label, 11.0, 16.0, muted, false);
-            self.hits.presets.push((r, idx));
-            px += pw + 8;
+            let pw = draw_badge_pill(
+                canvas,
+                text,
+                px,
+                py,
+                24,
+                label,
+                None,
+                muted,
+                mix_rgb(surface, bg, 60),
+                Some(mix_rgb(border, surface, 80)),
+                false,
+            );
+            self.hits.presets.push((UiRect::new(px, py, pw, 24), idx));
+            px += pw + 6;
         }
 
-        let btn_y = py + 38;
-        let launch_r = Rect {
-            x: 20,
-            y: btn_y,
-            w: 170,
-            h: 32,
-        };
-        canvas.fill_rounded_rect(
-            launch_r.x, launch_r.y, launch_r.w, launch_r.h, 6, accent, 255,
-        );
-        text.draw_text(
+        draw_button(
             canvas,
-            launch_r.x + 18,
-            launch_r.y + 7,
+            text,
+            layout.launch_btn,
             "Launch Paired Agent",
             12.0,
-            18.0,
-            self.theme.background_rgb,
-            false,
+            ButtonVariant::Primary,
+            &self.theme,
         );
-        self.hits.launch_agent = launch_r;
+        self.hits.launch_agent = layout.launch_btn;
 
-        let copy_r = Rect {
-            x: 200,
-            y: btn_y,
-            w: 112,
-            h: 32,
-        };
-        canvas.fill_rounded_rect(copy_r.x, copy_r.y, copy_r.w, copy_r.h, 6, surface, 255);
-        canvas.stroke_rect(copy_r.x, copy_r.y, copy_r.w, copy_r.h, border, 255);
-        text.draw_text(
+        draw_button(
             canvas,
-            copy_r.x + 18,
-            copy_r.y + 7,
+            text,
+            layout.copy_btn,
             "Copy Prompt",
             12.0,
-            18.0,
-            fg,
-            false,
+            ButtonVariant::Secondary,
+            &self.theme,
         );
-        self.hits.copy_prompt = copy_r;
+        self.hits.copy_prompt = layout.copy_btn;
     }
 
     fn render_walkthrough(
@@ -1517,154 +1523,355 @@ impl CodeReaderModel {
         canvas: &mut OffscreenCanvas<'_>,
         text: &mut TextRenderer,
         grammars: &GrammarPackRegistry,
-        top: i32,
-        body_h: i32,
-        w: i32,
+        shell: ReaderShellLayout,
     ) {
         let fg = self.theme.foreground_rgb;
         let muted = self.theme.muted_rgb;
         let surface = self.theme.surface_rgb;
         let accent = self.theme.accent_rgb;
         let border = self.theme.border_rgb;
+        let bg = self.theme.background_rgb;
 
-        let left_w = (w / 3).clamp(180, 320);
-        canvas.fill_rect(0, top, left_w, body_h, surface, 255);
-        canvas.draw_vline(left_w - 1, top, body_h, border, 255);
+        if let Some(sb) = shell.sidebar {
+            let rail_bg = mix_rgb(bg, surface, 185);
+            canvas.fill_rect(sb.x, sb.y, sb.w, sb.h, rail_bg, 255);
+            canvas.draw_vline(sb.x + sb.w - 1, sb.y, sb.h, border, 255);
 
-        let mut y = top + 10;
-        let active_step: Option<WalkthroughStep> = if let Some(session) = &self.session {
-            text.draw_text(canvas, 12, y, &session.title, 13.0, 18.0, fg, false);
-            y += 26;
-            for step in &session.steps {
-                let is_active = self.active_step_id.as_deref() == Some(step.id.as_str());
-                let r = Rect {
-                    x: 8,
-                    y,
-                    w: left_w - 16,
-                    h: 26,
-                };
-                if is_active {
-                    canvas.fill_rounded_rect(
-                        r.x,
-                        r.y,
-                        r.w,
-                        r.h,
-                        4,
-                        mix_rgb(surface, accent, 55),
-                        255,
-                    );
-                }
-                let mark = if step.completed { "[x]" } else { "[ ]" };
-                let label = format!("{mark} {}. {}", step.order, step.title);
-                text.draw_text(
+            let mut y = sb.y + 12;
+            let active_step: Option<WalkthroughStep> = if let Some(session) = &self.session {
+                let done = session.steps.iter().filter(|s| s.completed).count();
+                let count_label = format!("{done}/{}", session.steps.len());
+                let badge_w =
+                    text.measure_text_weight(&count_label, 11.0, true, Weight::MEDIUM) + 16;
+                draw_badge_pill(
                     canvas,
-                    r.x + 6,
-                    r.y + 4,
-                    &label,
-                    12.0,
-                    18.0,
-                    if is_active { accent } else { fg },
-                    false,
-                );
-                self.hits.steps.push((r, step.id.clone()));
-                y += 30;
-            }
-            session
-                .steps
-                .iter()
-                .find(|s| self.active_step_id.as_deref() == Some(s.id.as_str()))
-                .cloned()
-        } else {
-            text.draw_text(
-                canvas,
-                12,
-                y,
-                "Waiting for walkthrough...",
-                12.0,
-                18.0,
-                muted,
-                false,
-            );
-            None
-        };
-
-        if let Some(step) = active_step {
-            y += 10;
-            canvas.draw_hline(10, y, left_w - 20, border, 255);
-            y += 10;
-            let parsed = parse_safe_markdown(&step.markdown);
-            for block in parsed.blocks.iter().take(10) {
-                let (txt, col) = match block {
-                    MarkdownBlock::Heading(s) => (s.as_str(), accent),
-                    MarkdownBlock::Paragraph(s) => (s.as_str(), fg),
-                    MarkdownBlock::Bullet(s) => (s.as_str(), fg),
-                    MarkdownBlock::CodeBlock(lines) => {
-                        (lines.first().map(String::as_str).unwrap_or(""), muted)
-                    }
-                };
-                if y + 18 > top + body_h {
-                    break;
-                }
-                canvas.with_clip(12, y, left_w - 24, 18, |c| {
-                    text.draw_text(c, 12, y, txt, 11.0, 16.0, col, false);
-                });
-                y += 18;
-            }
-            for chip in parsed.jump_chips.iter().take(6) {
-                if y + 22 > top + body_h {
-                    break;
-                }
-                let r = Rect {
-                    x: 12,
-                    y,
-                    w: left_w - 24,
-                    h: 20,
-                };
-                canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 3, mix_rgb(surface, accent, 38), 255);
-                text.draw_text(
-                    canvas,
-                    r.x + 6,
-                    r.y + 2,
-                    &chip.label,
-                    11.0,
-                    16.0,
+                    text,
+                    sb.x + sb.w - badge_w - 10,
+                    y - 1,
+                    20,
+                    &count_label,
+                    None,
                     accent,
+                    mix_rgb(rail_bg, accent, 38),
+                    None,
                     true,
                 );
-                self.hits
-                    .jump_chips
-                    .push((r, chip.path.clone(), chip.start_line, chip.end_line));
-                y += 24;
+                canvas.with_clip(sb.x + 12, y, (sb.w - badge_w - 28).max(0), 20, |c| {
+                    text.draw_text_weight(
+                        c,
+                        sb.x + 12,
+                        y,
+                        &session.title,
+                        13.0,
+                        18.0,
+                        fg,
+                        false,
+                        Weight::SEMIBOLD,
+                    );
+                });
+                y += 28;
+                for step in &session.steps {
+                    if y + 28 > sb.y + sb.h {
+                        break;
+                    }
+                    let is_active = self.active_step_id.as_deref() == Some(step.id.as_str());
+                    let r = UiRect::new(sb.x + 8, y, sb.w - 16, 28);
+                    if is_active {
+                        canvas.fill_rounded_rect(
+                            r.x,
+                            r.y,
+                            r.w,
+                            r.h,
+                            6,
+                            mix_rgb(rail_bg, accent, 42),
+                            255,
+                        );
+                        canvas.fill_rounded_rect(r.x, r.y + 6, 3, r.h - 12, 1, accent, 255);
+                    }
+                    let cb = UiRect::new(r.x + 8, r.y + 7, 14, 14);
+                    if step.completed {
+                        canvas.fill_rounded_rect(cb.x, cb.y, cb.w, cb.h, 4, accent, 255);
+                        draw_checkmark(canvas, cb, bg);
+                    } else {
+                        canvas.stroke_rounded_rect(
+                            cb.x,
+                            cb.y,
+                            cb.w,
+                            cb.h,
+                            4.0,
+                            1.2,
+                            if is_active { accent } else { muted },
+                            255,
+                        );
+                    }
+                    let label = format!("{}. {}", step.order, step.title);
+                    canvas.with_clip(cb.x + cb.w + 8, r.y, (r.w - 34).max(0), r.h, |c| {
+                        text.draw_text_weight(
+                            c,
+                            cb.x + cb.w + 8,
+                            r.y + 6,
+                            &label,
+                            12.0,
+                            16.0,
+                            if is_active { fg } else { muted },
+                            false,
+                            if is_active {
+                                Weight::SEMIBOLD
+                            } else {
+                                Weight::NORMAL
+                            },
+                        );
+                    });
+                    self.hits.steps.push((r, step.id.clone()));
+                    y += 32;
+                }
+                session
+                    .steps
+                    .iter()
+                    .find(|s| self.active_step_id.as_deref() == Some(s.id.as_str()))
+                    .cloned()
+            } else {
+                text.draw_text_wrapped(
+                    canvas,
+                    sb.x + 14,
+                    y,
+                    (sb.w - 28) as f32,
+                    48.0,
+                    "Waiting for walkthrough session from agent...",
+                    12.0,
+                    17.0,
+                    muted,
+                    false,
+                    Weight::NORMAL,
+                );
+                None
+            };
+
+            if let Some(step) = active_step {
+                y += 8;
+                canvas.draw_hline(sb.x + 12, y, sb.w - 24, border, 255);
+                y += 12;
+                let parsed = parse_safe_markdown(&step.markdown);
+                let max_text_w = (sb.w - 24).max(40) as f32;
+                for block in parsed.blocks.iter().take(12) {
+                    let rem = (sb.y + sb.h - y - 32).max(0);
+                    if rem < 16 {
+                        break;
+                    }
+                    match block {
+                        MarkdownBlock::Heading(s) => {
+                            let h = text.draw_text_wrapped(
+                                canvas,
+                                sb.x + 12,
+                                y,
+                                max_text_w,
+                                rem as f32,
+                                s,
+                                11.5,
+                                16.0,
+                                accent,
+                                false,
+                                Weight::SEMIBOLD,
+                            );
+                            y += h + 5;
+                        }
+                        MarkdownBlock::Paragraph(s) => {
+                            let h = text.draw_text_wrapped(
+                                canvas,
+                                sb.x + 12,
+                                y,
+                                max_text_w,
+                                rem as f32,
+                                s,
+                                11.5,
+                                16.0,
+                                fg,
+                                false,
+                                Weight::NORMAL,
+                            );
+                            y += h + 6;
+                        }
+                        MarkdownBlock::Bullet(s) => {
+                            canvas.fill_circle(
+                                sb.x as f32 + 16.0,
+                                y as f32 + 8.0,
+                                2.0,
+                                accent,
+                                255,
+                            );
+                            let h = text.draw_text_wrapped(
+                                canvas,
+                                sb.x + 24,
+                                y,
+                                (max_text_w - 12.0).max(20.0),
+                                rem as f32,
+                                s,
+                                11.5,
+                                16.0,
+                                fg,
+                                false,
+                                Weight::NORMAL,
+                            );
+                            y += h + 4;
+                        }
+                        MarkdownBlock::CodeBlock(lines) => {
+                            let snippet = lines.join("\n");
+                            let est_h = ((lines.len().min(4) as i32) * 15 + 10).min(rem);
+                            canvas.fill_rounded_rect(
+                                sb.x + 10,
+                                y,
+                                sb.w - 20,
+                                est_h,
+                                5,
+                                mix_rgb(bg, surface, 80),
+                                255,
+                            );
+                            text.draw_text_wrapped(
+                                canvas,
+                                sb.x + 16,
+                                y + 5,
+                                (sb.w - 32).max(20) as f32,
+                                (est_h - 10).max(12) as f32,
+                                &snippet,
+                                10.5,
+                                15.0,
+                                muted,
+                                true,
+                                Weight::NORMAL,
+                            );
+                            y += est_h + 6;
+                        }
+                    }
+                }
+                for chip in parsed.jump_chips.iter().take(6) {
+                    if y + 26 > sb.y + sb.h {
+                        break;
+                    }
+                    let est_w =
+                        text.measure_text_weight(&chip.label, 11.0, true, Weight::MEDIUM) + 18;
+                    let pw = draw_badge_pill(
+                        canvas,
+                        text,
+                        sb.x + 12,
+                        y,
+                        22,
+                        &chip.label,
+                        None,
+                        accent,
+                        mix_rgb(rail_bg, accent, 38),
+                        Some(mix_rgb(border, accent, 100)),
+                        true,
+                    );
+                    let r = UiRect::new(sb.x + 12, y, pw.min(est_w.max(pw)), 22);
+                    self.hits.jump_chips.push((
+                        r,
+                        chip.path.clone(),
+                        chip.start_line,
+                        chip.end_line,
+                    ));
+                    y += 27;
+                }
             }
+        } else if let Some(bc) = shell.breadcrumb {
+            let bc_bg = mix_rgb(bg, surface, 185);
+            canvas.fill_rect(bc.x, bc.y, bc.w, bc.h, bc_bg, 255);
+            canvas.draw_hline(bc.x, bc.y + bc.h - 1, bc.w, border, 255);
+            let label = if let Some(session) = &self.session {
+                let done = session.steps.iter().filter(|s| s.completed).count();
+                let active_title = session
+                    .steps
+                    .iter()
+                    .find(|s| self.active_step_id.as_deref() == Some(s.id.as_str()))
+                    .map(|s| format!("{}. {}", s.order, s.title))
+                    .unwrap_or_else(|| session.title.clone());
+                format!("{active_title}  ({done}/{})", session.steps.len())
+            } else {
+                "Waiting for walkthrough...".to_owned()
+            };
+            canvas.with_clip(bc.x + 12, bc.y, (bc.w - 24).max(0), bc.h, |c| {
+                text.draw_text_weight(
+                    c,
+                    bc.x + 12,
+                    bc.y + 7,
+                    &label,
+                    11.5,
+                    16.0,
+                    fg,
+                    false,
+                    Weight::MEDIUM,
+                );
+            });
         }
 
         // Right code viewport
+        let code_area = shell.code_area;
         self.viewer.ensure_highlights(grammars);
-        let code_x = left_w + 10;
-        let code_w = (w - code_x - 10).max(0);
         let path_label = self
             .viewer
             .state
             .as_ref()
             .map(|s| s.path.as_str())
             .unwrap_or("No file");
-        text.draw_text(
-            canvas,
-            code_x,
-            top + 8,
-            path_label,
-            12.0,
-            18.0,
-            accent,
-            true,
+        let syntax_badge = grammars.badge_for_path(path_label);
+
+        let header_h = 34;
+        canvas.fill_rect(
+            code_area.x,
+            code_area.y,
+            code_area.w,
+            header_h,
+            mix_rgb(bg, surface, 90),
+            255,
         );
-        let mut cy = top + 30;
+        canvas.draw_hline(
+            code_area.x,
+            code_area.y + header_h - 1,
+            code_area.w,
+            border,
+            255,
+        );
+        let badge_w = text.measure_text_weight(&syntax_badge, 11.0, true, Weight::MEDIUM) + 16;
+        let path_max_w = (code_area.w - badge_w - 32).max(20);
+        if badge_w + 100 < code_area.w {
+            draw_badge_pill(
+                canvas,
+                text,
+                code_area.x + code_area.w - badge_w - 10,
+                code_area.y + 7,
+                20,
+                &syntax_badge,
+                None,
+                accent,
+                mix_rgb(surface, accent, 36),
+                None,
+                true,
+            );
+        }
+        canvas.with_clip(code_area.x + 14, code_area.y, path_max_w, header_h, |c| {
+            text.draw_text_weight(
+                c,
+                code_area.x + 14,
+                code_area.y + 9,
+                path_label,
+                12.0,
+                16.0,
+                accent,
+                true,
+                Weight::MEDIUM,
+            );
+        });
+
+        let code_x = code_area.x + 12;
+        let code_y = code_area.y + header_h + 6;
+        let code_h = (code_area.h - header_h - 10).max(0);
+        let code_w = (code_area.w - 22).max(0);
+
         if let ViewerContent::Text { lines, .. } = &self.viewer.content {
-            let visible = ((body_h - 36).max(20) / 20) as usize;
+            let visible = (code_h.max(20) / 20) as usize;
             let anchor_s = self.viewer.anchor_start;
             let anchor_e = self.viewer.anchor_end.or(anchor_s);
             let dark = self.theme.dark;
-            let bg = self.theme.background_rgb;
+            let mut cy = code_y;
             for offset in 0..visible {
                 let idx = self.viewer.scroll_line + offset;
                 if idx >= lines.len() {
@@ -1676,8 +1883,15 @@ impl CodeReaderModel {
                     _ => false,
                 };
                 if focused {
-                    canvas.fill_rect(left_w, cy, w - left_w, 20, mix_rgb(bg, accent, 48), 255);
-                    canvas.fill_rect(left_w, cy, 3, 20, accent, 255);
+                    canvas.fill_rect(
+                        code_area.x,
+                        cy,
+                        code_area.w,
+                        20,
+                        mix_rgb(bg, accent, 42),
+                        255,
+                    );
+                    canvas.fill_rect(code_area.x, cy, 3, 20, accent, 255);
                 }
                 let dim = !focused && self.dim_surrounding && anchor_s.is_some();
                 let prefix = format!("{line_no:>4}  ");
@@ -1705,7 +1919,7 @@ impl CodeReaderModel {
                         if let Some(seg) = lines[idx].get(span.start..span.end) {
                             let base_col = token_color(span.kind, fg, muted, accent, dark);
                             let col = if dim {
-                                mix_rgb(base_col, bg, 115)
+                                mix_rgb(base_col, bg, 118)
                             } else {
                                 base_col
                             };
@@ -1715,29 +1929,66 @@ impl CodeReaderModel {
                 });
                 cy += 20;
             }
-        }
-        if self.question_composer_open {
-            let qy = top + body_h - 46;
-            canvas.fill_rect(left_w, qy, w - left_w, 46, surface, 255);
-            canvas.draw_hline(left_w, qy, w - left_w, border, 255);
-            let q_text = format!("Ask: {}{}", self.question_draft, self.ime_preedit);
-            text.draw_text(canvas, left_w + 10, qy + 12, &q_text, 12.0, 18.0, fg, false);
-            let submit = Rect {
-                x: w - 70,
-                y: qy + 10,
-                w: 60,
-                h: 26,
-            };
-            canvas.fill_rounded_rect(submit.x, submit.y, submit.w, submit.h, 4, accent, 255);
-            text.draw_text(
+            draw_scrollbar(
                 canvas,
-                submit.x + 12,
-                submit.y + 5,
+                code_area.x + code_area.w - 2,
+                code_y,
+                code_h,
+                lines.len(),
+                visible,
+                self.viewer.scroll_line,
+                muted,
+            );
+        }
+
+        if let Some(cmp) = shell.composer {
+            canvas.fill_rect(cmp.x, cmp.y, cmp.w, cmp.h, surface, 255);
+            canvas.draw_hline(cmp.x, cmp.y, cmp.w, border, 255);
+            let submit = UiRect::new(cmp.x + cmp.w - 72, cmp.y + 10, 60, 30);
+            let field = UiRect::new(cmp.x + 12, cmp.y + 9, (submit.x - cmp.x - 20).max(60), 32);
+            canvas.fill_rounded_rect(field.x, field.y, field.w, field.h, 8, bg, 255);
+            canvas.stroke_rounded_rect(
+                field.x,
+                field.y,
+                field.w,
+                field.h,
+                8.0,
+                1.0,
+                mix_rgb(border, accent, 120),
+                255,
+            );
+            let is_empty = self.question_draft.is_empty() && self.ime_preedit.is_empty();
+            let q_text = if is_empty {
+                "Ask a question about the focused lines...".to_owned()
+            } else {
+                format!("{}{}", self.question_draft, self.ime_preedit)
+            };
+            canvas.with_clip(field.x + 10, field.y, (field.w - 20).max(0), field.h, |c| {
+                text.draw_text(
+                    c,
+                    field.x + 10,
+                    field.y + 8,
+                    &q_text,
+                    12.0,
+                    16.0,
+                    if is_empty { muted } else { fg },
+                    false,
+                );
+            });
+            self.last_ime_rect = Some(PanePixelRect {
+                x: (field.x + 10).max(0) as u32,
+                y: (field.y + 7).max(0) as u32,
+                width: 2,
+                height: 18,
+            });
+            draw_button(
+                canvas,
+                text,
+                submit,
                 "Pin",
-                11.0,
-                16.0,
-                self.theme.background_rgb,
-                false,
+                11.5,
+                ButtonVariant::Primary,
+                &self.theme,
             );
             self.hits.submit_question = submit;
         }
@@ -1748,9 +1999,7 @@ impl CodeReaderModel {
         canvas: &mut OffscreenCanvas<'_>,
         text: &mut TextRenderer,
         grammars: &GrammarPackRegistry,
-        top: i32,
-        body_h: i32,
-        w: i32,
+        body: UiRect,
     ) {
         let fg = self.theme.foreground_rgb;
         let muted = self.theme.muted_rgb;
@@ -1758,36 +2007,51 @@ impl CodeReaderModel {
         let accent = self.theme.accent_rgb;
         let border = self.theme.border_rgb;
 
-        let mut dy = top;
+        let mut dy = body.y;
         if let Some(num) = self.selected_pr
             && self.starter_scope == StarterScopeKind::PullRequest
         {
-            let strip_h = 30;
-            canvas.fill_rect(0, dy, w, strip_h, surface, 255);
-            canvas.draw_hline(0, dy + strip_h - 1, w, border, 255);
-            let mut cx = 12;
-            let header = format!("PR #{num} [{}]", ci_badge_label(self.pr_ci_rollup));
-            cx += text.draw_text(
+            let strip_h = 34;
+            canvas.fill_rect(body.x, dy, body.w, strip_h, surface, 255);
+            canvas.draw_hline(body.x, dy + strip_h - 1, body.w, border, 255);
+            let mut cx = body.x + 12;
+            let rollup_col = ci_badge_color(self.pr_ci_rollup, accent, fg, muted);
+            let header = format!("PR #{num} {}", ci_badge_label(self.pr_ci_rollup));
+            let hw = draw_badge_pill(
                 canvas,
+                text,
                 cx,
                 dy + 6,
+                22,
                 &header,
-                11.0,
-                16.0,
-                ci_badge_color(self.pr_ci_rollup, accent, fg, muted),
+                Some(rollup_col),
+                fg,
+                mix_rgb(surface, rollup_col, 32),
+                Some(mix_rgb(border, rollup_col, 110)),
                 true,
-            ) + 10;
+            );
+            cx += hw + 8;
             for check in self.pr_checks.iter().take(6) {
-                let status = ci_badge_label(corvid_code_guide::scm::rollup_ci_status(
-                    std::slice::from_ref(check),
-                ));
-                let pill = format!("[{status}] {}", check.name);
-                let pw = text.measure_text(&pill, 10.0, true) + 12;
-                if cx + pw > w - 10 {
+                let status_enum =
+                    corvid_code_guide::scm::rollup_ci_status(std::slice::from_ref(check));
+                let dot_col = ci_badge_color(status_enum, accent, fg, muted);
+                let est_w = text.measure_text_weight(&check.name, 11.0, true, Weight::MEDIUM) + 28;
+                if cx + est_w > body.x + body.w - 12 {
                     break;
                 }
-                canvas.fill_rounded_rect(cx, dy + 5, pw, 20, 3, mix_rgb(surface, border, 60), 255);
-                text.draw_text(canvas, cx + 6, dy + 7, &pill, 10.0, 14.0, fg, true);
+                let pw = draw_badge_pill(
+                    canvas,
+                    text,
+                    cx,
+                    dy + 6,
+                    22,
+                    &check.name,
+                    Some(dot_col),
+                    fg,
+                    mix_rgb(surface, border, 45),
+                    Some(border),
+                    true,
+                );
                 cx += pw + 6;
             }
             dy += strip_h;
@@ -1799,7 +2063,7 @@ impl CodeReaderModel {
             .as_ref()
             .map(|s| s.path.as_str())
             .unwrap_or("workspace.diff");
-        let rem_h = (top + body_h - dy).max(0);
+        let rem_h = (body.y + body.h - dy).max(0);
         if let ViewerContent::Text { lines, .. } = &self.viewer.content {
             let visible = (rem_h / 20).max(1) as usize;
             let mut ly = dy + 4;
@@ -1810,22 +2074,23 @@ impl CodeReaderModel {
                 }
                 let line = &lines[idx];
                 let (bg_tint, col) = if line.starts_with('+') && !line.starts_with("+++") {
-                    (Some(0x1f3a29u32), 0x86efacu32)
+                    (Some(0x163826u32), 0x86efacu32)
                 } else if line.starts_with('-') && !line.starts_with("---") {
-                    (Some(0x3f1d24u32), 0xfca5a5u32)
+                    (Some(0x3b181du32), 0xfca5a5u32)
                 } else if line.starts_with("@@") {
-                    (Some(mix_rgb(surface, accent, 40)), accent)
+                    (Some(mix_rgb(surface, accent, 38)), accent)
                 } else {
                     (None, fg)
                 };
                 if let Some(bg_col) = bg_tint {
-                    canvas.fill_rect(0, ly, w, 20, bg_col, 255);
+                    canvas.fill_rect(body.x, ly, body.w, 20, bg_col, 255);
                 }
                 let prefix = format!("{:>4}  ", idx + 1);
-                canvas.with_clip(10, ly, (w - 20).max(0), 20, |c| {
-                    let nw = text.draw_text(c, 10, ly + 1, &prefix, 12.0, 18.0, muted, true);
+                canvas.with_clip(body.x + 10, ly, (body.w - 24).max(0), 20, |c| {
+                    let nw =
+                        text.draw_text(c, body.x + 10, ly + 1, &prefix, 12.0, 18.0, muted, true);
                     let spans = grammars.highlight_line(path_label, line);
-                    let mut lx = 10 + nw;
+                    let mut lx = body.x + 10 + nw;
                     for span in spans {
                         if let Some(seg) = line.get(span.start..span.end) {
                             lx += text.draw_text(c, lx, ly + 1, seg, 12.0, 18.0, col, true);
@@ -1834,13 +2099,23 @@ impl CodeReaderModel {
                 });
                 ly += 20;
             }
+            draw_scrollbar(
+                canvas,
+                body.x + body.w - 2,
+                dy + 4,
+                (rem_h - 8).max(0),
+                lines.len(),
+                visible,
+                self.viewer.scroll_line,
+                muted,
+            );
         } else {
             text.draw_text(
                 canvas,
-                16,
-                dy + 16,
+                body.x + 24,
+                dy + 20,
                 "No diff loaded.",
-                12.0,
+                12.5,
                 18.0,
                 muted,
                 false,
@@ -1852,53 +2127,144 @@ impl CodeReaderModel {
         &mut self,
         canvas: &mut OffscreenCanvas<'_>,
         text: &mut TextRenderer,
-        top: i32,
-        w: i32,
+        body: UiRect,
     ) {
         let fg = self.theme.foreground_rgb;
         let muted = self.theme.muted_rgb;
+        let surface = self.theme.surface_rgb;
         let accent = self.theme.accent_rgb;
-        let mut y = top + 16;
+        let border = self.theme.border_rgb;
+
+        let card_max_w = (body.w - 32).clamp(160, 680);
+        let card_x = body.x + ((body.w - card_max_w) / 2).max(16);
+        let mut y = body.y + 20;
+
         let Some(session) = &self.session else {
-            text.draw_text(
+            canvas.fill_rounded_rect(card_x, y, card_max_w, 88, 10, surface, 255);
+            canvas.stroke_rounded_rect(card_x, y, card_max_w, 88, 10.0, 1.0, border, 255);
+            text.draw_text_weight(
                 canvas,
-                20,
-                y,
-                "No active session.",
-                13.0,
-                18.0,
+                card_x + 20,
+                y + 18,
+                "No active session",
+                14.0,
+                20.0,
+                fg,
+                false,
+                Weight::SEMIBOLD,
+            );
+            text.draw_text_wrapped(
+                canvas,
+                card_x + 20,
+                y + 46,
+                (card_max_w - 40) as f32,
+                34.0,
+                "Start a guided reading session from Starter to pin questions on code lines.",
+                12.0,
+                17.0,
                 muted,
                 false,
+                Weight::NORMAL,
             );
             return;
         };
         if session.questions.is_empty() {
-            text.draw_text(canvas, 20, y, "No question pins yet. Press 'q' in Walkthrough view to ask about the active lines.", 13.0, 18.0, muted, false);
+            canvas.fill_rounded_rect(card_x, y, card_max_w, 88, 10, surface, 255);
+            canvas.stroke_rounded_rect(card_x, y, card_max_w, 88, 10.0, 1.0, border, 255);
+            text.draw_text_weight(
+                canvas,
+                card_x + 20,
+                y + 18,
+                "No pinned questions yet",
+                14.0,
+                20.0,
+                fg,
+                false,
+                Weight::SEMIBOLD,
+            );
+            text.draw_text_wrapped(
+                canvas,
+                card_x + 20,
+                y + 44,
+                (card_max_w - 40) as f32,
+                32.0,
+                "Press 'q' in Walkthrough view to ask about the active lines.",
+                12.0,
+                17.0,
+                muted,
+                false,
+                Weight::NORMAL,
+            );
             return;
         }
         for pin in &session.questions {
-            let badge = if pin.resolved { "[resolved]" } else { "[open]" };
-            let line = format!(
-                "{badge} {}:{} — {}",
-                pin.relative_path, pin.start_line, pin.question
-            );
-            canvas.with_clip(20, y, w - 40, 22, |c| {
-                text.draw_text(
-                    c,
-                    20,
-                    y,
-                    &line,
-                    12.0,
-                    18.0,
-                    if pin.resolved { muted } else { fg },
-                    false,
-                );
-            });
-            y += 22;
-            if let Some(ans) = &pin.answer {
-                text.draw_text(canvas, 36, y, ans, 12.0, 18.0, accent, false);
-                y += 22;
+            if y + 70 > body.y + body.h {
+                break;
             }
+            let has_ans = pin.answer.is_some();
+            let card_h = if has_ans { 104 } else { 70 };
+            canvas.fill_rounded_rect(card_x, y, card_max_w, card_h, 10, surface, 255);
+            canvas.stroke_rounded_rect(card_x, y, card_max_w, card_h, 10.0, 1.0, border, 255);
+
+            let dot_col = if pin.resolved { 0x4ade80 } else { accent };
+            let badge = if pin.resolved { "resolved" } else { "open" };
+            let bw = draw_badge_pill(
+                canvas,
+                text,
+                card_x + 14,
+                y + 12,
+                20,
+                badge,
+                Some(dot_col),
+                if pin.resolved { muted } else { fg },
+                mix_rgb(surface, dot_col, 30),
+                None,
+                false,
+            );
+            let loc = format!("{}:{}", pin.relative_path, pin.start_line);
+            draw_badge_pill(
+                canvas,
+                text,
+                card_x + 14 + bw + 8,
+                y + 12,
+                20,
+                &loc,
+                None,
+                accent,
+                mix_rgb(surface, accent, 28),
+                None,
+                true,
+            );
+            text.draw_text_wrapped(
+                canvas,
+                card_x + 16,
+                y + 40,
+                (card_max_w - 32) as f32,
+                24.0,
+                &pin.question,
+                12.5,
+                17.0,
+                fg,
+                false,
+                Weight::MEDIUM,
+            );
+            if let Some(ans) = &pin.answer {
+                canvas.fill_rounded_rect(card_x + 16, y + 66, 3, 24, 1, accent, 255);
+                text.draw_text_wrapped(
+                    canvas,
+                    card_x + 26,
+                    y + 66,
+                    (card_max_w - 42) as f32,
+                    28.0,
+                    ans,
+                    12.0,
+                    16.5,
+                    muted,
+                    false,
+                    Weight::NORMAL,
+                );
+            }
+            y += card_h + 12;
         }
     }
 }

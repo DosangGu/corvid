@@ -3,6 +3,7 @@ pub mod markdown;
 pub mod prompts;
 pub mod reader;
 pub mod syntax;
+pub mod ui;
 pub mod viewer;
 
 use std::collections::{BTreeSet, HashMap};
