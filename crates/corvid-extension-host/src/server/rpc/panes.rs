@@ -1,0 +1,524 @@
+use std::sync::Arc;
+
+use corvid_protocol::wire::envelope::Body;
+use corvid_protocol::wire::pane_host_request::Action as PaneHostAction;
+use corvid_protocol::wire::{
+    AttachPluginPane, ConfigurePaneSurface, DetachPluginPane, OpenPluginPane, PaneCursorShape,
+    PaneFrameAck, PaneHostRequest, PaneHostResponse, PaneInputEvent, PaneOpenTarget,
+    PaneSurfaceAttached, Pong, PresentPaneFrame,
+};
+use corvid_protocol::{
+    MAX_PLUGIN_PANE_DIRTY_RECTS, ProtocolFault, valid_clipboard_text, valid_pane_pixel_rect,
+    valid_pane_shm_name, valid_pane_status_summary, valid_plugin_pane_state_json,
+    valid_plugin_pane_title, valid_surface_dimensions, valid_view_kind,
+};
+use uuid::Uuid;
+
+use crate::permissions::PluginPermission;
+use crate::server::{ExtensionHostEvent, ExtensionServerHandle, MountedPaneState, OutboundCommand};
+
+use super::{RpcContext, err_body, fault_body, parse_optional_uuid, parse_uuid};
+
+impl ExtensionServerHandle {
+    pub fn attach_plugin_pane(
+        &self,
+        plugin_id: &str,
+        req: AttachPluginPane,
+    ) -> Result<(), ProtocolFault> {
+        let instance_id = Uuid::parse_str(&req.instance_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid instance_id"))?;
+        let _host_id = Uuid::parse_str(&req.host_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid host_id"))?;
+        let _workspace_id = Uuid::parse_str(&req.workspace_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid workspace_id"))?;
+        let _tab_id = Uuid::parse_str(&req.tab_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid tab_id"))?;
+        let _pane_id = Uuid::parse_str(&req.pane_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid pane_id"))?;
+        if !valid_view_kind(&req.view_kind)
+            || !valid_surface_dimensions(req.width_px, req.height_px)
+            || req
+                .title
+                .as_deref()
+                .is_some_and(|t| !valid_plugin_pane_title(t))
+            || req
+                .state_json
+                .as_deref()
+                .is_some_and(|s| !valid_plugin_pane_state_json(s))
+        {
+            return Err(ProtocolFault::new(
+                "InvalidArgument",
+                "invalid AttachPluginPane fields",
+            ));
+        }
+        let pid = plugin_id.to_owned();
+        self.with_state(move |inner| {
+            if !inner
+                .registry
+                .has_permission(&pid, PluginPermission::UiPane)
+            {
+                return Err(ProtocolFault::new(
+                    "PermissionDenied",
+                    "plugin lacks ui.pane permission",
+                ));
+            }
+            if !plugin_allows_view_kind(&inner.registry, &pid, &req.view_kind) {
+                return Err(ProtocolFault::new(
+                    "InvalidArgument",
+                    "view_kind is not contributed by this plugin",
+                ));
+            }
+            let Some(peer) = inner.peers.get(&pid) else {
+                return Err(ProtocolFault::new(
+                    "PluginUnavailable",
+                    "plugin peer is not connected",
+                ));
+            };
+            let generation = peer.generation();
+            let tx = peer.tx.clone();
+            if inner.mounted_panes.contains_key(&instance_id) {
+                return Err(ProtocolFault::new(
+                    "InvalidArgument",
+                    "pane instance_id is already attached",
+                ));
+            }
+            let state = MountedPaneState {
+                plugin_id: pid,
+                peer_generation: generation,
+                surface_generation: 0,
+                width_px: req.width_px,
+                height_px: req.height_px,
+                in_flight_frame: None,
+            };
+            tx.try_send(OutboundCommand::AttachPluginPane(req))
+                .map_err(|_| ProtocolFault::new("Overloaded", "plugin outbound queue full"))?;
+            inner.mounted_panes.insert(instance_id, state);
+            Ok(())
+        })
+    }
+
+    pub fn detach_plugin_pane(&self, plugin_id: &str, instance_id: Uuid) {
+        let pid = plugin_id.to_owned();
+        self.send_state(move |inner| {
+            let owned = inner
+                .mounted_panes
+                .get(&instance_id)
+                .is_some_and(|state| state.plugin_id == pid);
+            if !owned {
+                return;
+            }
+            inner.mounted_panes.remove(&instance_id);
+            if let Some(peer) = inner.peers.get(&pid) {
+                let _ = peer
+                    .tx
+                    .try_send(OutboundCommand::DetachPluginPane(DetachPluginPane {
+                        instance_id: instance_id.to_string(),
+                    }));
+            }
+        });
+    }
+
+    pub fn configure_pane_surface(
+        &self,
+        plugin_id: &str,
+        cfg: ConfigurePaneSurface,
+    ) -> Result<(), ProtocolFault> {
+        let instance_id = Uuid::parse_str(&cfg.instance_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid instance_id"))?;
+        if cfg.generation == 0
+            || !valid_surface_dimensions(cfg.width_px, cfg.height_px)
+            || !valid_pane_shm_name(&cfg.shm_name)
+        {
+            return Err(ProtocolFault::new(
+                "InvalidArgument",
+                "invalid ConfigurePaneSurface parameters",
+            ));
+        }
+        let pid = plugin_id.to_owned();
+        self.with_state(move |inner| {
+            let Some(peer) = inner.peers.get(&pid) else {
+                return Err(ProtocolFault::new(
+                    "PluginUnavailable",
+                    "plugin peer is not connected",
+                ));
+            };
+            let peer_gen = peer.generation();
+            let tx = peer.tx.clone();
+            let Some(state) = inner.mounted_panes.get_mut(&instance_id) else {
+                return Err(ProtocolFault::new(
+                    "NotFound",
+                    "pane instance is not mounted",
+                ));
+            };
+            if state.plugin_id != pid || state.peer_generation != peer_gen {
+                return Err(ProtocolFault::new(
+                    "Unauthorized",
+                    "pane instance belongs to another plugin session",
+                ));
+            }
+            if cfg.generation <= state.surface_generation {
+                return Err(ProtocolFault::new(
+                    "InvalidArgument",
+                    "surface generation must increase monotonically",
+                ));
+            }
+            tx.try_send(OutboundCommand::ConfigurePaneSurface(cfg.clone()))
+                .map_err(|_| ProtocolFault::new("Overloaded", "plugin outbound queue full"))?;
+            state.surface_generation = cfg.generation;
+            state.width_px = cfg.width_px;
+            state.height_px = cfg.height_px;
+            state.in_flight_frame = None;
+            Ok(())
+        })
+    }
+
+    pub fn ack_pane_frame(&self, plugin_id: &str, ack: PaneFrameAck) {
+        let Ok(instance_id) = Uuid::parse_str(&ack.instance_id) else {
+            return;
+        };
+        let pid = plugin_id.to_owned();
+        self.send_state(move |inner| {
+            let Some(peer) = inner.peers.get(&pid) else {
+                return;
+            };
+            let peer_gen = peer.generation();
+            let tx = peer.tx.clone();
+            let Some(state) = inner.mounted_panes.get_mut(&instance_id) else {
+                return;
+            };
+            if state.plugin_id == pid
+                && state.peer_generation == peer_gen
+                && state.surface_generation == ack.generation
+                && state.in_flight_frame == Some(ack.frame_id)
+            {
+                state.in_flight_frame = None;
+                let _ = tx.try_send(OutboundCommand::PaneFrameAck(ack));
+            }
+        });
+    }
+
+    pub fn send_pane_input(
+        &self,
+        plugin_id: &str,
+        input: PaneInputEvent,
+    ) -> Result<(), ProtocolFault> {
+        let instance_id = Uuid::parse_str(&input.instance_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid instance_id"))?;
+        let pid = plugin_id.to_owned();
+        self.with_state(move |inner| {
+            let Some(peer) = inner.peers.get(&pid) else {
+                return Err(ProtocolFault::new(
+                    "PluginUnavailable",
+                    "plugin peer is not connected",
+                ));
+            };
+            let peer_gen = peer.generation();
+            let tx = peer.tx.clone();
+            let Some(state) = inner.mounted_panes.get(&instance_id) else {
+                return Err(ProtocolFault::new(
+                    "NotFound",
+                    "pane instance is not mounted",
+                ));
+            };
+            if state.plugin_id != pid || state.peer_generation != peer_gen {
+                return Err(ProtocolFault::new(
+                    "Unauthorized",
+                    "pane instance belongs to another plugin session",
+                ));
+            }
+            tx.try_send(OutboundCommand::PaneInputEvent(input))
+                .map_err(|_| ProtocolFault::new("Overloaded", "plugin outbound queue full"))
+        })
+    }
+
+    pub fn mounted_pane_state(&self, instance_id: Uuid) -> Option<MountedPaneState> {
+        self.with_state(move |inner| inner.mounted_panes.get(&instance_id).cloned())
+    }
+}
+
+fn plugin_allows_view_kind(
+    registry: &crate::host::ExtensionRegistry,
+    plugin_id: &str,
+    view_kind: &str,
+) -> bool {
+    registry
+        .plugins()
+        .iter()
+        .find(|p| p.manifest.id == plugin_id)
+        .is_some_and(|plugin| {
+            !plugin.manifest.contributions.panes.is_empty()
+                && plugin
+                    .manifest
+                    .contributions
+                    .panes
+                    .iter()
+                    .any(|pane| pane.view_kind == view_kind)
+        })
+}
+
+pub(super) fn open_plugin_pane(ctx: &RpcContext<'_>, req: OpenPluginPane) -> Option<Body> {
+    if let Err(body) = ctx.require_permission(
+        PluginPermission::UiPane,
+        "session was not granted ui.pane permission",
+    ) {
+        return Some(*body);
+    }
+    if !valid_view_kind(&req.view_kind)
+        || req
+            .title
+            .as_deref()
+            .is_some_and(|t| !valid_plugin_pane_title(t))
+        || req
+            .state_json
+            .as_deref()
+            .is_some_and(|s| !valid_plugin_pane_state_json(s))
+        || PaneOpenTarget::try_from(req.target).is_err()
+    {
+        return Some(fault_body(
+            "InvalidArgument",
+            "invalid OpenPluginPane payload",
+        ));
+    }
+    if let Err(body) = parse_optional_uuid(req.host_id.as_deref(), "host_id") {
+        return Some(*body);
+    }
+    if let Err(body) = parse_optional_uuid(req.workspace_id.as_deref(), "workspace_id") {
+        return Some(*body);
+    }
+
+    let pid = ctx.plugin_id.to_owned();
+    let view_kind = req.view_kind.clone();
+    let mediator_or_err = ctx.handle.with_state(move |inner| {
+        if !inner
+            .registry
+            .has_permission(&pid, PluginPermission::UiPane)
+        {
+            return Err(err_body(
+                "PermissionDenied",
+                "plugin lacks ui.pane permission",
+            ));
+        }
+        if !plugin_allows_view_kind(&inner.registry, &pid, &view_kind) {
+            return Err(err_body(
+                "InvalidArgument",
+                "view_kind is not contributed by this plugin",
+            ));
+        }
+        Ok(Arc::clone(&inner.mediator))
+    });
+    let mediator = match mediator_or_err {
+        Ok(mediator) => mediator,
+        Err(body) => return Some(*body),
+    };
+    let pid = ctx.plugin_id.to_owned();
+    ctx.spawn_bg("corvid-ext-open-pane", move || {
+        mediator
+            .open_plugin_pane(&pid, req)
+            .map(Body::PluginPaneOpened)
+    })
+}
+
+pub(super) fn pane_surface_attached(
+    ctx: &RpcContext<'_>,
+    req: PaneSurfaceAttached,
+) -> Option<Body> {
+    if let Err(body) = ctx.require_permission(
+        PluginPermission::UiPane,
+        "session was not granted ui.pane permission",
+    ) {
+        return Some(*body);
+    }
+    let instance_id = match parse_uuid(&req.instance_id, "instance_id") {
+        Ok(id) => id,
+        Err(body) => return Some(*body),
+    };
+    if req.generation == 0 {
+        return Some(fault_body("InvalidArgument", "invalid surface generation"));
+    }
+    let pid = ctx.plugin_id.to_owned();
+    let peer_gen = ctx.generation;
+    let err = ctx.handle.with_state(move |inner| {
+        let Some(state) = inner.mounted_panes.get(&instance_id) else {
+            return Some(err_body("NotFound", "pane instance is not mounted"));
+        };
+        if state.plugin_id != pid || state.peer_generation != peer_gen {
+            return Some(err_body(
+                "Unauthorized",
+                "pane instance does not belong to this session",
+            ));
+        }
+        if state.surface_generation != req.generation {
+            return Some(err_body(
+                "StaleRoute",
+                "surface generation does not match latest configuration",
+            ));
+        }
+        let _ = inner
+            .events_tx
+            .try_send(ExtensionHostEvent::PaneSurfaceAttached {
+                plugin_id: pid,
+                instance_id,
+                generation: req.generation,
+            });
+        inner.bump_events();
+        None
+    });
+    err.map(|b| *b).or(Some(Body::Pong(Pong {})))
+}
+
+pub(super) fn present_pane_frame(ctx: &RpcContext<'_>, frame: PresentPaneFrame) -> Option<Body> {
+    if let Err(body) = ctx.require_permission(
+        PluginPermission::UiPane,
+        "session was not granted ui.pane permission",
+    ) {
+        return Some(*body);
+    }
+    let instance_id = match parse_uuid(&frame.instance_id, "instance_id") {
+        Ok(id) => id,
+        Err(body) => return Some(*body),
+    };
+    if frame.generation == 0
+        || frame.slot > 1
+        || frame.frame_id == 0
+        || frame.dirty_rects.len() > MAX_PLUGIN_PANE_DIRTY_RECTS
+        || frame
+            .status_summary
+            .as_deref()
+            .is_some_and(|s| !valid_pane_status_summary(s))
+        || PaneCursorShape::try_from(frame.cursor_shape).is_err()
+    {
+        return Some(fault_body(
+            "InvalidArgument",
+            "invalid PresentPaneFrame payload",
+        ));
+    }
+
+    let pid = ctx.plugin_id.to_owned();
+    let peer_gen = ctx.generation;
+    let err = ctx.handle.with_state(move |inner| {
+        let Some(state) = inner.mounted_panes.get_mut(&instance_id) else {
+            return Some(err_body("NotFound", "pane instance is not mounted"));
+        };
+        if state.plugin_id != pid || state.peer_generation != peer_gen {
+            return Some(err_body(
+                "Unauthorized",
+                "pane instance does not belong to this session",
+            ));
+        }
+        if state.surface_generation != frame.generation {
+            return Some(err_body(
+                "StaleRoute",
+                "frame generation does not match latest configured surface",
+            ));
+        }
+        if state.in_flight_frame.is_some() {
+            return Some(err_body(
+                "ResourceExhausted",
+                "previous pane frame has not been acknowledged yet",
+            ));
+        }
+        for rect in &frame.dirty_rects {
+            if !valid_pane_pixel_rect(rect, state.width_px, state.height_px) {
+                return Some(err_body(
+                    "InvalidArgument",
+                    "dirty_rect exceeds configured surface bounds",
+                ));
+            }
+        }
+        if let Some(ime_rect) = &frame.ime_cursor_rect
+            && (ime_rect
+                .x
+                .checked_add(ime_rect.width)
+                .is_none_or(|end_x| end_x > state.width_px)
+                || ime_rect
+                    .y
+                    .checked_add(ime_rect.height)
+                    .is_none_or(|end_y| end_y > state.height_px))
+        {
+            return Some(err_body(
+                "InvalidArgument",
+                "ime_cursor_rect exceeds configured surface bounds",
+            ));
+        }
+        state.in_flight_frame = Some(frame.frame_id);
+        let _ = inner
+            .events_tx
+            .try_send(ExtensionHostEvent::PaneFramePresented {
+                plugin_id: pid,
+                frame,
+            });
+        inner.bump_events();
+        None
+    });
+    err.map(|b| *b).or(Some(Body::Pong(Pong {})))
+}
+
+pub(super) fn pane_host_request(ctx: &RpcContext<'_>, req: PaneHostRequest) -> Option<Body> {
+    if let Err(body) = ctx.require_permission(
+        PluginPermission::UiPane,
+        "session was not granted ui.pane permission",
+    ) {
+        return Some(*body);
+    }
+    let instance_id = match parse_uuid(&req.instance_id, "instance_id") {
+        Ok(id) => id,
+        Err(body) => return Some(*body),
+    };
+    match &req.action {
+        Some(PaneHostAction::SetClipboard(clip)) => {
+            if !valid_clipboard_text(&clip.text) {
+                return Some(fault_body("InvalidArgument", "invalid clipboard payload"));
+            }
+        }
+        Some(PaneHostAction::UpdateMeta(meta)) => {
+            if meta
+                .title
+                .as_deref()
+                .is_some_and(|t| !valid_plugin_pane_title(t))
+                || meta
+                    .state_json
+                    .as_deref()
+                    .is_some_and(|s| !valid_plugin_pane_state_json(s))
+                || meta
+                    .status_summary
+                    .as_deref()
+                    .is_some_and(|s| !valid_pane_status_summary(s))
+            {
+                return Some(fault_body(
+                    "InvalidArgument",
+                    "invalid PaneUpdateMeta payload",
+                ));
+            }
+        }
+        None => {
+            return Some(fault_body(
+                "InvalidArgument",
+                "missing PaneHostRequest action",
+            ));
+        }
+    }
+
+    let pid = ctx.plugin_id.to_owned();
+    let peer_gen = ctx.generation;
+    let err = ctx.handle.with_state(move |inner| {
+        let Some(state) = inner.mounted_panes.get(&instance_id) else {
+            return Some(err_body("NotFound", "pane instance is not mounted"));
+        };
+        if state.plugin_id != pid || state.peer_generation != peer_gen {
+            return Some(err_body(
+                "Unauthorized",
+                "pane instance does not belong to this session",
+            ));
+        }
+        let _ = inner
+            .events_tx
+            .try_send(ExtensionHostEvent::PaneHostActionRequested {
+                plugin_id: pid,
+                request: req,
+            });
+        inner.bump_events();
+        None
+    });
+    err.map(|b| *b)
+        .or(Some(Body::PaneHostResponse(PaneHostResponse {})))
+}

@@ -136,7 +136,9 @@ pub fn run_with_client(
                 }
             }
             HostEvent::Retire => break,
-            HostEvent::ServiceEvent(_) | HostEvent::ServiceProviderChanged { .. } => {}
+            HostEvent::ServiceEvent(_)
+            | HostEvent::ServiceProviderChanged { .. }
+            | HostEvent::Pane(_) => {}
         }
     }
 

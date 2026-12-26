@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use crate::wire::{
-    LaunchPluginPane, PluginLaunchTarget, PluginPaneCreate, PluginPaneState, RegisterPluginCommands,
+    LaunchPluginPane, PanePixelRect, PluginLaunchTarget, PluginPaneCreate, PluginPaneState,
+    RegisterPluginCommands,
 };
 
 pub const MAX_SERVICES_PER_PLUGIN: usize = 8;
@@ -37,6 +38,12 @@ pub const MAX_GIT_OUTPUT_BYTES: usize = 192 * 1024;
 pub const MAX_SCM_OUTPUT_BYTES: usize = 192 * 1024;
 pub const MAX_PLUGIN_PANE_STATE_BYTES: usize = 4 * 1024;
 pub const MAX_PLUGIN_PANE_TITLE_BYTES: usize = 128;
+pub const MAX_PLUGIN_PANE_SURFACE_DIM: u32 = 4096;
+pub const MAX_PLUGIN_PANE_DIRTY_RECTS: usize = 32;
+pub const MAX_PLUGIN_PANE_STATUS_SUMMARY_BYTES: usize = 256;
+pub const MAX_PLUGIN_PANE_IME_TEXT_BYTES: usize = 4096;
+pub const MAX_PLUGIN_PANE_CLIPBOARD_BYTES: usize = 64 * 1024;
+pub const MAX_PLUGIN_PANE_SHM_NAME_BYTES: usize = 128;
 
 pub fn sanitize_fault_message(msg: &str) -> String {
     let mut out = String::with_capacity(msg.len().min(512));
@@ -247,6 +254,49 @@ pub fn valid_plugin_pane_create(create: &PluginPaneCreate) -> bool {
             .is_none_or(valid_plugin_pane_state_json)
 }
 
+pub fn valid_surface_dimensions(width_px: u32, height_px: u32) -> bool {
+    (1..=MAX_PLUGIN_PANE_SURFACE_DIM).contains(&width_px)
+        && (1..=MAX_PLUGIN_PANE_SURFACE_DIM).contains(&height_px)
+}
+
+pub fn valid_pane_shm_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_PLUGIN_PANE_SHM_NAME_BYTES || name.contains('\0') {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix("/cvp-") {
+        name.len() <= 31
+            && !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_')
+    } else if let Some(rest) = name.strip_prefix(r"Local\corvid-pane-") {
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_')
+    } else {
+        false
+    }
+}
+
+pub fn valid_pane_status_summary(summary: &str) -> bool {
+    summary.len() <= MAX_PLUGIN_PANE_STATUS_SUMMARY_BYTES
+        && !summary.chars().any(crate::is_unsafe_char)
+}
+
+pub fn valid_pane_pixel_rect(rect: &PanePixelRect, width_px: u32, height_px: u32) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && rect
+            .x
+            .checked_add(rect.width)
+            .is_some_and(|end_x| end_x <= width_px)
+        && rect
+            .y
+            .checked_add(rect.height)
+            .is_some_and(|end_y| end_y <= height_px)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +442,47 @@ mod tests {
         assert!(!valid_workspace_relative_path("../secret", false));
         assert!(!valid_workspace_relative_path("a/../b", false));
         assert!(!valid_workspace_relative_path("C:\\Windows", false));
+    }
+
+    #[test]
+    fn validates_offscreen_pane_surface_bounds_and_shm_names() {
+        assert!(valid_surface_dimensions(1, 1));
+        assert!(valid_surface_dimensions(4096, 4096));
+        assert!(!valid_surface_dimensions(0, 100));
+        assert!(!valid_surface_dimensions(100, 0));
+        assert!(!valid_surface_dimensions(4097, 100));
+
+        assert!(valid_pane_shm_name("/cvp-0123456789abcdef01234567"));
+        assert!(valid_pane_shm_name(
+            r"Local\corvid-pane-0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!valid_pane_shm_name("/tmp/evil"));
+        assert!(!valid_pane_shm_name(
+            "/cvp-0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!valid_pane_shm_name("/cvp-bad\0name"));
+
+        assert!(valid_pane_status_summary("src/lib.rs:42 · Step 3/7"));
+        assert!(!valid_pane_status_summary("bad\x1b[31m"));
+        assert!(!valid_pane_status_summary(&"x".repeat(257)));
+
+        let rect = PanePixelRect {
+            x: 10,
+            y: 20,
+            width: 90,
+            height: 80,
+        };
+        assert!(valid_pane_pixel_rect(&rect, 100, 100));
+        assert!(!valid_pane_pixel_rect(&rect, 99, 100));
+        assert!(!valid_pane_pixel_rect(
+            &PanePixelRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 10,
+            },
+            100,
+            100,
+        ));
     }
 }

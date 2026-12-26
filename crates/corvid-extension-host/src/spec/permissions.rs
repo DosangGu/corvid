@@ -37,6 +37,8 @@ pub enum PluginPermission {
     UiCommands,
     #[serde(rename = "ui.surface")]
     UiSurface,
+    #[serde(rename = "ui.pane")]
+    UiPane,
     #[serde(rename = "ui.notifications")]
     UiNotifications,
 }
@@ -88,6 +90,7 @@ impl PluginPermission {
         Self::UiSettings,
         Self::UiCommands,
         Self::UiSurface,
+        Self::UiPane,
         Self::UiNotifications,
     ];
 
@@ -108,6 +111,7 @@ impl PluginPermission {
             Self::UiSettings => "ui.settings",
             Self::UiCommands => "ui.commands",
             Self::UiSurface => "ui.surface",
+            Self::UiPane => "ui.pane",
             Self::UiNotifications => "ui.notifications",
         }
     }
@@ -129,6 +133,7 @@ impl PluginPermission {
             "ui.settings" => Some(Self::UiSettings),
             "ui.commands" => Some(Self::UiCommands),
             "ui.surface" => Some(Self::UiSurface),
+            "ui.pane" => Some(Self::UiPane),
             "ui.notifications" => Some(Self::UiNotifications),
             _ => None,
         }
@@ -151,6 +156,7 @@ impl PluginPermission {
             | Self::UiSettings
             | Self::UiCommands
             | Self::UiSurface
+            | Self::UiPane
             | Self::UiNotifications => PermissionTargetScope::None,
         }
     }
@@ -173,6 +179,7 @@ impl PluginPermission {
             | Self::UiSettings
             | Self::UiCommands
             | Self::UiSurface
+            | Self::UiPane
             | Self::UiNotifications => CapabilityBoundary::LocalState,
         }
     }

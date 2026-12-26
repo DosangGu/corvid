@@ -658,7 +658,10 @@ impl DesktopWindows {
             }
             ExtensionHostEvent::FocusRequested { .. }
             | ExtensionHostEvent::PluginConnected { .. }
-            | ExtensionHostEvent::PluginDisconnected { .. } => {}
+            | ExtensionHostEvent::PluginDisconnected { .. }
+            | ExtensionHostEvent::PaneSurfaceAttached { .. }
+            | ExtensionHostEvent::PaneFramePresented { .. }
+            | ExtensionHostEvent::PaneHostActionRequested { .. } => {}
         }
     }
 }

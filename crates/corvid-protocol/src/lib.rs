@@ -91,21 +91,25 @@ pub const HUB_EVENTS_CAPABILITY: &str = "hub.events.v1";
 pub const HUB_ACTIONS_CAPABILITY: &str = "hub.actions.v1";
 pub const EXTENSION_HOST_CAPABILITY: &str = "extension_host.v1";
 pub const EXTENSION_SERVICE_BUS_CAPABILITY: &str = "extension_service_bus.v1";
+pub const EXTENSION_PLUGIN_PANES_CAPABILITY: &str = "extension_plugin_panes.v1";
 pub const DESKTOP_FOCUS_TARGET_CAPABILITY: &str = "desktop_focus_target.v1";
 pub const WORKSPACE_MEDIATION_CAPABILITY: &str = "corvid.workspace_mediation.v1";
 pub const REMOTE_SERVICE_BUS_CAPABILITY: &str = "corvid.remote_service_bus.v1";
 pub const PLUGIN_PANES_CAPABILITY: &str = "plugin_panes.v1";
 pub use extension::{
     MAX_DYNAMIC_COMMANDS_PER_PLUGIN, MAX_GIT_OUTPUT_BYTES, MAX_HTTP_DOMAINS_PER_PLUGIN,
-    MAX_LAUNCHER_ARGV_BYTES, MAX_LAUNCHER_ARGV_ITEMS, MAX_PLUGIN_PANE_STATE_BYTES,
+    MAX_LAUNCHER_ARGV_BYTES, MAX_LAUNCHER_ARGV_ITEMS, MAX_PLUGIN_PANE_CLIPBOARD_BYTES,
+    MAX_PLUGIN_PANE_DIRTY_RECTS, MAX_PLUGIN_PANE_IME_TEXT_BYTES, MAX_PLUGIN_PANE_SHM_NAME_BYTES,
+    MAX_PLUGIN_PANE_STATE_BYTES, MAX_PLUGIN_PANE_STATUS_SUMMARY_BYTES, MAX_PLUGIN_PANE_SURFACE_DIM,
     MAX_PLUGIN_PANE_TITLE_BYTES, MAX_SCM_OUTPUT_BYTES, MAX_SERVICE_PAYLOAD_BYTES,
     MAX_SERVICE_TOPICS_PER_SUB, MAX_SERVICES_PER_PLUGIN, MAX_WORKSPACE_DIR_ENTRIES,
     MAX_WORKSPACE_READ_BYTES, is_shell_wrapper, sanitize_fault_message, valid_command_id,
     valid_command_title, valid_http_domain, valid_item_id, valid_launch_plugin_pane,
-    valid_launcher_argv, valid_plugin_id, valid_plugin_pane_create, valid_plugin_pane_state,
+    valid_launcher_argv, valid_pane_pixel_rect, valid_pane_shm_name, valid_pane_status_summary,
+    valid_plugin_id, valid_plugin_pane_create, valid_plugin_pane_state,
     valid_plugin_pane_state_json, valid_plugin_pane_title, valid_register_plugin_commands,
     valid_service_id, valid_service_method, valid_service_topic, valid_storage_key,
-    valid_view_kind, valid_workspace_relative_path,
+    valid_surface_dimensions, valid_view_kind, valid_workspace_relative_path,
 };
 pub const TERMINAL_IMAGE_MAX_BYTES: usize = RENDER_LIMIT - 64 * 1024;
 pub const TERMINAL_IMAGE_MAX_DIMENSION: u32 = 4096;

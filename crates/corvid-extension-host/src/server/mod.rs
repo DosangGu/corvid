@@ -19,7 +19,9 @@ use corvid_protocol::local::{
 };
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    HubEventBatch, ServiceCallRequest, ServiceEventBatch, ServiceProviderChanged, ServiceResponse,
+    AttachPluginPane, ConfigurePaneSurface, DetachPluginPane, HubEventBatch, OpenPluginPane,
+    PaneFrameAck, PaneHostRequest, PaneInputEvent, PluginPaneOpened, PresentPaneFrame,
+    ServiceCallRequest, ServiceEventBatch, ServiceProviderChanged, ServiceResponse,
     WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirRequest,
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
@@ -95,7 +97,7 @@ pub struct PluginNotificationDismissRequest {
     pub notification_id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ExtensionHostEvent {
     PluginConnected {
         plugin_id: String,
@@ -119,6 +121,19 @@ pub enum ExtensionHostEvent {
     SessionRestoreRequested(SessionRestoreRequest),
     NotificationRequested(PluginNotificationRequest),
     NotificationDismissRequested(PluginNotificationDismissRequest),
+    PaneSurfaceAttached {
+        plugin_id: String,
+        instance_id: Uuid,
+        generation: u64,
+    },
+    PaneFramePresented {
+        plugin_id: String,
+        frame: PresentPaneFrame,
+    },
+    PaneHostActionRequested {
+        plugin_id: String,
+        request: PaneHostRequest,
+    },
 }
 
 pub(super) enum OutboundCommand {
@@ -127,6 +142,11 @@ pub(super) enum OutboundCommand {
     ServiceEvents(ServiceEventBatch),
     HubEvents(HubEventBatch),
     ServiceProviderChanged(ServiceProviderChanged),
+    AttachPluginPane(AttachPluginPane),
+    DetachPluginPane(DetachPluginPane),
+    ConfigurePaneSurface(ConfigurePaneSurface),
+    PaneFrameAck(PaneFrameAck),
+    PaneInputEvent(PaneInputEvent),
 }
 
 pub(super) struct ReplyCommand {
@@ -139,9 +159,25 @@ pub(super) type ReplyPair = (async_channel::Sender<ReplyCommand>, ReplyCommand);
 
 pub(super) struct PeerEntry {
     generation: Uuid,
-    tx: async_channel::Sender<OutboundCommand>,
+    pub(super) tx: async_channel::Sender<OutboundCommand>,
     retire_tx: async_channel::Sender<bool>,
     pub(super) reply_tx: async_channel::Sender<ReplyCommand>,
+}
+
+impl PeerEntry {
+    pub(super) fn generation(&self) -> Uuid {
+        self.generation
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountedPaneState {
+    pub plugin_id: String,
+    pub peer_generation: Uuid,
+    pub surface_generation: u64,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub in_flight_frame: Option<u64>,
 }
 
 pub(super) struct ServiceSubscription {
@@ -186,6 +222,17 @@ pub trait ExtensionHostMediator: Send + Sync {
         ))
     }
 
+    fn open_plugin_pane(
+        &self,
+        _plugin_id: &str,
+        _req: OpenPluginPane,
+    ) -> Result<PluginPaneOpened, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "opening plugin panes is unavailable on this host",
+        ))
+    }
+
     fn workspace_read_file(
         &self,
         req: WorkspaceReadFileRequest,
@@ -203,6 +250,17 @@ pub trait ExtensionHostMediator: Send + Sync {
 pub struct UnavailableMediator;
 
 impl ExtensionHostMediator for UnavailableMediator {
+    fn open_plugin_pane(
+        &self,
+        _plugin_id: &str,
+        _req: OpenPluginPane,
+    ) -> Result<PluginPaneOpened, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "opening plugin panes is unavailable on this host",
+        ))
+    }
+
     fn workspace_read_file(
         &self,
         _req: WorkspaceReadFileRequest,
@@ -245,6 +303,7 @@ pub(super) struct ServerInner {
     pub(super) inflight_bg_rpcs_by_plugin: HashMap<String, usize>,
     pub(super) peers: HashMap<String, PeerEntry>,
     pub(super) dynamic_commands: HashMap<String, (Uuid, Vec<CommandEntryState>)>,
+    pub(super) mounted_panes: HashMap<Uuid, MountedPaneState>,
     pub(super) pending_actions: HashMap<String, Vec<String>>,
     pub(super) notification_rates: HashMap<String, VecDeque<Instant>>,
     service_providers: HashMap<String, (String, Uuid)>,
@@ -346,6 +405,7 @@ impl ExtensionServer {
             inflight_bg_rpcs_by_plugin: HashMap::new(),
             peers: HashMap::new(),
             dynamic_commands: HashMap::new(),
+            mounted_panes: HashMap::new(),
             pending_actions: HashMap::new(),
             notification_rates: HashMap::new(),
             service_providers: HashMap::new(),

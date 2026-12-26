@@ -18,8 +18,8 @@ use corvid_protocol::wire::{
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
-    EXTENSION_HOST_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY, FrameRole, PeerRole,
-    ProtocolFault, check_hello_result, hello,
+    EXTENSION_HOST_CAPABILITY, EXTENSION_PLUGIN_PANES_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY,
+    FrameRole, PeerRole, ProtocolFault, check_hello_result, hello,
 };
 use uuid::Uuid;
 
@@ -37,9 +37,9 @@ const SDK_RPC_TIMEOUT: Duration = Duration::from_secs(20);
 const EVENT_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 
 type ReplyTx<T> = async_channel::Sender<Result<T, SdkError>>;
-type ReadyInfo = (Vec<PluginPermission>, bool, Option<u32>);
+type ReadyInfo = (Vec<PluginPermission>, bool, bool, Option<u32>);
 
-enum Outbound {
+pub(crate) enum Outbound {
     Rpc { body: Body, reply: ReplyTx<Body> },
     OneWay { body: Body, reply: ReplyTx<()> },
 }
@@ -49,6 +49,7 @@ pub struct HostClient {
     plugin_id: String,
     granted: Vec<PluginPermission>,
     supports_service_bus: bool,
+    supports_plugin_panes: bool,
     host_pid: Option<u32>,
     tx: async_channel::Sender<Outbound>,
 }
@@ -162,13 +163,14 @@ impl HostClient {
         })
         .map_err(|e| SdkError::Connection(e.to_string()))?;
 
-        let (granted, supports_service_bus, host_pid) =
+        let (granted, supports_service_bus, supports_plugin_panes, host_pid) =
             ready_rx.recv_blocking().map_err(|_| SdkError::Closed)??;
         Ok((
             Self {
                 plugin_id: plugin_id_owned,
                 granted,
                 supports_service_bus,
+                supports_plugin_panes,
                 host_pid,
                 tx: cmd_tx,
             },
@@ -184,12 +186,16 @@ impl HostClient {
         self.supports_service_bus
     }
 
+    pub fn supports_plugin_panes(&self) -> bool {
+        self.supports_plugin_panes
+    }
+
     /// OS process ID of the connected ExtensionHost peer, when authenticated by the local transport.
     pub fn host_pid(&self) -> Option<u32> {
         self.host_pid
     }
 
-    fn call_rpc_sync<T>(
+    pub(crate) fn call_rpc_sync<T>(
         &self,
         body: Body,
         decode: impl FnOnce(Body) -> Result<T, SdkError>,
@@ -205,7 +211,7 @@ impl HostClient {
         decode(body)
     }
 
-    async fn call_rpc_async<T>(
+    pub(crate) async fn call_rpc_async<T>(
         &self,
         body: Body,
         decode: impl FnOnce(Body) -> Result<T, SdkError>,
@@ -1214,8 +1220,17 @@ async fn run_host_session(
         .capabilities
         .iter()
         .any(|c| c == EXTENSION_SERVICE_BUS_CAPABILITY);
+    let supports_plugin_panes = session
+        .capabilities
+        .iter()
+        .any(|c| c == EXTENSION_PLUGIN_PANES_CAPABILITY);
     let _ = ready_tx
-        .send(Ok((granted, supports_service_bus, host_pid)))
+        .send(Ok((
+            granted,
+            supports_service_bus,
+            supports_plugin_panes,
+            host_pid,
+        )))
         .await;
 
     // Dedicated reader task so CompioFrameReader is never cancelled mid-frame by select!.
@@ -1344,7 +1359,12 @@ async fn run_host_session(
                             stage_event(&event_tx, &event_rx, HostEvent::HubEvents(events));
                         }
                     }
-                    _ => {}
+                    Some(other) => {
+                        if let Some(pane_ev) = crate::pane::decode_pane_host_event(other) {
+                            stage_event(&event_tx, &event_rx, HostEvent::Pane(pane_ev));
+                        }
+                    }
+                    None => {}
                 }
             }
             outbound = cmd_rx.recv() => {

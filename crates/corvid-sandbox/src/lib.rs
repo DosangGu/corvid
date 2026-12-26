@@ -18,6 +18,7 @@ pub const ENV_HOST_LIFETIME_STDIN: &str = "CORVID_HOST_LIFETIME_STDIN";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxProfile {
     Strict,
+    OffscreenPane,
     UiSurface,
 }
 
@@ -355,6 +356,15 @@ mod tests {
         assert!(!strict_keys.iter().any(|k| k == "AWS_SECRET_ACCESS_KEY"));
         assert!(!strict_keys.iter().any(|k| k == "DISPLAY"));
         assert!(strict_keys.iter().any(|k| k == "CORVID_PLUGIN_ID"));
+
+        let mut offscreen_policy = base_policy.clone();
+        offscreen_policy.profile = SandboxProfile::OffscreenPane;
+        let offscreen_env = build_scrubbed_env(&offscreen_policy);
+        assert!(
+            !offscreen_env.iter().any(|(k, _)| k == "DISPLAY"),
+            "OffscreenPane must never inherit display variables"
+        );
+        assert!(offscreen_env.iter().any(|(k, _)| k == "CORVID_PLUGIN_ID"));
 
         let mut ui_policy = base_policy;
         ui_policy.profile = SandboxProfile::UiSurface;

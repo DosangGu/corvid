@@ -1419,6 +1419,7 @@ dependencies = [
  "corvid-sandbox",
  "flate2",
  "hex",
+ "libc",
  "nix 0.32.0",
  "semver",
  "serde",
@@ -1428,6 +1429,7 @@ dependencies = [
  "tempfile",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

@@ -170,7 +170,7 @@ pub struct PluginNotification {
     pub action: Option<PluginNotificationAction>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HostEvent {
     ActionInvoked {
         action_id: String,
@@ -184,4 +184,5 @@ pub enum HostEvent {
         provider_plugin_id: Option<String>,
     },
     HubEvents(Vec<HubEvent>),
+    Pane(crate::pane::PaneHostEvent),
 }

@@ -57,16 +57,27 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         escape_sbpl_string(&install_dir)
     );
 
-    if policy.profile == SandboxProfile::UiSurface {
-        sbpl.push_str(
-            "(allow process-info*)\n\
-             (allow mach-register)\n\
-             (allow mach-lookup (global-name-prefix \"com.apple.\"))\n\
-             (allow iokit-open)\n\
-             (allow iokit-get-properties)\n\
-             (allow ipc-posix-shm*)\n\
-             (allow user-preference-read)\n",
-        );
+    match policy.profile {
+        SandboxProfile::Strict => {}
+        SandboxProfile::OffscreenPane => {
+            sbpl.push_str(
+                "(allow mach-lookup\n\
+                   (global-name \"com.apple.FontServer\")\n\
+                   (global-name \"com.apple.fonts\"))\n\
+                 (allow ipc-posix-shm*)\n",
+            );
+        }
+        SandboxProfile::UiSurface => {
+            sbpl.push_str(
+                "(allow process-info*)\n\
+                 (allow mach-register)\n\
+                 (allow mach-lookup (global-name-prefix \"com.apple.\"))\n\
+                 (allow iokit-open)\n\
+                 (allow iokit-get-properties)\n\
+                 (allow ipc-posix-shm*)\n\
+                 (allow user-preference-read)\n",
+            );
+        }
     }
 
     sbpl.push_str(
@@ -107,6 +118,13 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         {
             ro_paths.push(canonical_or_orig(bundle));
         }
+    }
+    if policy.profile == SandboxProfile::OffscreenPane
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        ro_paths.push(canonical_or_orig(
+            &PathBuf::from(home).join("Library/Fonts"),
+        ));
     }
     for p in &policy.extra_ro_dirs {
         ro_paths.push(canonical_or_orig(p));
@@ -221,6 +239,7 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
             backend: "seatbelt".to_owned(),
             detail: Some(match policy.profile {
                 SandboxProfile::Strict => "Seatbelt strict profile".to_owned(),
+                SandboxProfile::OffscreenPane => "Seatbelt offscreen-pane profile".to_owned(),
                 SandboxProfile::UiSurface => "Seatbelt ui-surface profile".to_owned(),
             }),
         },
@@ -255,6 +274,32 @@ mod tests {
         assert!(profile.contains("(allow process-exec"));
         assert!(profile.contains("(subpath \"/bin\")"));
         assert!(profile.contains("(subpath \"/usr/bin\")"));
+        assert!(profile.contains("(deny network-outbound (remote ip))"));
+    }
+
+    #[test]
+    fn sbpl_offscreen_pane_allows_fonts_and_shm_without_window_server() {
+        let policy = SandboxPolicy {
+            plugin_id: "corvid.offscreen-pane".to_owned(),
+            profile: SandboxProfile::OffscreenPane,
+            fallback: SandboxFallback::FailClosed,
+            executable_path: PathBuf::from("/tmp/plugins/pane/run"),
+            args: Vec::new(),
+            current_dir: None,
+            install_dir: PathBuf::from("/tmp/plugins/pane"),
+            runtime_dir: PathBuf::from("/tmp/r/ext"),
+            plugin_data_dir: PathBuf::from("/tmp/r/plugin-data/corvid.offscreen-pane"),
+            extra_ro_dirs: Vec::new(),
+            env: Vec::new(),
+        };
+
+        let profile = build_sbpl_profile(&policy);
+        assert!(profile.contains("(allow ipc-posix-shm*)"));
+        assert!(profile.contains("com.apple.FontServer"));
+        assert!(profile.contains("com.apple.fonts"));
+        assert!(!profile.contains("(allow mach-register)"));
+        assert!(!profile.contains("(global-name-prefix \"com.apple.\")"));
+        assert!(!profile.contains("(allow iokit-open)"));
         assert!(profile.contains("(deny network-outbound (remote ip))"));
     }
 
