@@ -1016,6 +1016,114 @@ impl CodeReaderModel {
         canvas.fill_rect(0, 0, w, TOP_BAR_H, surface, 255);
         canvas.draw_hline(0, TOP_BAR_H - 1, w, border, 255);
 
+        let mut rx = w - 10;
+        let mut right_limit = w - 10;
+        let show_right = w >= 420;
+        if show_right {
+            let focus_r = Rect {
+                x: rx - 88,
+                y: 8,
+                w: 88,
+                h: 26,
+            };
+            canvas.fill_rounded_rect(focus_r.x, focus_r.y, focus_r.w, focus_r.h, 4, surface, 255);
+            canvas.stroke_rect(focus_r.x, focus_r.y, focus_r.w, focus_r.h, border, 255);
+            text_renderer.draw_text(
+                &mut canvas,
+                focus_r.x + 8,
+                focus_r.y + 5,
+                "Focus Agent",
+                11.0,
+                16.0,
+                fg,
+                false,
+            );
+            self.hits.focus_agent = focus_r;
+            rx = focus_r.x - 6;
+
+            let follow_label = if self.following_agent {
+                "Follow"
+            } else {
+                "Detour"
+            };
+            let follow_r = Rect {
+                x: rx - 62,
+                y: 8,
+                w: 62,
+                h: 26,
+            };
+            let f_fill = if self.following_agent {
+                mix_rgb(surface, accent, 55)
+            } else {
+                surface
+            };
+            canvas.fill_rounded_rect(
+                follow_r.x, follow_r.y, follow_r.w, follow_r.h, 4, f_fill, 255,
+            );
+            canvas.stroke_rect(
+                follow_r.x,
+                follow_r.y,
+                follow_r.w,
+                follow_r.h,
+                if self.following_agent { accent } else { border },
+                255,
+            );
+            text_renderer.draw_text(
+                &mut canvas,
+                follow_r.x + 12,
+                follow_r.y + 5,
+                follow_label,
+                11.0,
+                16.0,
+                if self.following_agent { accent } else { fg },
+                false,
+            );
+            self.hits.follow_toggle = follow_r;
+            rx = follow_r.x - 6;
+
+            if w >= 520 {
+                let fwd_r = Rect {
+                    x: rx - 26,
+                    y: 8,
+                    w: 26,
+                    h: 26,
+                };
+                let back_r = Rect {
+                    x: fwd_r.x - 30,
+                    y: 8,
+                    w: 26,
+                    h: 26,
+                };
+                canvas.stroke_rect(back_r.x, back_r.y, back_r.w, back_r.h, border, 255);
+                canvas.stroke_rect(fwd_r.x, fwd_r.y, fwd_r.w, fwd_r.h, border, 255);
+                text_renderer.draw_text(
+                    &mut canvas,
+                    back_r.x + 8,
+                    back_r.y + 5,
+                    "<",
+                    12.0,
+                    16.0,
+                    fg,
+                    true,
+                );
+                text_renderer.draw_text(
+                    &mut canvas,
+                    fwd_r.x + 8,
+                    fwd_r.y + 5,
+                    ">",
+                    12.0,
+                    16.0,
+                    fg,
+                    true,
+                );
+                self.hits.history_back = back_r;
+                self.hits.history_fwd = fwd_r;
+                right_limit = back_r.x - 8;
+            } else {
+                right_limit = follow_r.x - 8;
+            }
+        }
+
         let mut tx = 10;
         for (label, target_mode, slot) in [
             ("Starter", ReaderMode::Starter, 0),
@@ -1024,6 +1132,9 @@ impl CodeReaderModel {
             ("Questions", ReaderMode::Questions, 3),
         ] {
             let tw = text_renderer.measure_text(label, 12.0, false) + 18;
+            if tx + tw > right_limit {
+                break;
+            }
             let rect = Rect {
                 x: tx,
                 y: 8,
@@ -1057,105 +1168,6 @@ impl CodeReaderModel {
             }
             tx += tw + 6;
         }
-
-        let mut rx = w - 10;
-        let focus_r = Rect {
-            x: rx - 88,
-            y: 8,
-            w: 88,
-            h: 26,
-        };
-        canvas.fill_rounded_rect(focus_r.x, focus_r.y, focus_r.w, focus_r.h, 4, surface, 255);
-        canvas.stroke_rect(focus_r.x, focus_r.y, focus_r.w, focus_r.h, border, 255);
-        text_renderer.draw_text(
-            &mut canvas,
-            focus_r.x + 8,
-            focus_r.y + 5,
-            "Focus Agent",
-            11.0,
-            16.0,
-            fg,
-            false,
-        );
-        self.hits.focus_agent = focus_r;
-        rx = focus_r.x - 6;
-
-        let follow_label = if self.following_agent {
-            "Follow"
-        } else {
-            "Detour"
-        };
-        let follow_r = Rect {
-            x: rx - 62,
-            y: 8,
-            w: 62,
-            h: 26,
-        };
-        let f_fill = if self.following_agent {
-            mix_rgb(surface, accent, 55)
-        } else {
-            surface
-        };
-        canvas.fill_rounded_rect(
-            follow_r.x, follow_r.y, follow_r.w, follow_r.h, 4, f_fill, 255,
-        );
-        canvas.stroke_rect(
-            follow_r.x,
-            follow_r.y,
-            follow_r.w,
-            follow_r.h,
-            if self.following_agent { accent } else { border },
-            255,
-        );
-        text_renderer.draw_text(
-            &mut canvas,
-            follow_r.x + 12,
-            follow_r.y + 5,
-            follow_label,
-            11.0,
-            16.0,
-            if self.following_agent { accent } else { fg },
-            false,
-        );
-        self.hits.follow_toggle = follow_r;
-        rx = follow_r.x - 6;
-
-        let fwd_r = Rect {
-            x: rx - 26,
-            y: 8,
-            w: 26,
-            h: 26,
-        };
-        let back_r = Rect {
-            x: fwd_r.x - 30,
-            y: 8,
-            w: 26,
-            h: 26,
-        };
-        canvas.stroke_rect(back_r.x, back_r.y, back_r.w, back_r.h, border, 255);
-        canvas.stroke_rect(fwd_r.x, fwd_r.y, fwd_r.w, fwd_r.h, border, 255);
-        text_renderer.draw_text(
-            &mut canvas,
-            back_r.x + 8,
-            back_r.y + 5,
-            "<",
-            12.0,
-            16.0,
-            fg,
-            true,
-        );
-        text_renderer.draw_text(
-            &mut canvas,
-            fwd_r.x + 8,
-            fwd_r.y + 5,
-            ">",
-            12.0,
-            16.0,
-            fg,
-            true,
-        );
-        self.hits.history_back = back_r;
-        self.hits.history_fwd = fwd_r;
 
         let mut content_y = TOP_BAR_H;
         if let Some(spot) = &self.pending_spotlight {
@@ -1214,16 +1226,9 @@ impl CodeReaderModel {
                 self.status_summary()
             )
         };
-        text_renderer.draw_text(
-            &mut canvas,
-            10,
-            sy + 3,
-            &status_text,
-            11.0,
-            18.0,
-            muted,
-            false,
-        );
+        canvas.with_clip(10, sy, (w - 20).max(0), STATUS_H, |c| {
+            text_renderer.draw_text(c, 10, sy + 3, &status_text, 11.0, 18.0, muted, false);
+        });
 
         PresentOptions {
             dirty_rects: Vec::new(),
@@ -1256,16 +1261,18 @@ impl CodeReaderModel {
             fg,
             false,
         );
-        text.draw_text(
-            canvas,
-            20,
-            top + 42,
-            "Choose scope, write an instruction, and launch your official CLI agent alongside this pane.",
-            12.0,
-            18.0,
-            muted,
-            false,
-        );
+        canvas.with_clip(20, top + 42, (w - 40).max(0), 20, |c| {
+            text.draw_text(
+                c,
+                20,
+                top + 42,
+                "Choose scope, write an instruction, and launch your official CLI agent alongside this pane.",
+                12.0,
+                18.0,
+                muted,
+                false,
+            );
+        });
 
         let mut sx = 20;
         for (label, kind, slot) in [
@@ -1328,19 +1335,24 @@ impl CodeReaderModel {
             canvas.fill_rounded_rect(20, cursor_y, box_w, panel_h, 6, surface, 255);
             canvas.stroke_rect(20, cursor_y, box_w, panel_h, border, 255);
             let mut ry = cursor_y + 8;
+            let text_w = (box_w - 20).max(0);
             if let Some(err) = &self.pr_error {
-                text.draw_text(canvas, 30, ry, err, 11.0, 16.0, muted, false);
+                canvas.with_clip(30, ry, text_w, panel_h - 32, |c| {
+                    text.draw_text(c, 30, ry, err, 11.0, 16.0, muted, false);
+                });
             } else if self.pr_list.is_empty() {
-                text.draw_text(
-                    canvas,
-                    30,
-                    ry,
-                    "No open pull requests loaded from scm.pr.v1.",
-                    11.0,
-                    16.0,
-                    muted,
-                    false,
-                );
+                canvas.with_clip(30, ry, text_w, 18, |c| {
+                    text.draw_text(
+                        c,
+                        30,
+                        ry,
+                        "No open pull requests loaded from scm.pr.v1.",
+                        11.0,
+                        16.0,
+                        muted,
+                        false,
+                    );
+                });
             } else {
                 for pr in self.pr_list.iter().take(3) {
                     let row = Rect {
@@ -1392,16 +1404,18 @@ impl CodeReaderModel {
                 }
             }
             if !self.can_post_pr_comment {
-                text.draw_text(
-                    canvas,
-                    30,
-                    cursor_y + panel_h - 20,
-                    "Read-only PR mode (opt-in write.pr_comment not granted)",
-                    10.0,
-                    14.0,
-                    muted,
-                    false,
-                );
+                canvas.with_clip(30, cursor_y + panel_h - 20, text_w, 16, |c| {
+                    text.draw_text(
+                        c,
+                        30,
+                        cursor_y + panel_h - 20,
+                        "Read-only PR mode (opt-in write.pr_comment not granted)",
+                        10.0,
+                        14.0,
+                        muted,
+                        false,
+                    );
+                });
             }
             cursor_y += panel_h + 10;
         }
@@ -1423,15 +1437,14 @@ impl CodeReaderModel {
         } else {
             fg
         };
-        text.draw_text(
-            canvas,
+        canvas.with_clip(
             30,
             cursor_y + 10,
-            &displayed,
-            13.0,
-            18.0,
-            color,
-            false,
+            (box_w - 20).max(0),
+            (input_h - 16).max(0),
+            |c| {
+                text.draw_text(c, 30, cursor_y + 10, &displayed, 13.0, 18.0, color, false);
+            },
         );
 
         let mut px = 20;

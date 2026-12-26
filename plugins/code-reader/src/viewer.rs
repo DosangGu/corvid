@@ -585,8 +585,8 @@ impl FileViewerModel {
         };
 
         let badge_w = text_renderer.measure_text(&syntax_badge, 11.0, true) + 14;
-        let badge_x = (right_x - badge_w).max(160);
-        if badge_x > 160 {
+        let badge_x = right_x - badge_w;
+        let title_right = if badge_x > 140 {
             canvas.fill_rounded_rect(
                 badge_x,
                 10,
@@ -606,12 +606,17 @@ impl FileViewerModel {
                 accent,
                 true,
             );
-        }
+            badge_x
+        } else {
+            right_x
+        };
 
-        let title_clip_w = (badge_x - 16).max(60);
-        canvas.with_clip(12, 0, title_clip_w, HEADER_HEIGHT_PX, |c| {
-            text_renderer.draw_text(c, 12, 10, path_label, FONT_SIZE_PX, 20.0, fg, true);
-        });
+        let title_clip_w = (title_right - 18).max(0);
+        if title_clip_w > 16 {
+            canvas.with_clip(12, 0, title_clip_w, HEADER_HEIGHT_PX, |c| {
+                text_renderer.draw_text(c, 12, 10, path_label, FONT_SIZE_PX, 20.0, fg, true);
+            });
+        }
 
         // Body
         let body_y = HEADER_HEIGHT_PX;

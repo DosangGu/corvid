@@ -837,8 +837,11 @@ pub(super) async fn attach_session(
     publish_connected_session(shared, host.clone(), &endpoint, link.session());
 
     let restoring = matches!(target, AttachTarget::Restore(_));
-    let offer_recovery =
-        !reconnecting_terminal && !matches!(target, AttachTarget::RestoreSessions { .. });
+    let is_plugin_target =
+        is_plugin_pane_target(&target, shared.snapshot().ui.inventory.as_deref());
+    let offer_recovery = !reconnecting_terminal
+        && !is_plugin_target
+        && !matches!(target, AttachTarget::RestoreSessions { .. });
     let opening_pane = matches!(target, AttachTarget::OpenPane { .. });
     target = match finalize_attach_target(target, &endpoint, &mut link, terminal, shared).await? {
         Ok(resolved) => resolved,
@@ -846,7 +849,8 @@ pub(super) async fn attach_session(
     };
 
     let grid = sizes.borrow().2;
-    let resume = terminal.is_none()
+    let resume = !is_plugin_target
+        && terminal.is_none()
         && !restoring
         && !reconnect_attempt
         && shared.snapshot().ui.restore_results.is_empty();
@@ -1092,6 +1096,15 @@ pub(super) fn valid_route(route: &RouteToken) -> bool {
         && (route.terminal_id.is_empty() || Uuid::parse_str(&route.terminal_id).is_ok())
 }
 
+pub(super) fn is_plugin_pane_target(target: &AttachTarget, inventory: Option<&Inventory>) -> bool {
+    match target {
+        AttachTarget::Pane(view, false) => {
+            inventory.is_some_and(|inventory| inventory.is_plugin_pane(view))
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn validate_selection(view: &ViewSelection) -> Result<()> {
     Uuid::parse_str(&view.workspace_id)?;
     Uuid::parse_str(&view.tab_id)?;
@@ -1134,5 +1147,74 @@ mod tests {
         assert!(
             attach_capabilities(&AttachTarget::Default).contains(&PLUGIN_PANES_CAPABILITY.into())
         );
+    }
+
+    #[test]
+    fn is_plugin_pane_target_skips_resume_and_recovery_for_plugin_panes() {
+        use corvid_protocol::wire::{
+            LayoutNodeState, PluginPaneState, TabState, WorkspaceState, layout_node_state,
+        };
+
+        let ws_id = Uuid::new_v4().to_string();
+        let tab_id = Uuid::new_v4().to_string();
+        let plugin_pane_id = Uuid::new_v4().to_string();
+        let term_pane_id = Uuid::new_v4().to_string();
+        let inv = Inventory {
+            workspaces: vec![WorkspaceState {
+                workspace_id: ws_id.clone(),
+                label: "Main".into(),
+                tabs: vec![TabState {
+                    tab_id: tab_id.clone(),
+                    label: "Tab 1".into(),
+                    manual_name: None,
+                    nodes: vec![
+                        LayoutNodeState {
+                            body: Some(layout_node_state::Body::PaneId(plugin_pane_id.clone())),
+                            title: "Code Reader".into(),
+                            plugin_pane: Some(PluginPaneState {
+                                plugin_id: "corvid.code-reader".into(),
+                                view_kind: "code_reader".into(),
+                                state_json: None,
+                                status_summary: None,
+                            }),
+                            resume_info: None,
+                            saved_snapshot_unix_secs: None,
+                        },
+                        LayoutNodeState {
+                            body: Some(layout_node_state::Body::PaneId(term_pane_id.clone())),
+                            title: "Shell".into(),
+                            plugin_pane: None,
+                            resume_info: None,
+                            saved_snapshot_unix_secs: None,
+                        },
+                    ],
+                }],
+            }],
+            ..Inventory::default()
+        };
+
+        let plugin_sel = ViewSelection {
+            workspace_id: ws_id.clone(),
+            tab_id: tab_id.clone(),
+            pane_id: plugin_pane_id,
+        };
+        let term_sel = ViewSelection {
+            workspace_id: ws_id,
+            tab_id,
+            pane_id: term_pane_id,
+        };
+        assert!(is_plugin_pane_target(
+            &AttachTarget::Pane(plugin_sel.clone(), false),
+            Some(&inv)
+        ));
+        assert!(!is_plugin_pane_target(
+            &AttachTarget::Pane(plugin_sel, true),
+            Some(&inv)
+        ));
+        assert!(!is_plugin_pane_target(
+            &AttachTarget::Pane(term_sel, false),
+            Some(&inv)
+        ));
+        assert!(!is_plugin_pane_target(&AttachTarget::Default, Some(&inv)));
     }
 }

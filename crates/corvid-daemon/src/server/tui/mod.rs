@@ -328,12 +328,13 @@ struct ClientEvents {
 impl TuiConnection<'_> {
     async fn run(mut self, incoming: &mut Incoming) -> Result<ParkedTerminal> {
         self.sync_pane_stream().await;
-        if self.active.is_plugin_pane() && !self.workspace_ui {
+        let renders_plugin_tui = !self.workspace_ui && !self.pane_stream_enabled;
+        if self.active.is_plugin_pane() && renders_plugin_tui {
             self.render_plugin_tui().await?;
         }
         loop {
             if self.active.is_plugin_pane() {
-                let watch_display = !self.workspace_ui;
+                let watch_display = renders_plugin_tui;
                 corvid_async::select! {
                     biased;
                     _ = &mut self.client_events.disconnected => {
@@ -1166,7 +1167,7 @@ impl TuiConnection<'_> {
             paste_discarded,
         };
         self.send(request_id, Body::ViewChanged(view)).await?;
-        if self.active.is_plugin_pane() && !self.workspace_ui {
+        if self.active.is_plugin_pane() && !self.workspace_ui && !self.pane_stream_enabled {
             self.render_plugin_tui().await?;
         }
         Ok(())
@@ -1254,7 +1255,7 @@ impl TuiConnection<'_> {
                             .and_then(|v| v.cell_height_px)
                             .unwrap_or(0);
                         self.workspaces.record_view(&self.active).await;
-                        if !self.workspace_ui {
+                        if !self.workspace_ui && !self.pane_stream_enabled {
                             self.render_plugin_tui().await?;
                         }
                     }
@@ -1266,7 +1267,7 @@ impl TuiConnection<'_> {
                     .await?;
             }
             Body::RedrawView(_) => {
-                if !self.workspace_ui {
+                if !self.workspace_ui && !self.pane_stream_enabled {
                     self.render_plugin_tui().await?;
                 }
             }
@@ -1401,6 +1402,7 @@ impl TuiConnection<'_> {
             &display,
             &screens,
         );
+        self.plugin_tui_render_gen = self.plugin_tui_render_gen.wrapping_add(1).max(1);
         self.plugin_tui_frame_id = self.plugin_tui_frame_id.wrapping_add(1);
         let header = RenderHeader {
             host_id: self.session.host_id.clone(),
