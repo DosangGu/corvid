@@ -263,6 +263,20 @@ impl Session {
                     ))
                 }
             }
+            (PeerRole::Tui, Body::UpdatePluginPane(_)) => {
+                if self
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == crate::PLUGIN_PANES_CAPABILITY)
+                {
+                    Ok(body)
+                } else {
+                    Err(ProtocolFault::new(
+                        "UnsupportedCapability",
+                        "plugin panes were not negotiated",
+                    ))
+                }
+            }
             (PeerRole::Tui, Body::RestoreWorkspace(_)) => Ok(body),
             (
                 PeerRole::Tui | PeerRole::Control | PeerRole::Hub | PeerRole::Extension,

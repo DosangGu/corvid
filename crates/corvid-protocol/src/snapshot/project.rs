@@ -326,6 +326,7 @@ mod tests {
                                     osc_7577: true,
                                 }),
                                 saved_snapshot_unix_secs: None,
+                                plugin_pane: None,
                                 body: Some(NodeBody::PaneId(empty_resumable_pane.to_string())),
                             },
                             LayoutNodeState {
@@ -407,6 +408,7 @@ mod tests {
                             body: Some(NodeBody::PaneId(pane_id.to_string())),
                             resume_info: None,
                             saved_snapshot_unix_secs: None,
+                            plugin_pane: None,
                         }],
                         ..Default::default()
                     }],

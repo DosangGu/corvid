@@ -19,6 +19,7 @@ pub(crate) use handle::{Action, AttachSpec, Event, Render, TerminalHandle, worke
 pub(crate) use launch::{Launch, LaunchScope, RetainedTerminal};
 pub use pty::TerminalPty;
 pub use screen::TerminalScreen;
+pub(crate) use ui::composition::render_plugin_tui_frame;
 pub(crate) use ui::keys::{InputMode, Keymap, TabCommand};
 pub(crate) use ui::navigation::Mouse;
 pub(crate) use ui::status::TuiViewport;

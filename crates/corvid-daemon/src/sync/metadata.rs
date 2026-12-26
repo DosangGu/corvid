@@ -226,6 +226,10 @@ pub(crate) struct MetadataUpdates(
 );
 
 impl MetadataUpdates {
+    pub(crate) fn subscribe_display(&self) -> watch::Receiver<DisplayLayout> {
+        self.1.subscribe()
+    }
+
     pub(crate) fn saved_program_resume(&self, pane: Uuid) -> Option<SavedProgramResume> {
         self.0.borrow().program_resumes.get(&pane).cloned()
     }

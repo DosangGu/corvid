@@ -72,7 +72,9 @@ impl Workspaces {
             let locations: Vec<_> = layout
                 .locations()
                 .filter(|location| {
-                    location.workspace == workspace && pane.is_none_or(|pane| location.pane == pane)
+                    location.workspace == workspace
+                        && !layout.is_plugin_pane(*location)
+                        && pane.is_none_or(|pane| location.pane == pane)
                 })
                 .collect();
             if locations.is_empty() {
@@ -260,7 +262,8 @@ impl Workspaces {
                 let layout = registry.metadata.layout();
                 let mut candidates = Vec::new();
                 for location in layout.locations() {
-                    if registry.has_live_at(location)
+                    if layout.is_plugin_pane(location)
+                        || registry.has_live_at(location)
                         || registry.restores.contains_key(&location.pane)
                     {
                         continue;
@@ -1095,6 +1098,7 @@ mod tests {
                         offer_recovery: false,
                         terminal_colors: None,
                         palette_shortcut_hint: None,
+                        plugin_panes_enabled: false,
                     },
                     None,
                 )

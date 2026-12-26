@@ -209,10 +209,10 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         .detach();
         app_windows.watch_installed_version(cx);
         app_windows.start_notifications(cx);
-        app_windows.restore(destination, ready_directory, options.restore_window, cx);
         if let Err(error) = app_windows.start_plugin_services(cx) {
             eprintln!("Could not start plugin services: {error:#}");
         }
+        app_windows.restore(destination, ready_directory, options.restore_window, cx);
         cx.activate(true);
     });
 

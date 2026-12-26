@@ -1047,6 +1047,7 @@ impl Client<'_> {
                 expected_view_revision: Some(self.route.view_revision),
                 target: Some(target),
                 launch,
+                plugin_pane: None,
             }),
             Operation::View,
         )

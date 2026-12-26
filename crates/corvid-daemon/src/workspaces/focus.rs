@@ -1,12 +1,12 @@
 use std::time::Instant;
 
-use corvid_core::InputRoute;
 use corvid_core::layout::Location;
 use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use uuid::Uuid;
 
 use super::{
-    Active, Registry, Reply, ReservedSwitch, Workspaces, no_client, open_pane, target_gone,
+    Active, ClientRoute, Registry, Reply, ReservedSwitch, ReservedSwitchTerminal, Workspaces,
+    no_client, open_pane, target_gone,
 };
 use crate::terminal::InputMode;
 
@@ -34,7 +34,7 @@ pub(crate) struct FocusRejected {
 
 pub(crate) enum FocusRecovery {
     Unchanged,
-    Restored(InputRoute),
+    Restored(ClientRoute),
     Lost,
 }
 
@@ -86,17 +86,27 @@ impl Workspaces {
             }
             Prepared::Move(destination, reserved) => (destination, *reserved),
         };
-        let mut reservation = reserved.reservation;
+        let ReservedSwitch::Terminal(term) = reserved else {
+            unreachable!("focus destination must be a terminal");
+        };
+        let ReservedSwitchTerminal {
+            location: reserved_location,
+            terminal: reserved_terminal,
+            spec: reserved_spec,
+            events: reserved_events,
+            mut reservation,
+            ..
+        } = *term;
         let result = self
             .switch_focus(
                 old,
                 target,
                 destination,
                 (
-                    reserved.location,
-                    reserved.terminal,
-                    reserved.spec,
-                    reserved.events,
+                    reserved_location,
+                    reserved_terminal,
+                    reserved_spec,
+                    reserved_events,
                 ),
             )
             .await;
@@ -121,7 +131,7 @@ impl Workspaces {
         self.transaction(move |registry, workspaces| {
             let destination = registry.focus_destination(&target)?;
             registry.require_route(old.route)?;
-            if old.route.terminal_id == destination.terminal {
+            if old.route.terminal_id == Some(destination.terminal) {
                 return Ok(Prepared::Current);
             }
             let reserved = workspaces.reserve_view(
@@ -157,11 +167,13 @@ impl Workspaces {
             reserved_events,
         )
         .await?;
-        if next.route.terminal_id != destination.terminal {
+        if next.route.terminal_id != Some(destination.terminal) {
             return Err(target_gone().into());
         }
         target.require_time()?;
-        if let Err(fault) = old.terminal.freeze(old.route).await {
+        if let Some((old_terminal, old_route)) = old.terminal_handle()
+            && let Err(fault) = old_terminal.freeze(old_route).await
+        {
             let recovery = if fault.code == "Timeout" {
                 self.restore_source(old).await
             } else {
@@ -172,7 +184,10 @@ impl Workspaces {
 
         let committed = async {
             target.require_time()?;
-            next.terminal.activate(next.route, next.viewport).await?;
+            let (next_terminal, next_route) = next
+                .terminal_handle()
+                .expect("focus destination must be a terminal");
+            next_terminal.activate(next_route, next.viewport).await?;
             self.commit_focus(old, &next, target, destination).await
         }
         .await;
@@ -212,7 +227,10 @@ impl Workspaces {
     }
 
     async fn restore_source(&self, old: &Active) -> FocusRecovery {
-        let restored = old.terminal.thaw(old.route).await;
+        let Some((old_terminal, old_route)) = old.terminal_handle() else {
+            return FocusRecovery::Unchanged;
+        };
+        let restored = old_terminal.thaw(old_route).await;
         let old = old.view();
         self.registry
             .request(move |registry| {
@@ -225,9 +243,10 @@ impl Workspaces {
                     return FocusRecovery::Lost;
                 };
                 let recovery = if let Ok(route) = restored {
-                    view.route = route;
+                    let client_route = ClientRoute::from(route);
+                    view.route = client_route;
                     view.input_mode = InputMode::Passthrough;
-                    FocusRecovery::Restored(route)
+                    FocusRecovery::Restored(client_route)
                 } else {
                     registry
                         .clients
@@ -298,7 +317,7 @@ impl Registry {
         Ok((location, terminal))
     }
 
-    pub(super) fn require_route(&self, route: InputRoute) -> Reply<()> {
+    pub(super) fn require_route(&self, route: ClientRoute) -> Reply<()> {
         if self
             .clients
             .get(&route.client_id)
@@ -343,6 +362,7 @@ mod tests {
             offer_recovery: false,
             terminal_colors: None,
             palette_shortcut_hint: None,
+            plugin_panes_enabled: false,
             workspace: None,
             tab: None,
             new_workspace: None,
@@ -373,7 +393,7 @@ mod tests {
     }
 
     async fn observe_terminal(workspaces: &Workspaces, target: &Active) -> Uuid {
-        let terminal = target.route.terminal_id;
+        let terminal = target.route.terminal_id.expect("terminal active");
         workspaces
             .registry
             .request(move |registry| {
@@ -422,15 +442,17 @@ mod tests {
             matches!(fault, crate::workspaces::AttachFailure::Fault(fault) if fault.code == "TargetGone")
         );
 
-        let (location, terminal) = (target.location, target.route.terminal_id);
-        target.terminal.retire_view(target.route).await.unwrap();
+        let (location, terminal) = (target.location, target.route.terminal_id.expect("terminal"));
+        if let Some((handle, route)) = target.terminal_handle() {
+            handle.retire_view(route).await.unwrap();
+        }
         workspaces.release(target.route.client_id).await;
         let active = workspaces
             .attach(Uuid::new_v4(), attach_target(None, Some(term_id)), None)
             .await
             .unwrap();
         assert_eq!(active.location, location);
-        assert_eq!(active.route.terminal_id, terminal);
+        assert_eq!(active.route.terminal_id, Some(terminal));
     }
 
     #[compio::test]
@@ -458,27 +480,31 @@ mod tests {
         else {
             panic!("focus must prepare a distinct view");
         };
-        let next = open_pane(
-            reserved.terminal,
-            reserved.location,
-            reserved.spec,
-            reserved.events,
-        )
-        .await
-        .unwrap();
-        old.terminal
+        let ReservedSwitch::Terminal(term) = *reserved else {
+            panic!("focus destination must be a terminal");
+        };
+        let ReservedSwitchTerminal {
+            terminal,
+            location,
+            spec,
+            events,
+            ..
+        } = *term;
+        let next = open_pane(terminal, location, spec, events).await.unwrap();
+        let (old_handle, old_route) = old.terminal_handle().expect("old terminal");
+        old_handle
             .action(
                 client,
                 None,
                 Action::Input {
-                    route: old.route,
+                    route: old_route,
                     sequence: 1,
                     bytes: vec![KEY_LEADER],
                 },
             )
             .await
             .unwrap();
-        old.terminal.freeze(old.route).await.unwrap();
+        old_handle.freeze(old_route).await.unwrap();
         assert_eq!(
             workspaces.clients().await.clients[0]
                 .pane_writer_view
@@ -486,8 +512,9 @@ mod tests {
                 .map(|view| view.input_mode),
             Some(TuiInputMode::Command as i32)
         );
-        next.terminal
-            .activate(next.route, next.viewport)
+        let (next_handle, next_route) = next.terminal_handle().expect("next terminal");
+        next_handle
+            .activate(next_route, next.viewport)
             .await
             .unwrap();
 
@@ -510,14 +537,18 @@ mod tests {
         let pane_view = client_state.pane_writer_view.as_ref().unwrap();
         assert_eq!(pane_view.view_revision, restored.view_revision);
         assert_eq!(pane_view.input_mode, TuiInputMode::Passthrough as i32);
-        assert_eq!(pane_view.terminal_id, restored.terminal_id.to_string());
+        assert_eq!(
+            pane_view.terminal_id,
+            restored.terminal_id.expect("terminal").to_string()
+        );
 
-        old.terminal
+        let (old_handle, old_route) = old.terminal_handle().expect("old terminal");
+        old_handle
             .action(
                 client,
                 None,
                 Action::Input {
-                    route: old.route,
+                    route: old_route,
                     sequence: 2,
                     bytes: b"stale".to_vec(),
                 },
@@ -526,8 +557,12 @@ mod tests {
             .unwrap();
         timeout(COMMAND_TIMEOUT, async {
             loop {
-                if let Event::Error { fault, .. } =
-                    old.events.recv().await.expect("source view closed")
+                if let Event::Error { fault, .. } = old
+                    .terminal_events_mut()
+                    .expect("old terminal events")
+                    .recv()
+                    .await
+                    .expect("source view closed")
                 {
                     assert_eq!(fault.code, "StaleRoute");
                     break;

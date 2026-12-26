@@ -57,6 +57,7 @@ fn workspace() -> SnapshotEntity {
                     title: String::new(),
                     resume_info: None,
                     saved_snapshot_unix_secs: None,
+                    plugin_pane: None,
                     body: Some(NodeBody::PaneId("pane".into())),
                 }],
             }],
@@ -309,6 +310,7 @@ fn rejects_saved_snapshot_unix_secs_on_split_node_and_accepts_on_pane() {
                         title: String::new(),
                         resume_info: None,
                         saved_snapshot_unix_secs: Some(1_797_577_800),
+                        plugin_pane: None,
                         body: Some(NodeBody::PaneId("pane".into())),
                     }],
                 }],
@@ -336,6 +338,7 @@ fn rejects_saved_snapshot_unix_secs_on_split_node_and_accepts_on_pane() {
                             title: String::new(),
                             resume_info: None,
                             saved_snapshot_unix_secs: Some(1_797_577_800),
+                            plugin_pane: None,
                             body: Some(NodeBody::Split(SplitState {
                                 axis: SplitAxis::Horizontal as i32,
                                 children: vec![1, 2],
@@ -345,12 +348,14 @@ fn rejects_saved_snapshot_unix_secs_on_split_node_and_accepts_on_pane() {
                             title: String::new(),
                             resume_info: None,
                             saved_snapshot_unix_secs: None,
+                            plugin_pane: None,
                             body: Some(NodeBody::PaneId("pane-a".into())),
                         },
                         LayoutNodeState {
                             title: String::new(),
                             resume_info: None,
                             saved_snapshot_unix_secs: None,
+                            plugin_pane: None,
                             body: Some(NodeBody::PaneId("pane-b".into())),
                         },
                     ],
@@ -367,4 +372,147 @@ fn rejects_saved_snapshot_unix_secs_on_split_node_and_accepts_on_pane() {
         ))
         .unwrap_err();
     assert_eq!(fault.code, "ResyncRequired");
+}
+
+#[test]
+fn validates_plugin_pane_snapshot_metadata_and_terminal_exclusion() {
+    use corvid_protocol::wire::{PluginPaneState, ProgramResumeInfo, SplitAxis, SplitState};
+
+    let session = session();
+    let plugin_meta = PluginPaneState {
+        plugin_id: "corvid.code-reader".into(),
+        view_kind: "code_reader".into(),
+        state_json: Some(r#"{"path":"src/lib.rs"}"#.into()),
+    };
+
+    let apply_ws = |nodes: Vec<LayoutNodeState>, extra: Vec<SnapshotEntity>| {
+        let mut cache = ready(&session);
+        let mut upsert = vec![SnapshotEntity {
+            body: Some(EntityBody::Workspace(WorkspaceState {
+                workspace_id: "workspace".into(),
+                label: "Example".into(),
+                tabs: vec![TabState {
+                    manual_name: None,
+                    tab_id: "tab".into(),
+                    label: "Plugin".into(),
+                    nodes,
+                }],
+            })),
+        }];
+        upsert.extend(extra);
+        cache.apply(event(
+            &session,
+            BASE + 1,
+            Body::SnapshotDelta(SnapshotDelta {
+                upsert,
+                remove: Vec::new(),
+            }),
+        ))
+    };
+
+    // Valid plugin pane succeeds.
+    assert!(
+        apply_ws(
+            vec![LayoutNodeState {
+                title: "Code Reader".into(),
+                plugin_pane: Some(plugin_meta.clone()),
+                body: Some(NodeBody::PaneId("pane".into())),
+                ..Default::default()
+            }],
+            Vec::new(),
+        )
+        .unwrap()
+    );
+
+    // Split carrying plugin_pane is rejected.
+    let err = apply_ws(
+        vec![
+            LayoutNodeState {
+                plugin_pane: Some(plugin_meta.clone()),
+                body: Some(NodeBody::Split(SplitState {
+                    axis: SplitAxis::Horizontal as i32,
+                    children: vec![1, 2],
+                })),
+                ..Default::default()
+            },
+            LayoutNodeState {
+                body: Some(NodeBody::PaneId("pane-a".into())),
+                ..Default::default()
+            },
+            LayoutNodeState {
+                body: Some(NodeBody::PaneId("pane-b".into())),
+                ..Default::default()
+            },
+        ],
+        Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "ResyncRequired");
+
+    // Plugin pane carrying resume_info or saved_snapshot_unix_secs is rejected.
+    let err = apply_ws(
+        vec![LayoutNodeState {
+            plugin_pane: Some(plugin_meta.clone()),
+            resume_info: Some(ProgramResumeInfo {
+                program: "claude".into(),
+                cwd: None,
+                reported_unix_secs: 1,
+                arg_count: 1,
+                osc_7577: true,
+            }),
+            body: Some(NodeBody::PaneId("pane".into())),
+            ..Default::default()
+        }],
+        Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "ResyncRequired");
+
+    let err = apply_ws(
+        vec![LayoutNodeState {
+            plugin_pane: Some(plugin_meta.clone()),
+            saved_snapshot_unix_secs: Some(1_797_577_800),
+            body: Some(NodeBody::PaneId("pane".into())),
+            ..Default::default()
+        }],
+        Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "ResyncRequired");
+
+    // Live terminal occupying a plugin pane is rejected.
+    let err = apply_ws(
+        vec![LayoutNodeState {
+            plugin_pane: Some(plugin_meta),
+            body: Some(NodeBody::PaneId("pane".into())),
+            ..Default::default()
+        }],
+        vec![terminal()],
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "ResyncRequired");
+
+    // Invalid state_json and oversized state_json are rejected.
+    for bad_json in [
+        "not json".to_owned(),
+        format!(
+            "\"{}\"",
+            "x".repeat(corvid_protocol::MAX_PLUGIN_PANE_STATE_BYTES)
+        ),
+    ] {
+        let err = apply_ws(
+            vec![LayoutNodeState {
+                plugin_pane: Some(PluginPaneState {
+                    plugin_id: "corvid.code-reader".into(),
+                    view_kind: "code_reader".into(),
+                    state_json: Some(bad_json),
+                }),
+                body: Some(NodeBody::PaneId("pane".into())),
+                ..Default::default()
+            }],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "ResyncRequired");
+    }
 }

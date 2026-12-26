@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use corvid_core::layout::{Axis, Layout, Location};
+use corvid_core::layout::{Axis, Layout, Location, PluginPaneSpec};
 use corvid_protocol::ProtocolFault;
 use uuid::Uuid;
 
@@ -18,6 +18,9 @@ pub(crate) enum Destination {
     CreateTab(String, Option<Launch>),
     Split(Axis, Option<Launch>),
     SplitPane(Uuid, Axis, Option<Launch>),
+    CreatePluginTab(String, PluginPaneSpec),
+    SplitPlugin(Axis, PluginPaneSpec),
+    SplitPanePlugin(Uuid, Axis, PluginPaneSpec),
 }
 
 pub(super) fn resolve_switch(
@@ -37,6 +40,13 @@ pub(super) fn resolve_switch(
         Destination::Open(location, launch) => {
             if !layout.contains(location) {
                 return Err(target_gone().into());
+            }
+            if layout.is_plugin_pane(location) {
+                return Err(ProtocolFault::new(
+                    "InvalidArgument",
+                    "cannot launch a terminal in a plugin pane",
+                )
+                .into());
             }
             let launch = if !registry.has_live_at(location) {
                 let mut launch = launch.unwrap_or_default();
@@ -71,14 +81,19 @@ pub(super) fn resolve_switch(
                 return Err(target_gone().into());
             };
             let client = old.route.client_id;
+            let plugin_panes_enabled = registry.clients[&client].plugin_panes_enabled;
             let preferred = registry.clients[&client]
                 .workspaces
                 .get(&workspace)
                 .copied();
             let available = |pane| {
                 layout.contains(pane)
-                    && registry.has_live_at(pane)
-                    && registry.check_pane_available(client, pane).is_ok()
+                    && if layout.is_plugin_pane(pane) {
+                        plugin_panes_enabled && registry.check_not_closing(pane).is_ok()
+                    } else {
+                        registry.has_live_at(pane)
+                            && registry.check_pane_available(client, pane).is_ok()
+                    }
             };
             let location = preferred
                 .filter(|pane| available(*pane))
@@ -121,16 +136,59 @@ pub(super) fn resolve_switch(
                 return Err(target_gone().into());
             };
             let client = old.route.client_id;
+            let plugin_panes_enabled = registry.clients[&client].plugin_panes_enabled;
             Ok((1..panes.len())
                 .map(|offset| panes[(index + offset) % panes.len()])
                 .find(|pane| {
-                    registry.has_live_at(*pane)
-                        && registry.check_pane_available(client, *pane).is_ok()
+                    if layout.is_plugin_pane(*pane) {
+                        plugin_panes_enabled && registry.check_not_closing(*pane).is_ok()
+                    } else {
+                        registry.has_live_at(*pane)
+                            && registry.check_pane_available(client, *pane).is_ok()
+                    }
                 })
                 .map(|pane| (pane, None)))
         }
         Destination::Tab(command) => {
             Ok(select_tab(registry, layout, old, command).map(|location| (location, None)))
+        }
+        Destination::CreatePluginTab(label, spec) => {
+            let layout = Arc::make_mut(layout);
+            let fallback = spec
+                .title
+                .clone()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| spec.view_kind.clone());
+            let (tab_label, manual_name) = if label.is_empty() {
+                (fallback, None)
+            } else {
+                (label.clone(), Some(label))
+            };
+            let location = layout
+                .add_plugin_tab(old.location.workspace, tab_label, manual_name, spec)
+                .map_err(|_| invalid_layout())?;
+            Ok(Some((location, None)))
+        }
+        Destination::SplitPlugin(axis, spec) => {
+            let layout = Arc::make_mut(layout);
+            let location = layout
+                .split_plugin_pane(old.location, axis, spec)
+                .map_err(|_| invalid_layout())?;
+            Ok(Some((location, None)))
+        }
+        Destination::SplitPanePlugin(pane, axis, spec) => {
+            let layout = Arc::make_mut(layout);
+            let location = layout
+                .split_plugin_pane(
+                    Location {
+                        pane,
+                        ..old.location
+                    },
+                    axis,
+                    spec,
+                )
+                .map_err(|_| invalid_layout())?;
+            Ok(Some((location, None)))
         }
         creation => {
             let launch = match &creation {
@@ -216,11 +274,16 @@ fn select_tab(
 ) -> Option<Location> {
     let old = active.location;
     let client = active.route.client_id;
+    let plugin_panes_enabled = registry.clients[&client].plugin_panes_enabled;
     let select = |tab| {
         let available = |pane| {
             layout.contains(pane)
-                && registry.has_live_at(pane)
-                && registry.check_pane_available(client, pane).is_ok()
+                && if layout.is_plugin_pane(pane) {
+                    plugin_panes_enabled && registry.check_not_closing(pane).is_ok()
+                } else {
+                    registry.has_live_at(pane)
+                        && registry.check_pane_available(client, pane).is_ok()
+                }
         };
         registry.clients[&client]
             .tabs
@@ -234,6 +297,18 @@ fn select_tab(
                     .find(|pane| available(*pane))
             })
     };
+    let fallback_tab = |tab| {
+        registry.live_tab(layout, old.workspace, tab).or_else(|| {
+            plugin_panes_enabled
+                .then(|| {
+                    layout
+                        .panes(old.workspace, tab)
+                        .into_iter()
+                        .find(|pane| layout.is_plugin_pane(*pane))
+                })
+                .flatten()
+        })
+    };
     let workspace = layout
         .workspaces
         .iter()
@@ -241,10 +316,10 @@ fn select_tab(
     match command {
         TabCommand::Index(index) => {
             let tab = workspace.tabs.get(index)?.id;
-            return select(tab).or_else(|| registry.live_tab(layout, old.workspace, tab));
+            return select(tab).or_else(|| fallback_tab(tab));
         }
         TabCommand::Select(tab) => {
-            return select(tab).or_else(|| registry.live_tab(layout, old.workspace, tab));
+            return select(tab).or_else(|| fallback_tab(tab));
         }
         TabCommand::Next | TabCommand::Previous => {}
         TabCommand::Create
@@ -330,7 +405,9 @@ pub(super) fn resolve(
             .flat_map(|item| &item.tabs)
             .filter(|tab| target.tab.is_none_or(|id| id == tab.id))
             .flat_map(|tab| layout.panes(location.workspace, tab.id))
-            .filter(|location| registry.has_live_at(*location));
+            .filter(|location| {
+                !layout.is_plugin_pane(*location) && registry.has_live_at(*location)
+            });
         if let Some(first) = live.next() {
             if prefer_available && registry.check_attach(first).is_err() {
                 return Ok(live
@@ -338,6 +415,35 @@ pub(super) fn resolve(
                     .unwrap_or(first));
             }
             return Ok(first);
+        }
+        if target.launch.is_none()
+            && target.plugin_panes_enabled
+            && let Some(plugin_loc) = workspace
+                .into_iter()
+                .flat_map(|item| &item.tabs)
+                .filter(|tab| target.tab.is_none_or(|id| id == tab.id))
+                .flat_map(|tab| layout.panes(location.workspace, tab.id))
+                .find(|loc| layout.is_plugin_pane(*loc))
+        {
+            return Ok(plugin_loc);
+        }
+        if layout.is_plugin_pane(location) {
+            if let Some(term_loc) = workspace
+                .into_iter()
+                .flat_map(|item| &item.tabs)
+                .filter(|tab| target.tab.is_none_or(|id| id == tab.id))
+                .flat_map(|tab| layout.panes(location.workspace, tab.id))
+                .find(|loc| !layout.is_plugin_pane(*loc))
+            {
+                return Ok(term_loc);
+            }
+            if target.plugin_panes_enabled {
+                return Ok(location);
+            }
+            return Err(ProtocolFault::new(
+                "UnsupportedCapability",
+                "plugin panes were not negotiated",
+            ));
         }
     }
     Ok(location)
@@ -586,7 +692,8 @@ mod title_tests {
                 view_revision: 1,
                 terminal_id: Uuid::new_v4(),
                 writer_lease_generation: 1,
-            },
+            }
+            .into(),
         };
 
         let Ok(Some((location, launch))) = resolve_switch(
@@ -658,7 +765,8 @@ mod title_tests {
                 view_revision: 1,
                 terminal_id: Uuid::new_v4(),
                 writer_lease_generation: 1,
-            },
+            }
+            .into(),
         };
 
         let launch = new_launch("claude", Some("Claude Code"));
@@ -723,7 +831,8 @@ mod title_tests {
                 view_revision: 1,
                 terminal_id: Uuid::new_v4(),
                 writer_lease_generation: 1,
-            },
+            }
+            .into(),
         };
 
         let launch = new_launch("claude", Some("Claude Code"));
