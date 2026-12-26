@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "corvid.code-reader",
   "name": "Code Reader",
-  "version": "0.23.3",
+  "version": "0.24.0",
   "publisher": "corvid",
   "trust": "bundled",
   "kind": ["pane"],
