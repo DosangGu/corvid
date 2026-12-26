@@ -650,6 +650,15 @@ impl ExtensionHostMediator for DaemonMediator {
             crate::workspaces::io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
         crate::workspaces::io::query_workspace_git(&root, &req)
     }
+
+    fn workspace_scm_query(
+        &self,
+        req: corvid_protocol::wire::WorkspaceScmQueryRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceScmQueryResponse, ProtocolFault> {
+        let root =
+            crate::workspaces::io::resolve_workspace_root(&self.metadata, &req.workspace_id)?;
+        crate::workspaces::io::query_workspace_scm(&root, &req)
+    }
 }
 
 #[cfg(all(test, unix))]

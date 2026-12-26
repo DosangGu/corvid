@@ -137,3 +137,43 @@ pub(super) fn git_query(ctx: &RpcContext<'_>, req: WorkspaceGitQueryRequest) -> 
             .map(Body::WorkspaceGitQueryResponse)
     })
 }
+
+pub(super) fn scm_query(
+    ctx: &RpcContext<'_>,
+    req: corvid_protocol::wire::WorkspaceScmQueryRequest,
+) -> Option<Body> {
+    if req.op == "pr_comment" {
+        if let Err(body) = ctx.require_permission(
+            PluginPermission::WritePrComment,
+            "session was not granted write.pr_comment permission",
+        ) {
+            return Some(*body);
+        }
+        if let Err(fault) = resolve_workspace_mediator(
+            ctx.handle,
+            ctx.plugin_id,
+            ctx.granted,
+            PluginPermission::WritePrComment,
+            &req.workspace_id,
+            req.host_id.as_deref(),
+        ) {
+            return Some(Body::Error(fault.into_wire()));
+        }
+    }
+    let mediator = match resolve_workspace_mediator(
+        ctx.handle,
+        ctx.plugin_id,
+        ctx.granted,
+        PluginPermission::ReadWorkspaceGit,
+        &req.workspace_id,
+        req.host_id.as_deref(),
+    ) {
+        Ok(mediator) => mediator,
+        Err(fault) => return Some(Body::Error(fault.into_wire())),
+    };
+    ctx.spawn_bg("corvid-workspace-mediator", move || {
+        mediator
+            .workspace_scm_query(req)
+            .map(Body::WorkspaceScmQueryResponse)
+    })
+}

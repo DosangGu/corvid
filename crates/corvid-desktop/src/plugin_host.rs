@@ -1075,6 +1075,16 @@ impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
         self.run_on_endpoint(move || async move { endpoint.workspace_git_query(req).await })
     }
 
+    fn workspace_scm_query(
+        &self,
+        req: corvid_protocol::wire::WorkspaceScmQueryRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceScmQueryResponse, corvid_protocol::ProtocolFault>
+    {
+        let expected_host = Self::parse_expected_host(req.host_id.as_deref())?;
+        let endpoint = self.endpoint_for_workspace(&req.workspace_id, expected_host)?;
+        self.run_on_endpoint(move || async move { endpoint.workspace_scm_query(req).await })
+    }
+
     fn open_plugin_pane(
         &self,
         caller_plugin_id: &str,

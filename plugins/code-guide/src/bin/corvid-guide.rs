@@ -12,6 +12,7 @@ use uuid::Uuid;
 #[derive(Parser)]
 #[command(
     name = "corvid-guide",
+    version,
     about = "MCP server and CLI for corvid.code-guide"
 )]
 struct Options {

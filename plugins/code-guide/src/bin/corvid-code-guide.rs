@@ -4,7 +4,11 @@ use corvid_code_guide::{CODE_GUIDE_PERMISSIONS, CODE_GUIDE_PLUGIN_ID, run_servic
 use corvid_plugin_sdk::{HostClient, PluginEnv, watch_host_liveness};
 
 #[derive(Parser)]
-#[command(name = "corvid-code-guide", about = "Corvid Code Guide service")]
+#[command(
+    name = "corvid-code-guide",
+    version,
+    about = "Corvid Code Guide service"
+)]
 struct Options {}
 
 fn main() -> Result<()> {

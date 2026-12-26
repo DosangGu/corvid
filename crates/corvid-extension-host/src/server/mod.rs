@@ -312,6 +312,15 @@ pub trait ExtensionHostMediator: Send + Sync {
         &self,
         req: WorkspaceGitQueryRequest,
     ) -> Result<WorkspaceGitQueryResponse, ProtocolFault>;
+    fn workspace_scm_query(
+        &self,
+        _req: corvid_protocol::wire::WorkspaceScmQueryRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceScmQueryResponse, ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "workspace SCM mediation is unavailable on this host",
+        ))
+    }
 }
 
 pub struct UnavailableMediator;

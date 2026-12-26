@@ -145,6 +145,7 @@ pub(super) async fn handle_rpc(
         Body::WorkspaceReadFileRequest(req) => workspace::read_file(&ctx, req),
         Body::WorkspaceListDirRequest(req) => workspace::list_dir(&ctx, req),
         Body::WorkspaceGitQueryRequest(req) => workspace::git_query(&ctx, req),
+        Body::WorkspaceScmQueryRequest(req) => workspace::scm_query(&ctx, req),
         Body::RegisterService(reg) => services::register_service(&ctx, reg),
         Body::CallService(call) => services::call_service(&ctx, call),
         Body::SubscribeService(sub) => services::subscribe_service(&ctx, sub),

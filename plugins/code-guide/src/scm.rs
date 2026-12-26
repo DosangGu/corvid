@@ -1,9 +1,5 @@
-use std::process::Command;
-use std::time::Duration;
-
 use anyhow::Result;
-use corvid_plugin_sdk::{HostClient, ServiceCall};
-use corvid_protocol::subprocess::{RunError, RunOptions, run_bounded};
+use corvid_plugin_sdk::{HostClient, ServiceCall, WorkspaceScmQueryRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -14,8 +10,6 @@ pub const MAX_PR_LIST: usize = 30;
 pub const MAX_PR_NUMBER: u64 = 999_999_999;
 pub const MAX_PR_OUTPUT_BYTES: usize = 128 * 1024;
 pub const MAX_PR_COMMENT_BYTES: usize = 16 * 1024;
-pub const GH_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_GH_STDERR_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,64 +134,37 @@ pub struct PrCommandOutput {
 }
 
 pub trait PrCommandRunner {
-    fn run_gh(
-        &self,
-        workspace_id: Uuid,
-        args: &[String],
-        max_bytes: usize,
-    ) -> Result<PrCommandOutput, ScmError>;
+    fn run_scm(&self, req: WorkspaceScmQueryRequest) -> Result<PrCommandOutput, ScmError>;
 }
 
-/// Executes strictly allowlisted, shell-free `gh` invocations using the host's
-/// existing `gh` authentication session without exposing auth tokens to plugins.
-pub struct HostGhRunner;
+/// Routes allowlisted SCM (`gh`) operations through the daemon's host-mediated
+/// `WorkspaceScmQuery` RPC so `corvid.code-guide` remains strictly sandboxed and
+/// works identically on local and remote SSH/WSL workspaces.
+pub struct HostMediatedScmRunner<'a>(pub &'a HostClient);
 
-impl PrCommandRunner for HostGhRunner {
-    fn run_gh(
-        &self,
-        _workspace_id: Uuid,
-        args: &[String],
-        max_bytes: usize,
-    ) -> Result<PrCommandOutput, ScmError> {
-        let mut cmd = Command::new("gh");
-        cmd.args(args)
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("NO_COLOR", "1");
-        let out = run_bounded(
-            cmd,
-            RunOptions {
-                stdin: None,
-                max_stdout: Some(max_bytes.saturating_add(1)),
-                max_stderr: Some(MAX_GH_STDERR_BYTES),
-                timeout: GH_TIMEOUT,
-                poll_interval: Duration::from_millis(10),
-            },
-        )
-        .map_err(|err| match err {
-            RunError::Spawn(io_err) => {
-                ScmError::new("Unavailable", format!("failed to launch gh: {io_err}"))
-            }
-            RunError::TimedOut => ScmError::new("Timeout", "gh command timed out"),
-            RunError::Wait(io_err) => {
-                ScmError::new("Internal", format!("failed waiting for gh: {io_err}"))
-            }
-        })?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let detail = stderr.trim();
-            let msg = if detail.is_empty() {
-                format!("gh exited with status {}", out.status)
-            } else {
-                format!("gh failed: {}", truncate_chars(detail, 240))
-            };
-            return Err(ScmError::new("CommandFailed", msg));
-        }
-        let mut stdout = out.stdout;
-        let truncated = stdout.len() > max_bytes;
-        if truncated {
-            stdout.truncate(max_bytes);
-        }
-        Ok(PrCommandOutput { stdout, truncated })
+impl PrCommandRunner for HostMediatedScmRunner<'_> {
+    fn run_scm(&self, req: WorkspaceScmQueryRequest) -> Result<PrCommandOutput, ScmError> {
+        self.0
+            .workspace_scm_query(req)
+            .map(|resp| PrCommandOutput {
+                stdout: resp.stdout,
+                truncated: resp.truncated,
+            })
+            .map_err(|err| {
+                let code = match &err {
+                    corvid_plugin_sdk::SdkError::Protocol { code, .. } => match code.as_str() {
+                        "InvalidArgument" => "InvalidArgument",
+                        "PermissionDenied" => "PermissionDenied",
+                        "Unavailable" => "Unavailable",
+                        "Timeout" => "Timeout",
+                        "CommandFailed" => "CommandFailed",
+                        "UnsupportedCapability" => "UnsupportedCapability",
+                        _ => "Internal",
+                    },
+                    _ => "Internal",
+                };
+                ScmError::new(code, err.to_string())
+            })
     }
 }
 
@@ -230,18 +197,16 @@ impl ScmPrService {
             .limit
             .unwrap_or(MAX_PR_LIST as u32)
             .clamp(1, MAX_PR_LIST as u32);
-        let args = vec![
-            "pr".to_owned(),
-            "list".to_owned(),
-            "--state".to_owned(),
-            state.to_owned(),
-            "--limit".to_owned(),
-            limit.to_string(),
-            "--json".to_owned(),
-            "number,title,author,headRefName,baseRefName,state,isDraft,statusCheckRollup"
-                .to_owned(),
-        ];
-        let output = runner.run_gh(query.workspace_id, &args, MAX_PR_OUTPUT_BYTES)?;
+        let output = runner.run_scm(WorkspaceScmQueryRequest {
+            workspace_id: query.workspace_id,
+            op: "pr_list".to_owned(),
+            state: Some(state.to_owned()),
+            limit: Some(limit),
+            pr_number: None,
+            body: None,
+            max_bytes: Some(MAX_PR_OUTPUT_BYTES as u32),
+            host_id: None,
+        })?;
         let pull_requests = parse_pr_list_json(&output.stdout)?;
         Ok(PrListResponse { pull_requests })
     }
@@ -252,15 +217,16 @@ impl ScmPrService {
         runner: &dyn PrCommandRunner,
     ) -> Result<PullRequestDetail, ScmError> {
         let number = validate_pr_number(query.number)?;
-        let args = vec![
-            "pr".to_owned(),
-            "view".to_owned(),
-            number.to_string(),
-            "--json".to_owned(),
-            "number,title,author,headRefName,baseRefName,state,isDraft,body,files,statusCheckRollup"
-                .to_owned(),
-        ];
-        let output = runner.run_gh(query.workspace_id, &args, MAX_PR_OUTPUT_BYTES)?;
+        let output = runner.run_scm(WorkspaceScmQueryRequest {
+            workspace_id: query.workspace_id,
+            op: "pr_view".to_owned(),
+            state: None,
+            limit: None,
+            pr_number: Some(number),
+            body: None,
+            max_bytes: Some(MAX_PR_OUTPUT_BYTES as u32),
+            host_id: None,
+        })?;
         parse_pr_detail_json(&output.stdout)
     }
 
@@ -270,8 +236,16 @@ impl ScmPrService {
         runner: &dyn PrCommandRunner,
     ) -> Result<PrDiffResponse, ScmError> {
         let number = validate_pr_number(query.number)?;
-        let args = vec!["pr".to_owned(), "diff".to_owned(), number.to_string()];
-        let output = runner.run_gh(query.workspace_id, &args, MAX_PR_OUTPUT_BYTES)?;
+        let output = runner.run_scm(WorkspaceScmQueryRequest {
+            workspace_id: query.workspace_id,
+            op: "pr_diff".to_owned(),
+            state: None,
+            limit: None,
+            pr_number: Some(number),
+            body: None,
+            max_bytes: Some(MAX_PR_OUTPUT_BYTES as u32),
+            host_id: None,
+        })?;
         Ok(PrDiffResponse {
             number,
             diff: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -285,14 +259,16 @@ impl ScmPrService {
         runner: &dyn PrCommandRunner,
     ) -> Result<PrChecksResponse, ScmError> {
         let number = validate_pr_number(query.number)?;
-        let args = vec![
-            "pr".to_owned(),
-            "checks".to_owned(),
-            number.to_string(),
-            "--json".to_owned(),
-            "name,state,bucket,link".to_owned(),
-        ];
-        let output = runner.run_gh(query.workspace_id, &args, MAX_PR_OUTPUT_BYTES)?;
+        let output = runner.run_scm(WorkspaceScmQueryRequest {
+            workspace_id: query.workspace_id,
+            op: "pr_checks".to_owned(),
+            state: None,
+            limit: None,
+            pr_number: Some(number),
+            body: None,
+            max_bytes: Some(MAX_PR_OUTPUT_BYTES as u32),
+            host_id: None,
+        })?;
         let checks = parse_pr_checks_json(&output.stdout)?;
         let rollup = rollup_ci_status(&checks);
         Ok(PrChecksResponse {
@@ -321,14 +297,16 @@ impl ScmPrService {
         }
         let number = validate_pr_number(payload.number)?;
         let body = validate_comment_body(&payload.body)?;
-        let args = vec![
-            "pr".to_owned(),
-            "comment".to_owned(),
-            number.to_string(),
-            "--body".to_owned(),
-            body.to_owned(),
-        ];
-        let _ = runner.run_gh(payload.workspace_id, &args, MAX_PR_OUTPUT_BYTES)?;
+        let _ = runner.run_scm(WorkspaceScmQueryRequest {
+            workspace_id: payload.workspace_id,
+            op: "pr_comment".to_owned(),
+            state: None,
+            limit: None,
+            pr_number: Some(number),
+            body: Some(body.to_owned()),
+            max_bytes: Some(MAX_PR_OUTPUT_BYTES as u32),
+            host_id: None,
+        })?;
         Ok(PostPrCommentResponse {
             number,
             posted: true,
@@ -682,29 +660,17 @@ fn sanitize_multiline(input: &str) -> String {
         .collect()
 }
 
-fn truncate_chars(input: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (idx, ch) in input.chars().enumerate() {
-        if idx >= max_chars {
-            out.push_str("...");
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    struct MockGhRunner {
-        calls: RefCell<Vec<Vec<String>>>,
+    struct MockScmRunner {
+        calls: RefCell<Vec<WorkspaceScmQueryRequest>>,
         response: RefCell<Option<PrCommandOutput>>,
     }
 
-    impl MockGhRunner {
+    impl MockScmRunner {
         fn with_json(bytes: &[u8]) -> Self {
             Self {
                 calls: RefCell::new(Vec::new()),
@@ -723,14 +689,9 @@ mod tests {
         }
     }
 
-    impl PrCommandRunner for MockGhRunner {
-        fn run_gh(
-            &self,
-            _workspace_id: Uuid,
-            args: &[String],
-            _max_bytes: usize,
-        ) -> Result<PrCommandOutput, ScmError> {
-            self.calls.borrow_mut().push(args.to_vec());
+    impl PrCommandRunner for MockScmRunner {
+        fn run_scm(&self, req: WorkspaceScmQueryRequest) -> Result<PrCommandOutput, ScmError> {
+            self.calls.borrow_mut().push(req);
             self.response
                 .borrow_mut()
                 .take()
@@ -834,11 +795,11 @@ mod tests {
     }
 
     #[test]
-    fn invokes_allowlisted_gh_commands_and_propagates_truncation() {
+    fn builds_mediated_scm_requests_and_propagates_truncation() {
         let ws = Uuid::new_v4();
         let scm = ScmPrService::default();
 
-        let list_runner = MockGhRunner::with_json(b"[]");
+        let list_runner = MockScmRunner::with_json(b"[]");
         scm.list_prs(
             &PrListQuery {
                 workspace_id: ws,
@@ -848,21 +809,12 @@ mod tests {
             &list_runner,
         )
         .unwrap();
-        assert_eq!(
-            list_runner.calls.borrow()[0],
-            vec![
-                "pr",
-                "list",
-                "--state",
-                "open",
-                "--limit",
-                "10",
-                "--json",
-                "number,title,author,headRefName,baseRefName,state,isDraft,statusCheckRollup",
-            ]
-        );
+        let list_req = &list_runner.calls.borrow()[0];
+        assert_eq!(list_req.op, "pr_list");
+        assert_eq!(list_req.state.as_deref(), Some("open"));
+        assert_eq!(list_req.limit, Some(10));
 
-        let view_runner = MockGhRunner::with_json(
+        let view_runner = MockScmRunner::with_json(
             br#"{"number":7,"title":"T","author":{"login":"a"},"headRefName":"h","baseRefName":"m","state":"OPEN","isDraft":false,"body":"","files":[],"statusCheckRollup":[]}"#,
         );
         scm.get_pr(
@@ -873,18 +825,10 @@ mod tests {
             &view_runner,
         )
         .unwrap();
-        assert_eq!(
-            view_runner.calls.borrow()[0],
-            vec![
-                "pr",
-                "view",
-                "7",
-                "--json",
-                "number,title,author,headRefName,baseRefName,state,isDraft,body,files,statusCheckRollup",
-            ]
-        );
+        assert_eq!(view_runner.calls.borrow()[0].op, "pr_view");
+        assert_eq!(view_runner.calls.borrow()[0].pr_number, Some(7));
 
-        let diff_runner = MockGhRunner::with_output(b"diff --git a/x b/x".to_vec(), true);
+        let diff_runner = MockScmRunner::with_output(b"diff --git a/x b/x".to_vec(), true);
         let diff = scm
             .get_pr_diff(
                 &PrNumberQuery {
@@ -895,9 +839,10 @@ mod tests {
             )
             .unwrap();
         assert!(diff.truncated);
-        assert_eq!(diff_runner.calls.borrow()[0], vec!["pr", "diff", "7"]);
+        assert_eq!(diff_runner.calls.borrow()[0].op, "pr_diff");
+        assert_eq!(diff_runner.calls.borrow()[0].pr_number, Some(7));
 
-        let checks_runner = MockGhRunner::with_json(b"[]");
+        let checks_runner = MockScmRunner::with_json(b"[]");
         scm.get_pr_checks(
             &PrNumberQuery {
                 workspace_id: ws,
@@ -906,10 +851,8 @@ mod tests {
             &checks_runner,
         )
         .unwrap();
-        assert_eq!(
-            checks_runner.calls.borrow()[0],
-            vec!["pr", "checks", "7", "--json", "name,state,bucket,link"]
-        );
+        assert_eq!(checks_runner.calls.borrow()[0].op, "pr_checks");
+        assert_eq!(checks_runner.calls.borrow()[0].pr_number, Some(7));
     }
 
     #[test]
@@ -921,14 +864,14 @@ mod tests {
             body: "Nice cleanup".into(),
             confirmed: true,
         };
-        let denied_runner = MockGhRunner::with_json(b"");
+        let denied_runner = MockScmRunner::with_json(b"");
         let err = ScmPrService::default()
             .post_pr_comment(&payload, &denied_runner)
             .unwrap_err();
         assert_eq!(err.code(), "PermissionDenied");
         assert!(denied_runner.calls.borrow().is_empty());
 
-        let unconfirmed_runner = MockGhRunner::with_json(b"");
+        let unconfirmed_runner = MockScmRunner::with_json(b"");
         let err = ScmPrService::with_pr_comment_enabled(true)
             .post_pr_comment(
                 &PostPrCommentPayload {
@@ -941,15 +884,15 @@ mod tests {
         assert_eq!(err.code(), "ConfirmationRequired");
         assert!(unconfirmed_runner.calls.borrow().is_empty());
 
-        let allowed_runner = MockGhRunner::with_json(b"");
+        let allowed_runner = MockScmRunner::with_json(b"");
         let resp = ScmPrService::with_pr_comment_enabled(true)
             .post_pr_comment(&payload, &allowed_runner)
             .unwrap();
         assert!(resp.posted);
         assert_eq!(resp.number, 42);
-        assert_eq!(
-            allowed_runner.calls.borrow()[0],
-            vec!["pr", "comment", "42", "--body", "Nice cleanup"]
-        );
+        let req = &allowed_runner.calls.borrow()[0];
+        assert_eq!(req.op, "pr_comment");
+        assert_eq!(req.pr_number, Some(42));
+        assert_eq!(req.body.as_deref(), Some("Nice cleanup"));
     }
 }

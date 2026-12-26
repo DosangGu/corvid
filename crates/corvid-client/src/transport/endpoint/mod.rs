@@ -411,6 +411,19 @@ impl ControlEndpoint {
         }
     }
 
+    pub async fn workspace_scm_query(
+        &self,
+        req: corvid_protocol::wire::WorkspaceScmQueryRequest,
+    ) -> Result<corvid_protocol::wire::WorkspaceScmQueryResponse> {
+        match self
+            .request_workspace_mediation(Body::WorkspaceScmQueryRequest(req))
+            .await?
+        {
+            Body::WorkspaceScmQueryResponse(resp) => Ok(resp),
+            _ => bail!("unexpected response to WorkspaceScmQueryRequest"),
+        }
+    }
+
     pub async fn subscribe_remote_service_stream(
         &self,
         caller_plugin_id: Option<&str>,

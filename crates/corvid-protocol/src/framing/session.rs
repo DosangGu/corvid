@@ -307,6 +307,7 @@ impl Session {
                 | Body::WorkspaceReadFileRequest(_)
                 | Body::WorkspaceListDirRequest(_)
                 | Body::WorkspaceGitQueryRequest(_)
+                | Body::WorkspaceScmQueryRequest(_)
                 | Body::SendPluginNotification(_)
                 | Body::DismissPluginNotification(_)
                 | Body::SubscribeHubEvents(_)
@@ -337,6 +338,7 @@ impl Session {
                 | Body::WorkspaceReadFileRequest(_)
                 | Body::WorkspaceListDirRequest(_)
                 | Body::WorkspaceGitQueryRequest(_)
+                | Body::WorkspaceScmQueryRequest(_)
                 | Body::CallService(_)
                 | Body::SubscribeRemoteService(_)
                 | Body::UnsubscribeRemoteService(_),

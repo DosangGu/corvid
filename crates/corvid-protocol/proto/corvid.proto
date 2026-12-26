@@ -157,6 +157,10 @@ message Envelope {
     // Cross-host ServiceEvent streaming (tags 291..=292)
     SubscribeRemoteService subscribe_remote_service = 291;
     UnsubscribeRemoteService unsubscribe_remote_service = 292;
+
+    // Host-mediated workspace SCM (gh) queries (tags 293..=294)
+    WorkspaceScmQueryRequest workspace_scm_query_request = 293;
+    WorkspaceScmQueryResponse workspace_scm_query_response = 294;
   }
 }
 
@@ -1349,6 +1353,23 @@ message WorkspaceGitQueryRequest {
 }
 
 message WorkspaceGitQueryResponse {
+  bytes stdout = 1;
+  bool truncated = 2;
+  int32 exit_code = 3;
+}
+
+message WorkspaceScmQueryRequest {
+  string workspace_id = 1;
+  string op = 2;
+  optional string state = 3;
+  optional uint32 limit = 4;
+  optional uint64 pr_number = 5;
+  optional string body = 6;
+  optional uint32 max_bytes = 7;
+  optional string host_id = 8;
+}
+
+message WorkspaceScmQueryResponse {
   bytes stdout = 1;
   bool truncated = 2;
   int32 exit_code = 3;

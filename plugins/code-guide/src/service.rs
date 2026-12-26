@@ -15,7 +15,7 @@ use crate::protocol::{
     UserReadingContext, WorkspaceQuery,
 };
 
-use crate::scm::{HostGhRunner, SCM_PR_SERVICE_ID, ScmPrService, handle_scm_service_call};
+use crate::scm::{HostMediatedScmRunner, SCM_PR_SERVICE_ID, ScmPrService, handle_scm_service_call};
 
 pub const CODE_GUIDE_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::ServiceProvide,
@@ -45,7 +45,7 @@ pub fn run_service(client: HostClient, events: HostEventReceiver) -> Result<()> 
     client.register_services(&[CODE_GUIDE_SERVICE_ID, SCM_PR_SERVICE_ID])?;
     let mut engine = CodeGuideEngine::default();
     let scm = ScmPrService::default();
-    let gh_runner = HostGhRunner;
+    let gh_runner = HostMediatedScmRunner(&client);
     while let Some(event) = events.next() {
         match event {
             HostEvent::Retire => break,

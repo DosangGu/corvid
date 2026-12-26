@@ -7,7 +7,7 @@ use std::time::Duration;
 use corvid_protocol::wire::{
     WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
     WorkspaceListDirRequest, WorkspaceListDirResponse, WorkspaceReadFileRequest,
-    WorkspaceReadFileResponse,
+    WorkspaceReadFileResponse, WorkspaceScmQueryRequest, WorkspaceScmQueryResponse,
 };
 use corvid_protocol::{
     MAX_GIT_OUTPUT_BYTES, MAX_WORKSPACE_DIR_ENTRIES, MAX_WORKSPACE_READ_BYTES, ProtocolFault,
@@ -19,6 +19,12 @@ use crate::sync::metadata::MetadataView;
 
 const DEFAULT_READ_BYTES: usize = 128 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+const SCM_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SCM_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_SCM_STDERR_BYTES: usize = 8 * 1024;
+const MAX_SCM_COMMENT_BYTES: usize = 16 * 1024;
+const MAX_SCM_PR_LIST: u32 = 30;
+const MAX_SCM_PR_NUMBER: u64 = 999_999_999;
 const MAX_GIT_ARGS: usize = 32;
 const MAX_GIT_ARG_LEN: usize = 256;
 const MAX_WORKSPACE_DIR_SCAN: usize = 8192;
@@ -926,6 +932,155 @@ fn ensure_non_blob_show_revs(root: &Path, revs: &[String]) -> Result<(), Protoco
     Ok(())
 }
 
+pub(crate) fn build_scm_gh_args(
+    req: &WorkspaceScmQueryRequest,
+) -> Result<Vec<String>, ProtocolFault> {
+    let require_pr_number = || -> Result<u64, ProtocolFault> {
+        let num = req
+            .pr_number
+            .ok_or_else(|| ProtocolFault::new("InvalidArgument", "missing pr_number"))?;
+        if num == 0 || num > MAX_SCM_PR_NUMBER {
+            return Err(ProtocolFault::new("InvalidArgument", "invalid pr_number"));
+        }
+        Ok(num)
+    };
+    match req.op.as_str() {
+        "pr_list" => {
+            let state = req.state.as_deref().unwrap_or("open");
+            if !matches!(state, "open" | "closed" | "merged" | "all") {
+                return Err(ProtocolFault::new("InvalidArgument", "invalid PR state"));
+            }
+            let limit = req
+                .limit
+                .unwrap_or(MAX_SCM_PR_LIST)
+                .clamp(1, MAX_SCM_PR_LIST);
+            Ok(vec![
+                "pr".to_owned(),
+                "list".to_owned(),
+                "--state".to_owned(),
+                state.to_owned(),
+                "--limit".to_owned(),
+                limit.to_string(),
+                "--json".to_owned(),
+                "number,title,author,headRefName,baseRefName,state,isDraft,statusCheckRollup"
+                    .to_owned(),
+            ])
+        }
+        "pr_view" => {
+            let num = require_pr_number()?;
+            Ok(vec![
+                "pr".to_owned(),
+                "view".to_owned(),
+                num.to_string(),
+                "--json".to_owned(),
+                "number,title,author,headRefName,baseRefName,state,isDraft,body,files,statusCheckRollup"
+                    .to_owned(),
+            ])
+        }
+        "pr_diff" => {
+            let num = require_pr_number()?;
+            Ok(vec!["pr".to_owned(), "diff".to_owned(), num.to_string()])
+        }
+        "pr_checks" => {
+            let num = require_pr_number()?;
+            Ok(vec![
+                "pr".to_owned(),
+                "checks".to_owned(),
+                num.to_string(),
+                "--json".to_owned(),
+                "name,state,bucket,link".to_owned(),
+            ])
+        }
+        "pr_comment" => {
+            let num = require_pr_number()?;
+            let body = req
+                .body
+                .as_deref()
+                .ok_or_else(|| ProtocolFault::new("InvalidArgument", "missing PR comment body"))?;
+            let trimmed = body.trim();
+            if trimmed.is_empty() || body.len() > MAX_SCM_COMMENT_BYTES || body.contains('\0') {
+                return Err(ProtocolFault::new(
+                    "InvalidArgument",
+                    "invalid PR comment body",
+                ));
+            }
+            Ok(vec![
+                "pr".to_owned(),
+                "comment".to_owned(),
+                num.to_string(),
+                "--body".to_owned(),
+                body.to_owned(),
+            ])
+        }
+        _ => Err(ProtocolFault::new(
+            "InvalidArgument",
+            "unsupported SCM operation",
+        )),
+    }
+}
+
+pub(crate) fn query_workspace_scm(
+    root: &Path,
+    req: &WorkspaceScmQueryRequest,
+) -> Result<WorkspaceScmQueryResponse, ProtocolFault> {
+    let args = build_scm_gh_args(req)?;
+    ensure_inside_git_work_tree(root)?;
+    let max_bytes = (req.max_bytes.unwrap_or(MAX_SCM_OUTPUT_BYTES as u32) as usize)
+        .clamp(1, MAX_SCM_OUTPUT_BYTES);
+    let mut cmd = Command::new("gh");
+    cmd.current_dir(root)
+        .args(&args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("NO_COLOR", "1");
+    let out = corvid_protocol::subprocess::run_bounded(
+        cmd,
+        corvid_protocol::subprocess::RunOptions {
+            stdin: None,
+            max_stdout: Some(max_bytes.saturating_add(1)),
+            max_stderr: Some(MAX_SCM_STDERR_BYTES),
+            timeout: SCM_TIMEOUT,
+            poll_interval: Duration::from_millis(10),
+        },
+    )
+    .map_err(|err| match err {
+        corvid_protocol::subprocess::RunError::Spawn(err) => ProtocolFault::new(
+            "Unavailable",
+            &sanitize_fault_message(&format!("failed to launch gh: {err}")),
+        ),
+        corvid_protocol::subprocess::RunError::TimedOut => {
+            ProtocolFault::new("Timeout", "gh command timed out on target host")
+        }
+        corvid_protocol::subprocess::RunError::Wait(err) => ProtocolFault::new(
+            "Internal",
+            &sanitize_fault_message(&format!("waiting for gh failed: {err}")),
+        ),
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        let msg = if detail.is_empty() {
+            format!("gh exited with status {}", out.status)
+        } else {
+            let clipped: String = detail.chars().take(240).collect();
+            format!("gh failed: {clipped}")
+        };
+        return Err(ProtocolFault::new(
+            "CommandFailed",
+            &sanitize_fault_message(&msg),
+        ));
+    }
+    let mut stdout = out.stdout;
+    let truncated = stdout.len() > max_bytes;
+    if truncated {
+        stdout.truncate(max_bytes);
+    }
+    Ok(WorkspaceScmQueryResponse {
+        stdout,
+        truncated,
+        exit_code: 0,
+    })
+}
+
 pub(crate) fn query_workspace_git(
     root: &Path,
     req: &WorkspaceGitQueryRequest,
@@ -1238,6 +1393,103 @@ mod tests {
                     host_id: None,
                 },
             )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validates_and_builds_allowlisted_scm_gh_args() {
+        let base = WorkspaceScmQueryRequest {
+            workspace_id: Uuid::new_v4().to_string(),
+            op: "pr_list".into(),
+            state: None,
+            limit: Some(99),
+            pr_number: None,
+            body: None,
+            max_bytes: None,
+            host_id: None,
+        };
+        let list_args = build_scm_gh_args(&base).unwrap();
+        assert_eq!(
+            &list_args[..6],
+            &["pr", "list", "--state", "open", "--limit", "30"]
+        );
+
+        let view_args = build_scm_gh_args(&WorkspaceScmQueryRequest {
+            op: "pr_view".into(),
+            pr_number: Some(42),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(&view_args[..3], &["pr", "view", "42"]);
+
+        let diff_args = build_scm_gh_args(&WorkspaceScmQueryRequest {
+            op: "pr_diff".into(),
+            pr_number: Some(42),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(diff_args, vec!["pr", "diff", "42"]);
+
+        let checks_args = build_scm_gh_args(&WorkspaceScmQueryRequest {
+            op: "pr_checks".into(),
+            pr_number: Some(42),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(&checks_args[..3], &["pr", "checks", "42"]);
+
+        let comment_args = build_scm_gh_args(&WorkspaceScmQueryRequest {
+            op: "pr_comment".into(),
+            pr_number: Some(42),
+            body: Some("Looks clean!".into()),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            comment_args,
+            vec!["pr", "comment", "42", "--body", "Looks clean!"]
+        );
+
+        assert!(
+            build_scm_gh_args(&WorkspaceScmQueryRequest {
+                op: "repo_delete".into(),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            build_scm_gh_args(&WorkspaceScmQueryRequest {
+                op: "pr_list".into(),
+                state: Some("invalid".into()),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            build_scm_gh_args(&WorkspaceScmQueryRequest {
+                op: "pr_diff".into(),
+                pr_number: Some(0),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            build_scm_gh_args(&WorkspaceScmQueryRequest {
+                op: "pr_comment".into(),
+                pr_number: Some(1),
+                body: Some("   ".into()),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            build_scm_gh_args(&WorkspaceScmQueryRequest {
+                op: "pr_comment".into(),
+                pr_number: Some(1),
+                body: Some("bad\0body".into()),
+                ..base
+            })
             .is_err()
         );
     }

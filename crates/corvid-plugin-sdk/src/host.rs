@@ -15,6 +15,7 @@ use corvid_protocol::wire::{
     SubscribeHubEvents, SubscribeService, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
     WorkspaceListDirRequest as WireWorkspaceListDirRequest,
     WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
+    WorkspaceScmQueryRequest as WireWorkspaceScmQueryRequest,
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
@@ -31,6 +32,7 @@ use crate::types::{
     PluginNotificationAction, RestoreSessionMode, RestoreSessionRequest, ServiceCall, ServiceEvent,
     TerminalInfo, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
+    WorkspaceScmQueryRequest, WorkspaceScmQueryResponse,
 };
 
 const SDK_RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -924,6 +926,40 @@ impl HostClient {
         .await
     }
 
+    fn workspace_scm_query_body(request: WorkspaceScmQueryRequest) -> Body {
+        Body::WorkspaceScmQueryRequest(WireWorkspaceScmQueryRequest {
+            workspace_id: request.workspace_id.to_string(),
+            op: request.op,
+            state: request.state,
+            limit: request.limit,
+            pr_number: request.pr_number,
+            body: request.body,
+            max_bytes: request.max_bytes,
+            host_id: request.host_id.map(|id| id.to_string()),
+        })
+    }
+
+    pub fn workspace_scm_query(
+        &self,
+        request: WorkspaceScmQueryRequest,
+    ) -> Result<WorkspaceScmQueryResponse, SdkError> {
+        self.call_rpc_sync(
+            Self::workspace_scm_query_body(request),
+            decode_workspace_scm_query,
+        )
+    }
+
+    pub async fn workspace_scm_query_async(
+        &self,
+        request: WorkspaceScmQueryRequest,
+    ) -> Result<WorkspaceScmQueryResponse, SdkError> {
+        self.call_rpc_async(
+            Self::workspace_scm_query_body(request),
+            decode_workspace_scm_query,
+        )
+        .await
+    }
+
     fn register_commands_body(&self, commands: &[PluginCommand]) -> Body {
         Body::RegisterPluginCommands(RegisterPluginCommands {
             plugin_id: self.plugin_id.clone(),
@@ -1163,6 +1199,17 @@ fn decode_workspace_git_query(body: Body) -> Result<WorkspaceGitQueryResponse, S
             exit_code: r.exit_code,
         }),
         other => Err(unexpected_reply("WorkspaceGitQueryResponse", other)),
+    }
+}
+
+fn decode_workspace_scm_query(body: Body) -> Result<WorkspaceScmQueryResponse, SdkError> {
+    match body {
+        Body::WorkspaceScmQueryResponse(r) => Ok(WorkspaceScmQueryResponse {
+            stdout: r.stdout,
+            truncated: r.truncated,
+            exit_code: r.exit_code,
+        }),
+        other => Err(unexpected_reply("WorkspaceScmQueryResponse", other)),
     }
 }
 
