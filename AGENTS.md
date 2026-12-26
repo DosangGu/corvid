@@ -72,6 +72,8 @@ The schema reproducibility fixture uses a pinned `protoc` archive. Run
   generated code or reuse removed Protobuf field numbers; reserve them instead.
 - External controllers must not inject answers or approvals.
 - Keep credentials and terminal content out of committed fixtures and routine logs.
+- Prefer Compio (`corvid-async`) as the default async runtime for workspace
+  crates; avoid introducing `tokio` unless a dependency genuinely requires it.
 
 ## Documentation & Guideline Router
 

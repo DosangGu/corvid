@@ -21,9 +21,10 @@ inventory reconnects, and focus requests. Agent Deck uses Compio for its
 background worker, presentation clients, and refresh and reconnect deadlines.
 These paths are enabled in standard builds on Linux, macOS, and Windows.
 
-**Checks / Feature** verifies the minimal protocol build (`--no-default-features`) and checks
-the Linux workspace dependency graph for Tokio in normal, build, and test
-dependencies. Release qualification runs those checks on Windows and macOS.
+**Checks / Feature** and release qualification verify the minimal protocol build
+(`--no-default-features`) with warnings denied. Workspace crates prefer Compio
+(`corvid-async`) as the default async runtime rather than enforcing a hard CI
+ban on `tokio`.
 
 ### Linux workload qualification
 
