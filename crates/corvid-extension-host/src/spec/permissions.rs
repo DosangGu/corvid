@@ -23,6 +23,8 @@ pub enum PluginPermission {
     ReadWorkspaceFiles,
     #[serde(rename = "read.workspace_git")]
     ReadWorkspaceGit,
+    #[serde(rename = "write.pr_comment")]
+    WritePrComment,
     #[serde(rename = "storage.private")]
     StoragePrivate,
     #[serde(rename = "net.http")]
@@ -83,6 +85,7 @@ impl PluginPermission {
         Self::ActionRestoreSession,
         Self::ReadWorkspaceFiles,
         Self::ReadWorkspaceGit,
+        Self::WritePrComment,
         Self::StoragePrivate,
         Self::NetHttp,
         Self::ServiceProvide,
@@ -104,6 +107,7 @@ impl PluginPermission {
             Self::ActionRestoreSession => "action.restore_session",
             Self::ReadWorkspaceFiles => "read.workspace_files",
             Self::ReadWorkspaceGit => "read.workspace_git",
+            Self::WritePrComment => "write.pr_comment",
             Self::StoragePrivate => "storage.private",
             Self::NetHttp => "net.http",
             Self::ServiceProvide => "service.provide",
@@ -126,6 +130,7 @@ impl PluginPermission {
             "action.restore_session" => Some(Self::ActionRestoreSession),
             "read.workspace_files" => Some(Self::ReadWorkspaceFiles),
             "read.workspace_git" => Some(Self::ReadWorkspaceGit),
+            "write.pr_comment" => Some(Self::WritePrComment),
             "storage.private" => Some(Self::StoragePrivate),
             "net.http" => Some(Self::NetHttp),
             "service.provide" => Some(Self::ServiceProvide),
@@ -148,7 +153,9 @@ impl PluginPermission {
             Self::ActionFocus | Self::ActionLaunchPane | Self::ActionRestoreSession => {
                 PermissionTargetScope::Daemon
             }
-            Self::ReadWorkspaceFiles | Self::ReadWorkspaceGit => PermissionTargetScope::Workspace,
+            Self::ReadWorkspaceFiles | Self::ReadWorkspaceGit | Self::WritePrComment => {
+                PermissionTargetScope::Workspace
+            }
             Self::StoragePrivate
             | Self::NetHttp
             | Self::ServiceProvide
@@ -169,9 +176,10 @@ impl PluginPermission {
             | Self::ReadUserVars
             | Self::ReadWorkspaceFiles
             | Self::ReadWorkspaceGit => CapabilityBoundary::ReadOnly,
-            Self::ActionFocus | Self::ActionLaunchPane | Self::ActionRestoreSession => {
-                CapabilityBoundary::Mutating
-            }
+            Self::ActionFocus
+            | Self::ActionLaunchPane
+            | Self::ActionRestoreSession
+            | Self::WritePrComment => CapabilityBoundary::Mutating,
             Self::NetHttp | Self::ServiceProvide | Self::ServiceConsume => {
                 CapabilityBoundary::ExternalIo
             }
@@ -221,6 +229,14 @@ mod tests {
         assert_eq!(
             PluginPermission::ReadWorkspaceFiles.target_scope(),
             PermissionTargetScope::Workspace
+        );
+        assert_eq!(
+            PluginPermission::WritePrComment.target_scope(),
+            PermissionTargetScope::Workspace
+        );
+        assert_eq!(
+            PluginPermission::WritePrComment.capability_boundary(),
+            CapabilityBoundary::Mutating
         );
         assert_eq!(
             PluginPermission::NetHttp.target_scope(),

@@ -307,6 +307,18 @@ impl CodeReaderApp {
                                 model.load_git_diff(&self.client);
                                 self.mark_dirty_and_present(instance_id);
                             }
+                            ReaderAction::LoadPrList => {
+                                model.load_pr_list(&self.client);
+                                self.mark_dirty_and_present(instance_id);
+                            }
+                            ReaderAction::LoadPrChecks(num) => {
+                                model.load_pr_checks(&self.client, num);
+                                self.mark_dirty_and_present(instance_id);
+                            }
+                            ReaderAction::LoadPrDiff(num) => {
+                                model.load_pr_diff(&self.client, num);
+                                self.mark_dirty_and_present(instance_id);
+                            }
                             ReaderAction::SubmitQuestion => {
                                 model.submit_question(&self.client);
                                 self.mark_dirty_and_present(instance_id);

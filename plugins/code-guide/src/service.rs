@@ -15,6 +15,8 @@ use crate::protocol::{
     UserReadingContext, WorkspaceQuery,
 };
 
+use crate::scm::{HostGhRunner, SCM_PR_SERVICE_ID, ScmPrService, handle_scm_service_call};
+
 pub const CODE_GUIDE_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::ServiceProvide,
     PluginPermission::ReadWorkspaceFiles,
@@ -40,13 +42,18 @@ impl WorkspaceFileReader for SdkFileReader<'_> {
 }
 
 pub fn run_service(client: HostClient, events: HostEventReceiver) -> Result<()> {
-    client.register_services(&[CODE_GUIDE_SERVICE_ID])?;
+    client.register_services(&[CODE_GUIDE_SERVICE_ID, SCM_PR_SERVICE_ID])?;
     let mut engine = CodeGuideEngine::default();
+    let scm = ScmPrService::default();
+    let gh_runner = HostGhRunner;
     while let Some(event) = events.next() {
         match event {
             HostEvent::Retire => break,
             HostEvent::ServiceCall(call) if call.service_id == CODE_GUIDE_SERVICE_ID => {
                 handle_service_call(&client, &mut engine, &call)?;
+            }
+            HostEvent::ServiceCall(call) if call.service_id == SCM_PR_SERVICE_ID => {
+                handle_scm_service_call(&client, &scm, &gh_runner, &call)?;
             }
             _ => {}
         }

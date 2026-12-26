@@ -16,7 +16,7 @@
   "sandbox": {
     "profile": "strict"
   },
-  "provides": ["code.guide.v1"],
+  "provides": ["code.guide.v1", "scm.pr.v1"],
   "permissions": [
     "service.provide",
     "read.workspace_files",

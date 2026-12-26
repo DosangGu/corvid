@@ -19,6 +19,7 @@
   },
   "requires": [
     "code.guide.v1",
+    "scm.pr.v1",
     "ai.agents.v1"
   ],
   "permissions": [

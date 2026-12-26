@@ -1,12 +1,18 @@
 pub mod engine;
 pub mod mcp;
 pub mod protocol;
+pub mod scm;
 pub mod service;
 
 pub use engine::{CodeGuideEngine, EngineError, WorkspaceFileReader, snap_line_anchor};
 pub use protocol::{
     CODE_GUIDE_PLUGIN_ID, CODE_GUIDE_SERVICE_ID, ReadingRequest, ReadingScope, ReadingSession,
     TOPIC_QUESTIONS_UPDATED, TOPIC_REQUEST_UPDATED, TOPIC_SESSION_UPDATED, TOPIC_SPOTLIGHT_CHANGED,
+};
+pub use scm::{
+    CiRollupStatus, PrCheckItem, PrChecksResponse, PrDiffResponse, PrListQuery, PrListResponse,
+    PrNumberQuery, PullRequestDetail, PullRequestSummary, SCM_PR_SERVICE_ID,
+    ScmCapabilitiesResponse, ScmPrService,
 };
 pub use service::{CODE_GUIDE_PERMISSIONS, handle_service_call, run_service};
 
@@ -59,7 +65,7 @@ mod tests {
                 "min_corvid_version": "0.15.0",
                 "entrypoint": { "unix": "run.sh" },
                 "permissions": ["service.consume"],
-                "requires": ["code.guide.v1"]
+                "requires": ["code.guide.v1", "scm.pr.v1"]
             }"#,
         )
         .unwrap();
@@ -211,6 +217,16 @@ mod tests {
             }
         }
         assert!(saw_session && saw_spotlight);
+
+        let caps: crate::scm::ScmCapabilitiesResponse = consumer
+            .call_service_json(
+                crate::scm::SCM_PR_SERVICE_ID,
+                "get_capabilities",
+                &serde_json::json!({}),
+            )
+            .unwrap();
+        assert!(caps.read_only);
+        assert!(!caps.can_post_pr_comment);
 
         drop(consumer);
         drop(cons_events);

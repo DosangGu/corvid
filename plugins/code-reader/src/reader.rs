@@ -3,6 +3,10 @@ use corvid_code_guide::protocol::{
     SetReadingRequestPayload, SetStepCompletedPayload, UserQuestionPin, UserReadingContext,
     WalkthroughStep,
 };
+use corvid_code_guide::scm::{
+    CiRollupStatus, PrCheckItem, PrChecksResponse, PrDiffResponse, PrListQuery, PrListResponse,
+    PrNumberQuery, PullRequestSummary, SCM_PR_SERVICE_ID, ScmCapabilitiesResponse,
+};
 use corvid_plugin_sdk::{
     FileViewerState, HostClient, PaneCursorShape, PaneInput, PaneLaunchRequest, PaneLaunchTarget,
     PaneModifiers, PanePixelRect, PanePointerButton, PanePointerKind, PaneThemePalette,
@@ -39,6 +43,7 @@ pub enum StarterScopeKind {
     #[default]
     Topic,
     GitDiff,
+    PullRequest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +95,8 @@ struct HitMap {
     scope_files: Rect,
     scope_topic: Rect,
     scope_diff: Rect,
+    scope_pr: Rect,
+    pr_rows: Vec<(Rect, u64)>,
     launch_agent: Rect,
     copy_prompt: Rect,
     submit_question: Rect,
@@ -106,6 +113,9 @@ pub enum ReaderAction {
     CopyStarterPrompt,
     FocusAgent,
     LoadDiff,
+    LoadPrList,
+    LoadPrChecks(u64),
+    LoadPrDiff(u64),
     SubmitQuestion,
     SyncContext,
     ToggleStepCompleted { step_id: String, completed: bool },
@@ -124,6 +134,12 @@ pub struct CodeReaderModel {
     pub starter_files: String,
     pub starter_instruction: String,
     pub starter_provider: String,
+    pub pr_list: Vec<PullRequestSummary>,
+    pub selected_pr: Option<u64>,
+    pub pr_checks: Vec<PrCheckItem>,
+    pub pr_ci_rollup: CiRollupStatus,
+    pub pr_error: Option<String>,
+    pub can_post_pr_comment: bool,
     pub ime_preedit: String,
     pub question_composer_open: bool,
     pub question_draft: String,
@@ -162,6 +178,12 @@ impl CodeReaderModel {
             starter_files: String::new(),
             starter_instruction: String::new(),
             starter_provider: "claude".to_owned(),
+            pr_list: Vec::new(),
+            selected_pr: None,
+            pr_checks: Vec::new(),
+            pr_ci_rollup: CiRollupStatus::Unknown,
+            pr_error: None,
+            can_post_pr_comment: false,
             ime_preedit: String::new(),
             question_composer_open: false,
             question_draft: String::new(),
@@ -322,6 +344,22 @@ impl CodeReaderModel {
                 base_ref: None,
                 head_ref: None,
             },
+            StarterScopeKind::PullRequest => {
+                let selected = self
+                    .selected_pr
+                    .and_then(|num| self.pr_list.iter().find(|pr| pr.number == num))
+                    .or_else(|| self.pr_list.first());
+                match selected {
+                    Some(pr) => ReadingScope::PullRequest {
+                        number: pr.number,
+                        title: Some(pr.title.clone()),
+                    },
+                    None => ReadingScope::PullRequest {
+                        number: self.selected_pr.unwrap_or(0),
+                        title: None,
+                    },
+                }
+            }
         };
         let instruction = if self.starter_instruction.trim().is_empty() {
             PRESET_PROMPTS[0].1.to_owned()
@@ -352,8 +390,21 @@ impl CodeReaderModel {
 
     pub fn status_summary(&self) -> String {
         match self.mode {
-            ReaderMode::Starter => "Code Reader · Starter".to_owned(),
-            ReaderMode::Diff => "Code Reader · Diff".to_owned(),
+            ReaderMode::Starter => match self.selected_pr {
+                Some(num) if self.starter_scope == StarterScopeKind::PullRequest => {
+                    format!("Code Reader · Starter (PR #{num})")
+                }
+                _ => "Code Reader · Starter".to_owned(),
+            },
+            ReaderMode::Diff => match self.selected_pr {
+                Some(num) if self.starter_scope == StarterScopeKind::PullRequest => {
+                    format!(
+                        "Code Reader · Diff PR #{num} [{}]",
+                        ci_badge_label(self.pr_ci_rollup)
+                    )
+                }
+                _ => "Code Reader · Diff".to_owned(),
+            },
             ReaderMode::Questions => {
                 let open = self
                     .session
@@ -457,6 +508,90 @@ impl CodeReaderModel {
             }
             Err(err) => {
                 self.notice = Some(format!("Diff unavailable: {err}"));
+            }
+        }
+    }
+
+    pub fn load_pr_list(&mut self, host: &HostClient) {
+        self.pr_error = None;
+        self.can_post_pr_comment = call_scm_json::<_, ScmCapabilitiesResponse>(
+            host,
+            self.host_id,
+            "get_capabilities",
+            &serde_json::json!({}),
+        )
+        .map(|caps| caps.can_post_pr_comment)
+        .unwrap_or(false);
+        let query = PrListQuery {
+            workspace_id: self.workspace_id,
+            state: Some("open".to_owned()),
+            limit: None,
+        };
+        match call_scm_json::<_, PrListResponse>(host, self.host_id, "list_prs", &query) {
+            Ok(resp) => {
+                self.pr_list = resp.pull_requests;
+                if self.selected_pr.is_none()
+                    && let Some(first) = self.pr_list.first()
+                {
+                    self.selected_pr = Some(first.number);
+                    self.pr_ci_rollup = first.ci_status;
+                }
+                if let Some(num) = self.selected_pr {
+                    self.load_pr_checks(host, num);
+                }
+            }
+            Err(err) => {
+                self.pr_error = Some(err.clone());
+                self.notice = Some(format!("PR list unavailable: {err}"));
+            }
+        }
+    }
+
+    pub fn load_pr_checks(&mut self, host: &HostClient, number: u64) {
+        let query = PrNumberQuery {
+            workspace_id: self.workspace_id,
+            number,
+        };
+        match call_scm_json::<_, PrChecksResponse>(host, self.host_id, "get_pr_checks", &query) {
+            Ok(resp) => {
+                self.pr_ci_rollup = resp.rollup;
+                self.pr_checks = resp.checks;
+                if let Some(pr) = self.pr_list.iter_mut().find(|p| p.number == number) {
+                    pr.ci_status = resp.rollup;
+                }
+            }
+            Err(err) => {
+                self.notice = Some(format!("PR checks unavailable: {err}"));
+            }
+        }
+    }
+
+    pub fn load_pr_diff(&mut self, host: &HostClient, number: u64) {
+        let query = PrNumberQuery {
+            workspace_id: self.workspace_id,
+            number,
+        };
+        match call_scm_json::<_, PrDiffResponse>(host, self.host_id, "get_pr_diff", &query) {
+            Ok(resp) => {
+                let len = resp.diff.len() as u64;
+                self.diff_text = Some(resp.diff.clone());
+                self.viewer.apply_state(FileViewerState {
+                    host_id: self.host_id,
+                    workspace_id: self.workspace_id,
+                    path: format!("PR #{number}.diff"),
+                    start_line: Some(1),
+                    end_line: Some(1),
+                    source_uri: None,
+                });
+                self.viewer.content = ViewerContent::Text {
+                    lines: resp.diff.lines().map(str::to_owned).collect(),
+                    loaded_bytes: len,
+                    total_bytes: len,
+                    truncated: resp.truncated,
+                };
+            }
+            Err(err) => {
+                self.notice = Some(format!("PR diff unavailable: {err}"));
             }
         }
     }
@@ -601,6 +736,11 @@ impl CodeReaderModel {
         }
         if self.hits.tab_diff.contains(x, y) {
             self.mode = ReaderMode::Diff;
+            if self.starter_scope == StarterScopeKind::PullRequest
+                && let Some(num) = self.selected_pr
+            {
+                return ReaderAction::LoadPrDiff(num);
+            }
             return ReaderAction::LoadDiff;
         }
         if self.hits.tab_questions.contains(x, y) {
@@ -648,6 +788,19 @@ impl CodeReaderModel {
             if self.hits.scope_diff.contains(x, y) {
                 self.starter_scope = StarterScopeKind::GitDiff;
                 return ReaderAction::Redraw;
+            }
+            if self.hits.scope_pr.contains(x, y) {
+                self.starter_scope = StarterScopeKind::PullRequest;
+                return ReaderAction::LoadPrList;
+            }
+            for (rect, num) in self.hits.pr_rows.clone() {
+                if rect.contains(x, y) {
+                    self.selected_pr = Some(num);
+                    if let Some(pr) = self.pr_list.iter().find(|p| p.number == num) {
+                        self.pr_ci_rollup = pr.ci_status;
+                    }
+                    return ReaderAction::LoadPrChecks(num);
+                }
             }
             if self.hits.launch_agent.contains(x, y) {
                 return ReaderAction::LaunchPairedAgent;
@@ -1042,20 +1195,7 @@ impl CodeReaderModel {
                 self.render_walkthrough(&mut canvas, text_renderer, grammars, content_y, body_h, w);
             }
             ReaderMode::Diff => {
-                let mut slice_offset = 0usize;
-                let _ = &mut slice_offset;
-                let prev_h = self.viewer.height_px;
-                self.viewer.height_px = body_h.max(64) as u32;
-                let _ = self
-                    .viewer
-                    .render(buf, stride_bytes, text_renderer, grammars);
-                self.viewer.height_px = prev_h;
-                return PresentOptions {
-                    dirty_rects: Vec::new(),
-                    cursor_shape: PaneCursorShape::Default,
-                    ime_cursor_rect: self.ime_cursor_rect(),
-                    status_summary: Some(self.status_summary()),
-                };
+                self.render_diff(&mut canvas, text_renderer, grammars, content_y, body_h, w);
             }
             ReaderMode::Questions => {
                 self.render_questions(&mut canvas, text_renderer, content_y, w);
@@ -1132,6 +1272,7 @@ impl CodeReaderModel {
             ("Files", StarterScopeKind::Files, 0),
             ("Topic", StarterScopeKind::Topic, 1),
             ("Git Diff", StarterScopeKind::GitDiff, 2),
+            ("PR", StarterScopeKind::PullRequest, 3),
         ] {
             let r = Rect {
                 x: sx,
@@ -1174,14 +1315,104 @@ impl CodeReaderModel {
             match slot {
                 0 => self.hits.scope_files = r,
                 1 => self.hits.scope_topic = r,
-                _ => self.hits.scope_diff = r,
+                2 => self.hits.scope_diff = r,
+                _ => self.hits.scope_pr = r,
             }
             sx += 90;
         }
 
         let box_w = (w - 40).max(160);
-        canvas.fill_rounded_rect(20, top + 114, box_w, 86, 6, surface, 255);
-        canvas.stroke_rect(20, top + 114, box_w, 86, border, 255);
+        let mut cursor_y = top + 114;
+        if self.starter_scope == StarterScopeKind::PullRequest {
+            let panel_h = 112;
+            canvas.fill_rounded_rect(20, cursor_y, box_w, panel_h, 6, surface, 255);
+            canvas.stroke_rect(20, cursor_y, box_w, panel_h, border, 255);
+            let mut ry = cursor_y + 8;
+            if let Some(err) = &self.pr_error {
+                text.draw_text(canvas, 30, ry, err, 11.0, 16.0, muted, false);
+            } else if self.pr_list.is_empty() {
+                text.draw_text(
+                    canvas,
+                    30,
+                    ry,
+                    "No open pull requests loaded from scm.pr.v1.",
+                    11.0,
+                    16.0,
+                    muted,
+                    false,
+                );
+            } else {
+                for pr in self.pr_list.iter().take(3) {
+                    let row = Rect {
+                        x: 26,
+                        y: ry,
+                        w: (box_w - 12).max(40),
+                        h: 24,
+                    };
+                    let selected = self.selected_pr == Some(pr.number);
+                    if selected {
+                        canvas.fill_rounded_rect(
+                            row.x,
+                            row.y,
+                            row.w,
+                            row.h,
+                            4,
+                            mix_rgb(surface, accent, 55),
+                            255,
+                        );
+                    }
+                    let badge = format!("[{}]", ci_badge_label(pr.ci_status));
+                    let badge_col = ci_badge_color(pr.ci_status, accent, fg, muted);
+                    let draft = if pr.is_draft { " (draft)" } else { "" };
+                    let label = format!("#{}{} {}", pr.number, draft, pr.title);
+                    canvas.with_clip(row.x + 6, row.y + 3, row.w - 12, 18, |c| {
+                        let bw = text.draw_text(
+                            c,
+                            row.x + 6,
+                            row.y + 3,
+                            &badge,
+                            11.0,
+                            16.0,
+                            badge_col,
+                            true,
+                        );
+                        text.draw_text(
+                            c,
+                            row.x + 12 + bw,
+                            row.y + 3,
+                            &label,
+                            11.0,
+                            16.0,
+                            if selected { accent } else { fg },
+                            false,
+                        );
+                    });
+                    self.hits.pr_rows.push((row, pr.number));
+                    ry += 26;
+                }
+            }
+            if !self.can_post_pr_comment {
+                text.draw_text(
+                    canvas,
+                    30,
+                    cursor_y + panel_h - 20,
+                    "Read-only PR mode (opt-in write.pr_comment not granted)",
+                    10.0,
+                    14.0,
+                    muted,
+                    false,
+                );
+            }
+            cursor_y += panel_h + 10;
+        }
+
+        let input_h = if self.starter_scope == StarterScopeKind::PullRequest {
+            58
+        } else {
+            86
+        };
+        canvas.fill_rounded_rect(20, cursor_y, box_w, input_h, 6, surface, 255);
+        canvas.stroke_rect(20, cursor_y, box_w, input_h, border, 255);
         let displayed = if self.starter_instruction.is_empty() && self.ime_preedit.is_empty() {
             "e.g. Explain how OSC 7577 resume tokens work end-to-end...".to_owned()
         } else {
@@ -1192,10 +1423,19 @@ impl CodeReaderModel {
         } else {
             fg
         };
-        text.draw_text(canvas, 30, top + 124, &displayed, 13.0, 18.0, color, false);
+        text.draw_text(
+            canvas,
+            30,
+            cursor_y + 10,
+            &displayed,
+            13.0,
+            18.0,
+            color,
+            false,
+        );
 
         let mut px = 20;
-        let py = top + 214;
+        let py = cursor_y + input_h + 12;
         for (idx, (label, _)) in PRESET_PROMPTS.iter().enumerate() {
             let pw = text.measure_text(label, 11.0, false) + 18;
             if px + pw > w - 20 {
@@ -1214,9 +1454,10 @@ impl CodeReaderModel {
             px += pw + 8;
         }
 
+        let btn_y = py + 38;
         let launch_r = Rect {
             x: 20,
-            y: top + 256,
+            y: btn_y,
             w: 170,
             h: 32,
         };
@@ -1237,7 +1478,7 @@ impl CodeReaderModel {
 
         let copy_r = Rect {
             x: 200,
-            y: top + 256,
+            y: btn_y,
             w: 112,
             h: 32,
         };
@@ -1482,6 +1723,111 @@ impl CodeReaderModel {
         }
     }
 
+    fn render_diff(
+        &mut self,
+        canvas: &mut OffscreenCanvas<'_>,
+        text: &mut TextRenderer,
+        grammars: &GrammarPackRegistry,
+        top: i32,
+        body_h: i32,
+        w: i32,
+    ) {
+        let fg = self.theme.foreground_rgb;
+        let muted = self.theme.muted_rgb;
+        let surface = self.theme.surface_rgb;
+        let accent = self.theme.accent_rgb;
+        let border = self.theme.border_rgb;
+
+        let mut dy = top;
+        if let Some(num) = self.selected_pr
+            && self.starter_scope == StarterScopeKind::PullRequest
+        {
+            let strip_h = 30;
+            canvas.fill_rect(0, dy, w, strip_h, surface, 255);
+            canvas.draw_hline(0, dy + strip_h - 1, w, border, 255);
+            let mut cx = 12;
+            let header = format!("PR #{num} [{}]", ci_badge_label(self.pr_ci_rollup));
+            cx += text.draw_text(
+                canvas,
+                cx,
+                dy + 6,
+                &header,
+                11.0,
+                16.0,
+                ci_badge_color(self.pr_ci_rollup, accent, fg, muted),
+                true,
+            ) + 10;
+            for check in self.pr_checks.iter().take(6) {
+                let status = ci_badge_label(corvid_code_guide::scm::rollup_ci_status(
+                    std::slice::from_ref(check),
+                ));
+                let pill = format!("[{status}] {}", check.name);
+                let pw = text.measure_text(&pill, 10.0, true) + 12;
+                if cx + pw > w - 10 {
+                    break;
+                }
+                canvas.fill_rounded_rect(cx, dy + 5, pw, 20, 3, mix_rgb(surface, border, 60), 255);
+                text.draw_text(canvas, cx + 6, dy + 7, &pill, 10.0, 14.0, fg, true);
+                cx += pw + 6;
+            }
+            dy += strip_h;
+        }
+
+        let path_label = self
+            .viewer
+            .state
+            .as_ref()
+            .map(|s| s.path.as_str())
+            .unwrap_or("workspace.diff");
+        let rem_h = (top + body_h - dy).max(0);
+        if let ViewerContent::Text { lines, .. } = &self.viewer.content {
+            let visible = (rem_h / 20).max(1) as usize;
+            let mut ly = dy + 4;
+            for offset in 0..visible {
+                let idx = self.viewer.scroll_line + offset;
+                if idx >= lines.len() {
+                    break;
+                }
+                let line = &lines[idx];
+                let (bg_tint, col) = if line.starts_with('+') && !line.starts_with("+++") {
+                    (Some(0x1f3a29u32), 0x86efacu32)
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    (Some(0x3f1d24u32), 0xfca5a5u32)
+                } else if line.starts_with("@@") {
+                    (Some(mix_rgb(surface, accent, 40)), accent)
+                } else {
+                    (None, fg)
+                };
+                if let Some(bg_col) = bg_tint {
+                    canvas.fill_rect(0, ly, w, 20, bg_col, 255);
+                }
+                let prefix = format!("{:>4}  ", idx + 1);
+                canvas.with_clip(10, ly, (w - 20).max(0), 20, |c| {
+                    let nw = text.draw_text(c, 10, ly + 1, &prefix, 12.0, 18.0, muted, true);
+                    let spans = grammars.highlight_line(path_label, line);
+                    let mut lx = 10 + nw;
+                    for span in spans {
+                        if let Some(seg) = line.get(span.start..span.end) {
+                            lx += text.draw_text(c, lx, ly + 1, seg, 12.0, 18.0, col, true);
+                        }
+                    }
+                });
+                ly += 20;
+            }
+        } else {
+            text.draw_text(
+                canvas,
+                16,
+                dy + 16,
+                "No diff loaded.",
+                12.0,
+                18.0,
+                muted,
+                false,
+            );
+        }
+    }
+
     fn render_questions(
         &mut self,
         canvas: &mut OffscreenCanvas<'_>,
@@ -1533,6 +1879,43 @@ impl CodeReaderModel {
                 text.draw_text(canvas, 36, y, ans, 12.0, 18.0, accent, false);
                 y += 22;
             }
+        }
+    }
+}
+
+pub fn call_scm_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+    host: &HostClient,
+    host_id: Option<Uuid>,
+    method: &str,
+    req: &Req,
+) -> Result<Resp, String> {
+    match host_id {
+        Some(target) => host
+            .call_service_json_on_host(target, SCM_PR_SERVICE_ID, method, req)
+            .map_err(|e| e.to_string()),
+        None => host
+            .call_service_json(SCM_PR_SERVICE_ID, method, req)
+            .map_err(|e| e.to_string()),
+    }
+}
+
+fn ci_badge_label(status: CiRollupStatus) -> &'static str {
+    match status {
+        CiRollupStatus::Pass => "PASS",
+        CiRollupStatus::Fail => "FAIL",
+        CiRollupStatus::Pending => "PEND",
+        CiRollupStatus::Unknown => "----",
+    }
+}
+
+fn ci_badge_color(status: CiRollupStatus, accent: u32, fg: u32, muted: u32) -> u32 {
+    match status {
+        CiRollupStatus::Pass => 0x4ade80,
+        CiRollupStatus::Fail => 0xf87171,
+        CiRollupStatus::Pending => accent,
+        CiRollupStatus::Unknown => {
+            let _ = fg;
+            muted
         }
     }
 }
@@ -1633,5 +2016,76 @@ mod tests {
         );
         assert!(model.question_composer_open);
         assert!(model.ime_cursor_rect().is_some());
+    }
+
+    #[test]
+    fn pr_picker_builds_pr_scope_and_renders_starter_and_diff_badges() {
+        let ws = Uuid::new_v4();
+        let theme = PaneThemePalette {
+            background_rgb: 0x18181b,
+            surface_rgb: 0x222228,
+            foreground_rgb: 0xe4e4e7,
+            muted_rgb: 0x9ca3af,
+            accent_rgb: 0x60a5fa,
+            border_rgb: 0x3f3f46,
+            dark: true,
+        };
+        let mut model = CodeReaderModel::new(None, ws, theme, 800, 500, 1.0);
+        assert!(!model.can_post_pr_comment);
+        model.starter_scope = StarterScopeKind::PullRequest;
+        model.pr_list = vec![PullRequestSummary {
+            number: 1085,
+            title: "Add PR picker".into(),
+            author: "octocat".into(),
+            head_ref: "feature/guided-code-reader".into(),
+            base_ref: "main".into(),
+            state: "OPEN".into(),
+            is_draft: false,
+            ci_status: CiRollupStatus::Pass,
+        }];
+        model.selected_pr = Some(1085);
+        model.pr_ci_rollup = CiRollupStatus::Pass;
+        model.pr_checks = vec![PrCheckItem {
+            name: "clippy".into(),
+            status: "COMPLETED".into(),
+            conclusion: "SUCCESS".into(),
+            details_url: None,
+        }];
+
+        let req = model.build_reading_request_payload();
+        assert_eq!(
+            req.scope,
+            ReadingScope::PullRequest {
+                number: 1085,
+                title: Some("Add PR picker".into()),
+            }
+        );
+        assert_eq!(model.status_summary(), "Code Reader · Starter (PR #1085)");
+
+        let mut text = TextRenderer::new();
+        let grammars = GrammarPackRegistry::default();
+        let mut buf = vec![0u8; 800 * 500 * 4];
+        let opts_starter = model.render(&mut buf, 800 * 4, &mut text, &grammars);
+        assert_eq!(
+            opts_starter.status_summary.as_deref(),
+            Some("Code Reader · Starter (PR #1085)")
+        );
+
+        model.mode = ReaderMode::Diff;
+        model.viewer.content = ViewerContent::Text {
+            lines: vec![
+                "@@ -1,2 +1,3 @@".into(),
+                "+let ok = true;".into(),
+                "-let old = false;".into(),
+            ],
+            loaded_bytes: 50,
+            total_bytes: 50,
+            truncated: false,
+        };
+        let opts_diff = model.render(&mut buf, 800 * 4, &mut text, &grammars);
+        assert_eq!(
+            opts_diff.status_summary.as_deref(),
+            Some("Code Reader · Diff PR #1085 [PASS]")
+        );
     }
 }
