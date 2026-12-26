@@ -1054,6 +1054,7 @@ impl Client<'_> {
         } else {
             target
         };
+        let split_before = launch.as_ref().is_some_and(|spec| spec.split_before);
         let launch = launch
             .filter(|spec| ui.create_view_launch_supported && !spec.argv.is_empty())
             .map(|spec| LaunchCommand {
@@ -1066,6 +1067,7 @@ impl Client<'_> {
                 target: Some(target),
                 launch,
                 plugin_pane: None,
+                split_before,
             }),
             Operation::View,
         )
@@ -1099,6 +1101,7 @@ impl Client<'_> {
                 target: Some(target),
                 launch: None,
                 plugin_pane: Some(plugin_pane),
+                split_before: false,
             }))
             .await?;
         self.pending = Some(Pending {

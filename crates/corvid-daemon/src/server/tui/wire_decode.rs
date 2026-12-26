@@ -133,6 +133,12 @@ pub(super) async fn create_destination(
         }
         Target::TabLabel(label) => Ok(Destination::CreateTab(label.clone(), launch_spec)),
         Target::SplitAxis(axis) => match SplitAxis::try_from(*axis) {
+            Ok(SplitAxis::Horizontal) if view.split_before => {
+                Ok(Destination::SplitBefore(Axis::Horizontal, launch_spec))
+            }
+            Ok(SplitAxis::Vertical) if view.split_before => {
+                Ok(Destination::SplitBefore(Axis::Vertical, launch_spec))
+            }
             Ok(SplitAxis::Horizontal) => Ok(Destination::Split(Axis::Horizontal, launch_spec)),
             Ok(SplitAxis::Vertical) => Ok(Destination::Split(Axis::Vertical, launch_spec)),
             _ => Err(invalid("invalid split axis")),
@@ -143,11 +149,12 @@ pub(super) async fn create_destination(
                 Ok(SplitAxis::Vertical) => Axis::Vertical,
                 _ => return Err(invalid("invalid split axis")),
             };
-            Ok(Destination::SplitPane(
-                parse_id(&split.pane_id)?,
-                axis,
-                launch_spec,
-            ))
+            let pane_id = parse_id(&split.pane_id)?;
+            if view.split_before {
+                Ok(Destination::SplitPaneBefore(pane_id, axis, launch_spec))
+            } else {
+                Ok(Destination::SplitPane(pane_id, axis, launch_spec))
+            }
         }
         Target::OpenPane(view) => Ok(Destination::Open(parse_selection(view)?, launch_spec)),
     }
@@ -638,6 +645,7 @@ mod tests {
                 cwd: Some(cwd_bytes.to_vec()),
             }),
             plugin_pane: None,
+            split_before: false,
         };
         assert!(matches!(
             create_destination(&generic_tab, 2, false).await,
@@ -657,11 +665,28 @@ mod tests {
                 ..Default::default()
             }),
             plugin_pane: None,
+            split_before: false,
         };
         assert!(matches!(
             create_destination(&generic_split, 2, false).await,
             Ok(Destination::Split(Axis::Vertical, Some(ref launch)))
                 if launch.use_shell_env && launch.argv == vec![OsString::from("codex")]
+        ));
+
+        let split_before = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::SplitAxis(SplitAxis::Horizontal as i32)),
+            launch: Some(LaunchCommand {
+                argv: vec![b"claude".to_vec()],
+                ..Default::default()
+            }),
+            plugin_pane: None,
+            split_before: true,
+        };
+        assert!(matches!(
+            create_destination(&split_before, 2, false).await,
+            Ok(Destination::SplitBefore(Axis::Horizontal, Some(ref launch)))
+                if launch.use_shell_env && launch.argv == vec![OsString::from("claude")]
         ));
 
         let split_pane = CreateView {
@@ -675,6 +700,7 @@ mod tests {
                 ..Default::default()
             }),
             plugin_pane: None,
+            split_before: false,
         };
         assert!(matches!(
             create_destination(&split_pane, 2, false).await,
@@ -694,6 +720,7 @@ mod tests {
                 ..Default::default()
             }),
             plugin_pane: None,
+            split_before: false,
         };
         assert!(matches!(
             create_destination(&open_pane, 2, false).await,
@@ -706,6 +733,7 @@ mod tests {
             target: Some(Target::TabLabel(String::new())),
             launch: Some(LaunchCommand::default()),
             plugin_pane: None,
+            split_before: false,
         };
         assert!(create_destination(&generic_empty, 2, false).await.is_err());
 
@@ -717,6 +745,7 @@ mod tests {
                 ..Default::default()
             }),
             plugin_pane: None,
+            split_before: false,
         };
         assert!(
             create_destination(&generic_workspace, 2, false)
@@ -735,6 +764,7 @@ mod tests {
             target: Some(Target::TabLabel(String::new())),
             launch: None,
             plugin_pane: Some(plugin_spec.clone()),
+            split_before: false,
         };
         assert_eq!(
             create_destination(&plugin_tab, 2, false)
@@ -754,6 +784,7 @@ mod tests {
             target: Some(Target::SplitAxis(SplitAxis::Horizontal as i32)),
             launch: None,
             plugin_pane: Some(plugin_spec.clone()),
+            split_before: false,
         };
         assert!(matches!(
             create_destination(&plugin_split, 2, true).await,
@@ -769,6 +800,7 @@ mod tests {
                 ..Default::default()
             }),
             plugin_pane: Some(plugin_spec.clone()),
+            split_before: false,
         };
         assert!(
             create_destination(&plugin_and_launch, 2, true)
@@ -781,6 +813,7 @@ mod tests {
             target: Some(Target::WorkspaceLabel("ws".into())),
             launch: None,
             plugin_pane: Some(plugin_spec),
+            split_before: false,
         };
         assert!(
             create_destination(&plugin_workspace, 2, true)

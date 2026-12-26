@@ -549,6 +549,7 @@ async fn tui_server_plugin_pane_wire_flow_renders_fallback_and_rejects_stale_inp
                 title: Some("Code Reader".to_owned()),
                 state_json: Some(r#"{"path":"README.md"}"#.to_owned()),
             }),
+            split_before: false,
         }),
     )
     .await;

@@ -105,7 +105,7 @@ impl CodeReaderApp {
                     view_kind: CODE_READER_VIEW_KIND.to_owned(),
                     title: Some("Code Reader".to_owned()),
                     state_json: None,
-                    target: PaneOpenTarget::ReuseOrSplit,
+                    target: PaneOpenTarget::NewTab,
                     host_id: None,
                     workspace_id: None,
                     focus: true,
@@ -182,6 +182,13 @@ impl CodeReaderApp {
                 }
                 TOPIC_SPOTLIGHT_CHANGED => {
                     if let Ok(spot) = serde_json::from_slice::<CodeSpotlight>(payload) {
+                        let session_matches = model
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.session_id == spot.session_id);
+                        if !session_matches {
+                            continue;
+                        }
                         model.apply_spotlight(spot, Some(&self.client));
                         entry.dirty = true;
                         to_present.push(id);
@@ -279,8 +286,11 @@ impl CodeReaderApp {
                                 match model.launch_paired_agent(&self.client) {
                                     Ok(Some(prompt)) => {
                                         let _ = self.client.set_pane_clipboard(instance_id, prompt);
+                                        model.transition_after_launch(&self.client);
                                     }
-                                    Ok(None) => {}
+                                    Ok(None) => {
+                                        model.transition_after_launch(&self.client);
+                                    }
                                     Err(err) => model.notice = Some(err),
                                 }
                                 self.mark_dirty_and_present(instance_id);
@@ -378,6 +388,7 @@ impl CodeReaderApp {
             if let Some(m) = mode {
                 model.mode = m;
             }
+            model.load_available_agents(&self.client);
             self.mounted.insert(
                 id,
                 MountedPane {

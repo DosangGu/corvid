@@ -341,14 +341,24 @@ impl WorkspaceView {
             );
             return;
         }
-        let target = match request.target {
-            PluginLaunchTarget::NewTab => Target::TabLabel(String::new()),
-            PluginLaunchTarget::SplitHorizontal => Target::SplitAxis(SplitAxis::Horizontal as i32),
-            PluginLaunchTarget::SplitVertical => Target::SplitAxis(SplitAxis::Vertical as i32),
+        let (target, split_before) = match request.target {
+            PluginLaunchTarget::NewTab => (Target::TabLabel(String::new()), false),
+            PluginLaunchTarget::SplitHorizontal => {
+                (Target::SplitAxis(SplitAxis::Horizontal as i32), false)
+            }
+            PluginLaunchTarget::SplitVertical => {
+                (Target::SplitAxis(SplitAxis::Vertical as i32), false)
+            }
+            PluginLaunchTarget::SplitHorizontalBefore => {
+                (Target::SplitAxis(SplitAxis::Horizontal as i32), true)
+            }
+            PluginLaunchTarget::SplitVerticalBefore => {
+                (Target::SplitAxis(SplitAxis::Vertical as i32), true)
+            }
         };
         self.clear_error();
         self.dismiss_overlay(window, cx);
-        self.create_with_launch(target, request.argv);
+        self.create_with_launch(target, request.argv, split_before);
     }
 
     pub(in crate::workspace) fn set_leader(&mut self, active: bool, cx: &mut Context<Self>) {

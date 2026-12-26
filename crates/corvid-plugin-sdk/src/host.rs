@@ -955,6 +955,10 @@ impl HostClient {
             PaneLaunchTarget::NewTab => WireLaunchTarget::NewTab as i32,
             PaneLaunchTarget::SplitHorizontal => WireLaunchTarget::SplitHorizontal as i32,
             PaneLaunchTarget::SplitVertical => WireLaunchTarget::SplitVertical as i32,
+            PaneLaunchTarget::SplitHorizontalBefore => {
+                WireLaunchTarget::SplitHorizontalBefore as i32
+            }
+            PaneLaunchTarget::SplitVerticalBefore => WireLaunchTarget::SplitVerticalBefore as i32,
         };
         Body::LaunchPluginPane(LaunchPluginPane {
             plugin_id: self.plugin_id.clone(),

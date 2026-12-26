@@ -17,7 +17,9 @@ pub(crate) enum Destination {
     CreateWorkspace(String, Option<Vec<u8>>),
     CreateTab(String, Option<Launch>),
     Split(Axis, Option<Launch>),
+    SplitBefore(Axis, Option<Launch>),
     SplitPane(Uuid, Axis, Option<Launch>),
+    SplitPaneBefore(Uuid, Axis, Option<Launch>),
     CreatePluginTab(String, PluginPaneSpec),
     SplitPlugin(Axis, PluginPaneSpec),
     SplitPanePlugin(Uuid, Axis, PluginPaneSpec),
@@ -195,7 +197,9 @@ pub(super) fn resolve_switch(
                 Destination::CreateWorkspace(_, _) => None,
                 Destination::CreateTab(_, launch)
                 | Destination::Split(_, launch)
-                | Destination::SplitPane(_, _, launch) => launch.clone(),
+                | Destination::SplitBefore(_, launch)
+                | Destination::SplitPane(_, _, launch)
+                | Destination::SplitPaneBefore(_, _, launch) => launch.clone(),
                 _ => unreachable!("all other destinations have already been handled"),
             };
             let mut launch = launch.unwrap_or_default();
@@ -233,7 +237,15 @@ pub(super) fn resolve_switch(
                     }
                 }
                 Destination::Split(axis, _) => layout.split_pane(old.location, axis),
+                Destination::SplitBefore(axis, _) => layout.split_pane_before(old.location, axis),
                 Destination::SplitPane(pane, axis, _) => layout.split_pane(
+                    Location {
+                        pane,
+                        ..old.location
+                    },
+                    axis,
+                ),
+                Destination::SplitPaneBefore(pane, axis, _) => layout.split_pane_before(
                     Location {
                         pane,
                         ..old.location

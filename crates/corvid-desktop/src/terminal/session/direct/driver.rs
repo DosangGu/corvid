@@ -113,7 +113,7 @@ impl DirectWorkspace {
         pane.resize(grid)
     }
 
-    pub(super) fn create(&mut self, target: Target) -> Result<()> {
+    pub(super) fn create(&mut self, target: Target, split_before: bool) -> Result<()> {
         match target {
             Target::TabLabel(label) => {
                 let tab_id = Uuid::new_v4().to_string();
@@ -142,17 +142,17 @@ impl DirectWorkspace {
             }
             Target::SplitAxis(raw_axis) => {
                 let target_pane = self.selected.pane_id.clone();
-                self.split_pane(&target_pane, raw_axis)?;
+                self.split_pane(&target_pane, raw_axis, split_before)?;
             }
             Target::SplitPane(split) => {
-                self.split_pane(&split.pane_id, split.axis)?;
+                self.split_pane(&split.pane_id, split.axis, split_before)?;
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn split_pane(&mut self, target_pane: &str, raw_axis: i32) -> Result<()> {
+    fn split_pane(&mut self, target_pane: &str, raw_axis: i32, before: bool) -> Result<()> {
         let axis = match SplitAxis::try_from(raw_axis) {
             Ok(SplitAxis::Horizontal) => SplitAxis::Horizontal,
             Ok(SplitAxis::Vertical) => SplitAxis::Vertical,
@@ -170,7 +170,7 @@ impl DirectWorkspace {
         let tab = &mut self.tabs[tab_index];
         if tab
             .layout
-            .split_pane(target_pane, axis, new_pane_id.clone())
+            .split_pane_ordered(target_pane, axis, new_pane_id.clone(), before)
         {
             let tab_id = tab.tab_id.clone();
             self.panes.insert(new_pane_id.clone(), pane);
@@ -953,11 +953,13 @@ fn handle_driver_action(
             paste,
             ..
         } => action_input(workspace, shared, view_epoch, bytes, paste),
-        Action::Create(target, _) => {
+        Action::Create(target, launch) => {
+            let split_before = launch.as_ref().is_some_and(|spec| spec.split_before);
             action_create(
                 workspace,
                 shared,
                 target,
+                split_before,
                 reservation.take(),
                 anim_epoch,
                 next_animation_due,
@@ -1059,11 +1061,12 @@ fn action_create(
     workspace: &mut DirectWorkspace,
     shared: &Arc<Shared>,
     target: corvid_protocol::wire::create_view::Target,
+    split_before: bool,
     reservation: Option<ViewChange>,
     anim_epoch: std::time::Instant,
     next_animation_due: &mut Option<std::time::Instant>,
 ) {
-    if let Err(error) = workspace.create(target) {
+    if let Err(error) = workspace.create(target, split_before) {
         shared.update_ui_releasing(reservation, move |ui| {
             ui.message = crate::error_format::format_desktop_error(&error);
         });

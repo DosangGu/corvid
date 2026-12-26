@@ -52,6 +52,8 @@ pub enum PaneLaunchTarget {
     NewTab,
     SplitHorizontal,
     SplitVertical,
+    SplitHorizontalBefore,
+    SplitVerticalBefore,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

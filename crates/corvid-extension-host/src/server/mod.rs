@@ -51,6 +51,8 @@ pub enum PluginLaunchTarget {
     NewTab,
     SplitHorizontal,
     SplitVertical,
+    SplitHorizontalBefore,
+    SplitVerticalBefore,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

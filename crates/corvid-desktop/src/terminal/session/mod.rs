@@ -726,8 +726,11 @@ impl Session {
         self.change(Action::Create(target, None));
     }
 
-    pub fn create_with_launch(&self, target: Target, argv: Vec<String>) {
-        self.change(Action::Create(target, Some(state::CreateLaunch { argv })));
+    pub fn create_with_launch(&self, target: Target, argv: Vec<String>, split_before: bool) {
+        self.change(Action::Create(
+            target,
+            Some(state::CreateLaunch { argv, split_before }),
+        ));
     }
 
     pub fn create_plugin_pane(

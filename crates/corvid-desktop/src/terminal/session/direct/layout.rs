@@ -41,11 +41,22 @@ impl DirectLayout {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn split_pane(
         &mut self,
         target: &str,
         axis: SplitAxis,
         new_pane_id: String,
+    ) -> bool {
+        self.split_pane_ordered(target, axis, new_pane_id, false)
+    }
+
+    pub(super) fn split_pane_ordered(
+        &mut self,
+        target: &str,
+        axis: SplitAxis,
+        new_pane_id: String,
+        before: bool,
     ) -> bool {
         match self {
             Self::Leaf { pane_id } if pane_id == target => {
@@ -55,10 +66,12 @@ impl DirectLayout {
                 let added = Self::Leaf {
                     pane_id: new_pane_id,
                 };
-                *self = Self::Split {
-                    axis,
-                    children: vec![existing, added],
+                let children = if before {
+                    vec![added, existing]
+                } else {
+                    vec![existing, added]
                 };
+                *self = Self::Split { axis, children };
                 true
             }
             Self::Leaf { .. } => false,
@@ -71,8 +84,9 @@ impl DirectLayout {
                         .iter()
                         .position(|c| matches!(c, Self::Leaf { pane_id } if pane_id == target))
                 {
+                    let insert_at = if before { pos } else { pos + 1 };
                     children.insert(
-                        pos + 1,
+                        insert_at,
                         Self::Leaf {
                             pane_id: new_pane_id,
                         },
@@ -80,7 +94,7 @@ impl DirectLayout {
                     return true;
                 }
                 for child in children {
-                    if child.split_pane(target, axis, new_pane_id.clone()) {
+                    if child.split_pane_ordered(target, axis, new_pane_id.clone(), before) {
                         return true;
                     }
                 }
@@ -228,4 +242,26 @@ pub(super) fn reorder_tabs(
     let tab = tabs.remove(from);
     tabs.insert(target, tab);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_pane_ordered_places_new_pane_before_target() {
+        let mut layout = DirectLayout::Leaf {
+            pane_id: "reader".into(),
+        };
+        assert!(layout.split_pane_ordered("reader", SplitAxis::Horizontal, "agent".into(), true));
+        match layout {
+            DirectLayout::Split { axis, children } => {
+                assert_eq!(axis, SplitAxis::Horizontal);
+                assert_eq!(children.len(), 2);
+                assert_eq!(children[0].first_pane(), Some("agent"));
+                assert_eq!(children[1].first_pane(), Some("reader"));
+            }
+            _ => panic!("expected split layout"),
+        }
+    }
 }

@@ -462,7 +462,15 @@ impl Layout {
         location: Location,
         axis: Axis,
     ) -> Result<Location, InvalidLayout> {
-        self.split_pane_with_content(location, axis, PaneContent::Terminal)
+        self.split_pane_with_content(location, axis, PaneContent::Terminal, false)
+    }
+
+    pub fn split_pane_before(
+        &mut self,
+        location: Location,
+        axis: Axis,
+    ) -> Result<Location, InvalidLayout> {
+        self.split_pane_with_content(location, axis, PaneContent::Terminal, true)
     }
 
     pub fn split_plugin_pane(
@@ -472,7 +480,7 @@ impl Layout {
         spec: PluginPaneSpec,
     ) -> Result<Location, InvalidLayout> {
         validate_plugin_pane_spec(&spec)?;
-        self.split_pane_with_content(location, axis, PaneContent::Plugin(spec))
+        self.split_pane_with_content(location, axis, PaneContent::Plugin(spec), false)
     }
 
     fn split_pane_with_content(
@@ -480,6 +488,7 @@ impl Layout {
         location: Location,
         axis: Axis,
         content: PaneContent,
+        before: bool,
     ) -> Result<Location, InvalidLayout> {
         let nodes: usize = self
             .workspaces
@@ -499,17 +508,17 @@ impl Layout {
         let target = tab.root.pane_mut(location.pane, 1).ok_or(InvalidLayout)?;
         let pane = Uuid::new_v4();
         let original = target.clone();
-        *target = Node::Split {
-            axis,
-            children: vec![
-                original,
-                Node::Pane {
-                    id: pane,
-                    last_cwd: None,
-                    content,
-                },
-            ],
+        let added = Node::Pane {
+            id: pane,
+            last_cwd: None,
+            content,
         };
+        let children = if before {
+            vec![added, original]
+        } else {
+            vec![original, added]
+        };
+        *target = Node::Split { axis, children };
         Ok(Location { pane, ..location })
     }
 
@@ -1280,5 +1289,20 @@ mod tests {
         // Closing terminal next to plugin pane leaves plugin pane intact.
         layout.close(CloseTarget::Pane(terminal)).unwrap();
         assert!(layout.is_plugin_pane(split_plugin));
+    }
+
+    #[test]
+    fn split_pane_before_places_new_pane_first() {
+        let mut layout = Layout::empty_terminal();
+        let original = Location {
+            workspace: layout.workspaces[0].id,
+            tab: layout.workspaces[0].tabs[0].id,
+            pane: layout.workspaces[0].tabs[0].root.first_pane().unwrap(),
+        };
+        let added = layout
+            .split_pane_before(original, Axis::Horizontal)
+            .expect("split before");
+        let panes = layout.panes(original.workspace, original.tab);
+        assert_eq!(panes, vec![added, original]);
     }
 }

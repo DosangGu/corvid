@@ -742,6 +742,7 @@ message CreateView {
   }
   optional LaunchCommand launch = 10;
   optional PluginPaneCreate plugin_pane = 11;
+  bool split_before = 12;
 }
 
 message SplitPane {
@@ -1241,6 +1242,8 @@ enum PluginLaunchTarget {
   PLUGIN_LAUNCH_TARGET_NEW_TAB = 1;
   PLUGIN_LAUNCH_TARGET_SPLIT_HORIZONTAL = 2;
   PLUGIN_LAUNCH_TARGET_SPLIT_VERTICAL = 3;
+  PLUGIN_LAUNCH_TARGET_SPLIT_HORIZONTAL_BEFORE = 4;
+  PLUGIN_LAUNCH_TARGET_SPLIT_VERTICAL_BEFORE = 5;
 }
 
 message LaunchPluginPane {

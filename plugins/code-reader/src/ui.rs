@@ -4,13 +4,9 @@ use taffy::prelude::*;
 
 use crate::canvas::{OffscreenCanvas, TextRenderer, mix_rgb};
 
-pub const TOP_BAR_H: i32 = 44;
-pub const BANNER_H: i32 = 32;
-pub const STATUS_H: i32 = 26;
-pub const SIDEBAR_BREAKPOINT_W: i32 = 640;
-pub const SIDEBAR_W: i32 = 224;
-pub const BREADCRUMB_H: i32 = 30;
-pub const COMPOSER_H: i32 = 50;
+pub const TOP_BAR_H: i32 = 40;
+pub const BANNER_H: i32 = 30;
+pub const STATUS_H: i32 = 24;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UiRect {
@@ -55,26 +51,24 @@ impl UiRect {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReaderShellLayout {
-    pub top_bar: UiRect,
+    pub top_bar: Option<UiRect>,
     pub banner: Option<UiRect>,
     pub body: UiRect,
-    pub status_bar: UiRect,
-    pub sidebar: Option<UiRect>,
-    pub breadcrumb: Option<UiRect>,
     pub code_area: UiRect,
-    pub composer: Option<UiRect>,
+    pub questions_drawer: Option<UiRect>,
+    pub status_bar: UiRect,
 }
 
 pub fn compute_reader_shell(
     width_px: u32,
     height_px: u32,
+    show_header: bool,
     has_banner: bool,
-    walkthrough_split: bool,
-    composer_open: bool,
+    questions_drawer_open: bool,
 ) -> ReaderShellLayout {
     let mut tree: TaffyTree<()> = TaffyTree::new();
-    let top_bar_node = tree
-        .new_leaf(Style {
+    let top_bar_node = show_header.then(|| {
+        tree.new_leaf(Style {
             size: Size {
                 width: percent(1.0),
                 height: length(TOP_BAR_H as f32),
@@ -82,8 +76,9 @@ pub fn compute_reader_shell(
             flex_shrink: 0.0,
             ..Style::default()
         })
-        .expect("taffy leaf");
-    let banner_node = has_banner.then(|| {
+        .expect("taffy leaf")
+    });
+    let banner_node = (show_header && has_banner).then(|| {
         tree.new_leaf(Style {
             size: Size {
                 width: percent(1.0),
@@ -105,42 +100,19 @@ pub fn compute_reader_shell(
         })
         .expect("taffy leaf");
 
-    let use_sidebar = walkthrough_split && width_px as i32 >= SIDEBAR_BREAKPOINT_W;
-    let use_breadcrumb = walkthrough_split && !use_sidebar;
+    let drawer_h = ((height_px as f32) * 0.38).clamp(112.0, 220.0);
+    let drawer_node = (show_header && questions_drawer_open).then(|| {
+        tree.new_leaf(Style {
+            size: Size {
+                width: percent(1.0),
+                height: length(drawer_h.min((height_px as f32 - 96.0).max(80.0))),
+            },
+            flex_shrink: 0.0,
+            ..Style::default()
+        })
+        .expect("taffy leaf")
+    });
 
-    let sidebar_node = use_sidebar.then(|| {
-        tree.new_leaf(Style {
-            size: Size {
-                width: length(SIDEBAR_W as f32),
-                height: percent(1.0),
-            },
-            flex_shrink: 0.0,
-            ..Style::default()
-        })
-        .expect("taffy leaf")
-    });
-    let breadcrumb_node = use_breadcrumb.then(|| {
-        tree.new_leaf(Style {
-            size: Size {
-                width: percent(1.0),
-                height: length(BREADCRUMB_H as f32),
-            },
-            flex_shrink: 0.0,
-            ..Style::default()
-        })
-        .expect("taffy leaf")
-    });
-    let composer_node = composer_open.then(|| {
-        tree.new_leaf(Style {
-            size: Size {
-                width: percent(1.0),
-                height: length(COMPOSER_H as f32),
-            },
-            flex_shrink: 0.0,
-            ..Style::default()
-        })
-        .expect("taffy leaf")
-    });
     let code_node = tree
         .new_leaf(Style {
             flex_grow: 1.0,
@@ -156,44 +128,16 @@ pub fn compute_reader_shell(
         })
         .expect("taffy leaf");
 
-    let mut right_children = Vec::with_capacity(3);
-    if let Some(bc) = breadcrumb_node {
-        right_children.push(bc);
-    }
-    right_children.push(code_node);
-    if let Some(cmp) = composer_node {
-        right_children.push(cmp);
-    }
-    let right_col = tree
-        .new_with_children(
-            Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                flex_grow: 1.0,
-                size: Size {
-                    width: auto(),
-                    height: percent(1.0),
-                },
-                min_size: Size {
-                    width: length(0.0),
-                    height: length(0.0),
-                },
-                ..Style::default()
-            },
-            &right_children,
-        )
-        .expect("taffy container");
-
     let mut body_children = Vec::with_capacity(2);
-    if let Some(sb) = sidebar_node {
-        body_children.push(sb);
+    body_children.push(code_node);
+    if let Some(d) = drawer_node {
+        body_children.push(d);
     }
-    body_children.push(right_col);
     let body_node = tree
         .new_with_children(
             Style {
                 display: Display::Flex,
-                flex_direction: FlexDirection::Row,
+                flex_direction: FlexDirection::Column,
                 flex_grow: 1.0,
                 size: Size {
                     width: percent(1.0),
@@ -207,10 +151,12 @@ pub fn compute_reader_shell(
             },
             &body_children,
         )
-        .expect("taffy container");
+        .expect("taffy body");
 
     let mut root_children = Vec::with_capacity(4);
-    root_children.push(top_bar_node);
+    if let Some(t) = top_bar_node {
+        root_children.push(t);
+    }
     if let Some(b) = banner_node {
         root_children.push(b);
     }
@@ -240,32 +186,23 @@ pub fn compute_reader_shell(
     )
     .expect("compute_layout");
 
-    let top_bar = UiRect::from_taffy(tree.layout(top_bar_node).unwrap(), 0.0, 0.0);
+    let top_bar = top_bar_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), 0.0, 0.0));
     let banner = banner_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), 0.0, 0.0));
     let body_layout = tree.layout(body_node).unwrap();
     let body = UiRect::from_taffy(body_layout, 0.0, 0.0);
-    let status_bar = UiRect::from_taffy(tree.layout(status_node).unwrap(), 0.0, 0.0);
-
     let bx = body_layout.location.x;
     let by = body_layout.location.y;
-    let sidebar = sidebar_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), bx, by));
-
-    let right_layout = tree.layout(right_col).unwrap();
-    let rx = bx + right_layout.location.x;
-    let ry = by + right_layout.location.y;
-    let breadcrumb = breadcrumb_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), rx, ry));
-    let code_area = UiRect::from_taffy(tree.layout(code_node).unwrap(), rx, ry);
-    let composer = composer_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), rx, ry));
+    let code_area = UiRect::from_taffy(tree.layout(code_node).unwrap(), bx, by);
+    let questions_drawer = drawer_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), bx, by));
+    let status_bar = UiRect::from_taffy(tree.layout(status_node).unwrap(), 0.0, 0.0);
 
     ReaderShellLayout {
         top_bar,
         banner,
         body,
-        status_bar,
-        sidebar,
-        breadcrumb,
         code_area,
-        composer,
+        questions_drawer,
+        status_bar,
     }
 }
 
@@ -274,8 +211,10 @@ pub struct StarterCardLayout {
     pub card: UiRect,
     pub title: UiRect,
     pub subtitle: UiRect,
-    pub scope_bar: UiRect,
+    pub mode_bar: UiRect,
+    pub files_box: Option<UiRect>,
     pub pr_panel: Option<UiRect>,
+    pub agent_row: UiRect,
     pub prompt_box: UiRect,
     pub presets_row: UiRect,
     pub actions_row: UiRect,
@@ -283,7 +222,11 @@ pub struct StarterCardLayout {
     pub copy_btn: UiRect,
 }
 
-pub fn compute_starter_card(body: UiRect, show_pr_panel: bool) -> StarterCardLayout {
+pub fn compute_starter_card(
+    body: UiRect,
+    show_files_input: bool,
+    show_pr_panel: bool,
+) -> StarterCardLayout {
     let mut tree: TaffyTree<()> = TaffyTree::new();
     let title_node = tree
         .new_leaf(Style {
@@ -298,12 +241,12 @@ pub fn compute_starter_card(body: UiRect, show_pr_panel: bool) -> StarterCardLay
         .new_leaf(Style {
             size: Size {
                 width: percent(1.0),
-                height: length(36.0),
+                height: length(34.0),
             },
             ..Style::default()
         })
         .expect("taffy leaf");
-    let scope_node = tree
+    let mode_node = tree
         .new_leaf(Style {
             size: Size {
                 width: percent(1.0),
@@ -312,17 +255,36 @@ pub fn compute_starter_card(body: UiRect, show_pr_panel: bool) -> StarterCardLay
             ..Style::default()
         })
         .expect("taffy leaf");
-    let pr_node = show_pr_panel.then(|| {
+    let files_node = show_files_input.then(|| {
         tree.new_leaf(Style {
             size: Size {
                 width: percent(1.0),
-                height: length(114.0),
+                height: length(36.0),
             },
             ..Style::default()
         })
         .expect("taffy leaf")
     });
-    let prompt_h = if show_pr_panel { 66.0 } else { 88.0 };
+    let pr_node = show_pr_panel.then(|| {
+        tree.new_leaf(Style {
+            size: Size {
+                width: percent(1.0),
+                height: length(112.0),
+            },
+            ..Style::default()
+        })
+        .expect("taffy leaf")
+    });
+    let agent_node = tree
+        .new_leaf(Style {
+            size: Size {
+                width: percent(1.0),
+                height: length(30.0),
+            },
+            ..Style::default()
+        })
+        .expect("taffy leaf");
+    let prompt_h = if show_pr_panel { 64.0 } else { 82.0 };
     let prompt_node = tree
         .new_leaf(Style {
             size: Size {
@@ -342,15 +304,16 @@ pub fn compute_starter_card(body: UiRect, show_pr_panel: bool) -> StarterCardLay
         })
         .expect("taffy leaf");
 
+    let stack_actions = body.w < 360;
     let launch_node = tree
         .new_leaf(Style {
             size: Size {
-                width: if body.w < 360 {
+                width: if stack_actions {
                     percent(1.0)
                 } else {
-                    length(172.0)
+                    length(164.0)
                 },
-                height: length(34.0),
+                height: length(36.0),
             },
             flex_shrink: 0.0,
             ..Style::default()
@@ -359,18 +322,17 @@ pub fn compute_starter_card(body: UiRect, show_pr_panel: bool) -> StarterCardLay
     let copy_node = tree
         .new_leaf(Style {
             size: Size {
-                width: if body.w < 360 {
+                width: if stack_actions {
                     percent(1.0)
                 } else {
                     length(116.0)
                 },
-                height: length(34.0),
+                height: length(36.0),
             },
             flex_shrink: 0.0,
             ..Style::default()
         })
         .expect("taffy leaf");
-    let stack_actions = body.w < 360;
     let actions_node = tree
         .new_with_children(
             Style {
@@ -386,7 +348,7 @@ pub fn compute_starter_card(body: UiRect, show_pr_panel: bool) -> StarterCardLay
                 },
                 size: Size {
                     width: percent(1.0),
-                    height: length(if stack_actions { 76.0 } else { 34.0 }),
+                    height: length(if stack_actions { 80.0 } else { 36.0 }),
                 },
                 ..Style::default()
             },
@@ -394,19 +356,23 @@ pub fn compute_starter_card(body: UiRect, show_pr_panel: bool) -> StarterCardLay
         )
         .expect("taffy row");
 
-    let mut card_children = Vec::with_capacity(7);
+    let mut card_children = Vec::with_capacity(9);
     card_children.push(title_node);
     card_children.push(subtitle_node);
-    card_children.push(scope_node);
+    card_children.push(mode_node);
+    if let Some(f) = files_node {
+        card_children.push(f);
+    }
     if let Some(p) = pr_node {
         card_children.push(p);
     }
+    card_children.push(agent_node);
     card_children.push(prompt_node);
     card_children.push(presets_node);
     card_children.push(actions_node);
 
     let outer_pad = if body.w < 360 { 12.0 } else { 20.0 };
-    let card_pad = if body.w < 360 { 14.0 } else { 22.0 };
+    let card_pad = if body.w < 360 { 14.0 } else { 24.0 };
     let card_node = tree
         .new_with_children(
             Style {
@@ -417,7 +383,7 @@ pub fn compute_starter_card(body: UiRect, show_pr_panel: bool) -> StarterCardLay
                     height: auto(),
                 },
                 max_size: Size {
-                    width: length(520.0),
+                    width: length(540.0),
                     height: auto(),
                 },
                 padding: Rect {
@@ -436,7 +402,7 @@ pub fn compute_starter_card(body: UiRect, show_pr_panel: bool) -> StarterCardLay
         )
         .expect("taffy card");
 
-    let justify = if body.h >= 460 {
+    let justify = if body.h >= 490 {
         JustifyContent::CENTER
     } else {
         JustifyContent::FLEX_START
@@ -486,8 +452,10 @@ pub fn compute_starter_card(body: UiRect, show_pr_panel: bool) -> StarterCardLay
         card,
         title: UiRect::from_taffy(tree.layout(title_node).unwrap(), cx, cy),
         subtitle: UiRect::from_taffy(tree.layout(subtitle_node).unwrap(), cx, cy),
-        scope_bar: UiRect::from_taffy(tree.layout(scope_node).unwrap(), cx, cy),
+        mode_bar: UiRect::from_taffy(tree.layout(mode_node).unwrap(), cx, cy),
+        files_box: files_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), cx, cy)),
         pr_panel: pr_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), cx, cy)),
+        agent_row: UiRect::from_taffy(tree.layout(agent_node).unwrap(), cx, cy),
         prompt_box: UiRect::from_taffy(tree.layout(prompt_node).unwrap(), cx, cy),
         presets_row: UiRect::from_taffy(tree.layout(presets_node).unwrap(), cx, cy),
         actions_row: UiRect::from_taffy(actions_layout, cx, cy),
@@ -657,7 +625,7 @@ pub fn draw_button(
     });
 }
 
-/// Draws a recessed segmented pill control and returns the hit rectangle for each item.
+/// Draws a recessed segmented pill control with proportional segment widths.
 pub fn draw_segmented_pill(
     canvas: &mut OffscreenCanvas<'_>,
     text: &mut TextRenderer,
@@ -856,36 +824,28 @@ mod tests {
     }
 
     #[test]
-    fn reader_shell_collapses_sidebar_responsively_and_never_overlaps() {
+    fn reader_shell_hides_header_in_setup_and_gives_full_width_in_companion() {
         for (w, h) in [(300u32, 400u32), (640, 480), (1280, 900)] {
-            let shell = compute_reader_shell(w, h, true, true, true);
-            assert_eq!(shell.top_bar.h, TOP_BAR_H);
-            assert_eq!(shell.status_bar.h, STATUS_H);
-            assert_eq!(shell.status_bar.y + shell.status_bar.h, h as i32);
+            let setup = compute_reader_shell(w, h, false, false, false);
+            assert!(setup.top_bar.is_none());
+            assert!(setup.banner.is_none());
+            assert!(setup.questions_drawer.is_none());
+            assert_eq!(setup.body.w, w as i32);
+            assert_eq!(setup.status_bar.h, STATUS_H);
+            assert_non_overlapping(&[setup.body, setup.status_bar]);
 
-            let mut top_level = vec![shell.top_bar, shell.body, shell.status_bar];
-            if let Some(b) = shell.banner {
-                top_level.push(b);
-            }
-            assert_non_overlapping(&top_level);
-
-            if w as i32 >= SIDEBAR_BREAKPOINT_W {
-                assert!(shell.sidebar.is_some());
-                assert!(shell.breadcrumb.is_none());
-                assert_non_overlapping(&[
-                    shell.sidebar.unwrap(),
-                    shell.code_area,
-                    shell.composer.unwrap(),
-                ]);
-            } else {
-                assert!(shell.sidebar.is_none());
-                assert!(shell.breadcrumb.is_some());
-                assert_non_overlapping(&[
-                    shell.breadcrumb.unwrap(),
-                    shell.code_area,
-                    shell.composer.unwrap(),
-                ]);
-            }
+            let companion = compute_reader_shell(w, h, true, true, true);
+            assert_eq!(companion.top_bar.unwrap().h, TOP_BAR_H);
+            assert_eq!(companion.banner.unwrap().h, BANNER_H);
+            assert_eq!(companion.code_area.w, w as i32);
+            assert!(companion.questions_drawer.is_some());
+            assert_non_overlapping(&[
+                companion.top_bar.unwrap(),
+                companion.banner.unwrap(),
+                companion.code_area,
+                companion.questions_drawer.unwrap(),
+                companion.status_bar,
+            ]);
         }
     }
 
@@ -893,26 +853,26 @@ mod tests {
     fn starter_card_centers_and_fits_all_viewports() {
         for (w, h) in [(300u32, 400u32), (640, 480), (1280, 900)] {
             let shell = compute_reader_shell(w, h, false, false, false);
-            let card = compute_starter_card(shell.body, true);
+            let card = compute_starter_card(shell.body, true, true);
             assert!(card.card.x >= shell.body.x);
             assert!(card.card.x + card.card.w <= shell.body.x + shell.body.w);
-            assert!(card.card.w <= 520);
+            assert!(card.card.w <= 540);
             if w >= 640 {
                 let left_gap = card.card.x - shell.body.x;
                 let right_gap = (shell.body.x + shell.body.w) - (card.card.x + card.card.w);
                 assert!((left_gap - right_gap).abs() <= 2);
             }
-            let mut rows = vec![
+            let rows = [
                 card.title,
                 card.subtitle,
-                card.scope_bar,
+                card.mode_bar,
+                card.files_box.unwrap(),
+                card.pr_panel.unwrap(),
+                card.agent_row,
                 card.prompt_box,
                 card.presets_row,
                 card.actions_row,
             ];
-            if let Some(pr) = card.pr_panel {
-                rows.push(pr);
-            }
             assert_non_overlapping(&rows);
         }
     }
