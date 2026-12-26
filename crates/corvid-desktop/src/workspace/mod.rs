@@ -5,6 +5,7 @@ mod layout;
 mod lifetime;
 mod overlays;
 mod plugin_focus;
+pub(crate) mod plugin_pane;
 mod plugins;
 mod session;
 
@@ -88,6 +89,7 @@ pub struct WorkspaceView {
     host_lookups: HashMap<Destination, Task<()>>,
     lookup_errors: HashMap<Destination, &'static str>,
     terminal: Option<Entity<TerminalView>>,
+    plugin_panes: HashMap<String, Entity<plugin_pane::PluginPaneView>>,
     selected: Option<ViewSelection>,
     synced_ui: Option<Ui>,
     pending_pane_pointer: Option<(ViewSelection, PendingPanePointer)>,
@@ -176,6 +178,7 @@ impl WorkspaceView {
             host_lookups: HashMap::new(),
             lookup_errors: HashMap::new(),
             terminal: None,
+            plugin_panes: HashMap::new(),
             selected: None,
             synced_ui: None,
             pending_pane_pointer: None,
@@ -209,6 +212,7 @@ impl WorkspaceView {
             _setup_focus_subscription: setup_focus_subscription,
         };
         cx.on_release(|view, cx| {
+            view.clear_plugin_panes(cx);
             if let Some(session) = &view.session {
                 session.drop_all_images(None, cx);
             }
@@ -258,6 +262,7 @@ impl WorkspaceView {
 
     pub(crate) fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host_switch = None;
+        self.clear_plugin_panes(cx);
         for live in self.direct_sessions.values() {
             live.session.drop_all_images(Some(window), cx);
         }
@@ -399,9 +404,39 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn clear_plugin_panes(&mut self, cx: &mut App) {
+        for (_, pane) in self.plugin_panes.drain() {
+            pane.update(cx, |view, _| view.detach_and_cleanup());
+        }
+    }
+
+    pub(crate) fn owns_plugin_pane(&self, instance_id: uuid::Uuid, cx: &App) -> bool {
+        self.plugin_panes
+            .values()
+            .any(|pane| pane.read(cx).instance_id() == instance_id)
+    }
+
+    pub(crate) fn active_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        if let Some(selected) = &self.selected
+            && let Some(plugin_pane) = self.plugin_panes.get(&selected.pane_id)
+        {
+            return Some(plugin_pane.read(cx).focus_handle().clone());
+        }
+        self.terminal
+            .as_ref()
+            .map(|terminal| terminal.read(cx).focus_handle().clone())
+    }
+
+    pub(crate) fn has_active_pane_view(&self) -> bool {
+        self.terminal.is_some()
+            || self
+                .selected
+                .as_ref()
+                .is_some_and(|sel| self.plugin_panes.contains_key(&sel.pane_id))
+    }
+
     pub(crate) fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(terminal) = &self.terminal {
-            let focus = terminal.read(cx).focus_handle().clone();
+        if let Some(focus) = self.active_focus_handle(cx) {
             window.focus(&focus, cx);
         }
     }
@@ -415,7 +450,7 @@ impl WorkspaceView {
         {
             return;
         }
-        if self.terminal.is_some() {
+        if self.has_active_pane_view() {
             self.focus_terminal(window, cx);
         } else {
             window.focus(&self.setup_focus, cx);
@@ -424,7 +459,7 @@ impl WorkspaceView {
 
     pub(super) fn should_focus_terminal(&self) -> bool {
         should_focus_terminal_state(
-            self.terminal.is_some(),
+            self.has_active_pane_view(),
             self.switcher_open,
             self.menu_open,
             self.navigation.is_some(),

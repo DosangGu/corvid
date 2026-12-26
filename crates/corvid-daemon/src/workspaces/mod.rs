@@ -576,6 +576,7 @@ impl Workspaces {
         location: Location,
         title: Option<Option<String>>,
         state_json: Option<Option<String>>,
+        status_summary: Option<Option<String>>,
     ) -> Reply<()> {
         let active = active.view();
         self.registry
@@ -593,7 +594,7 @@ impl Workspaces {
                     ));
                 }
                 Arc::make_mut(&mut layout)
-                    .update_plugin_pane(location, title, state_json)
+                    .update_plugin_pane(location, title, state_json, status_summary)
                     .map_err(|_| invalid_layout())?;
                 registry.publish_layout(layout, Vec::new());
                 Ok(())

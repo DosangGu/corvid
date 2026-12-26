@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::super::driver::{DriverCapabilities, DriverExit, DriverSink, SessionDriver};
 use super::super::model::{AttachTarget, Destination, Grid, Inventory};
 use super::super::state::{Action, Shared, Snapshot, ViewChange};
-use super::layout::{DirectLayout, DirectTab, reorder_tabs};
+use super::layout::{DirectLayout, DirectPluginPane, DirectTab, reorder_tabs};
 use super::pty::{DirectPane, PtyEvent};
 
 pub(super) struct DirectWorkspace {
@@ -24,6 +24,7 @@ pub(super) struct DirectWorkspace {
     workspace_label: String,
     tabs: Vec<DirectTab>,
     pub(super) panes: HashMap<String, DirectPane>,
+    pub(super) plugin_panes: HashMap<String, DirectPluginPane>,
     selected: ViewSelection,
     events_tx: mpsc::Sender<PtyEvent>,
     grid: Grid,
@@ -64,6 +65,7 @@ impl DirectWorkspace {
             workspace_label,
             tabs: Vec::new(),
             panes: HashMap::new(),
+            plugin_panes: HashMap::new(),
             selected: ViewSelection {
                 workspace_id,
                 tab_id: tab_id.clone(),
@@ -181,8 +183,142 @@ impl DirectWorkspace {
         Ok(())
     }
 
+    pub(super) fn create_plugin_pane(
+        &mut self,
+        target: Target,
+        spec: corvid_protocol::wire::PluginPaneCreate,
+    ) -> Result<ViewSelection> {
+        anyhow::ensure!(
+            corvid_protocol::valid_plugin_pane_create(&spec),
+            "invalid plugin pane specification"
+        );
+        let pane_id = Uuid::new_v4().to_string();
+        let entry = DirectPluginPane {
+            plugin_id: spec.plugin_id,
+            view_kind: spec.view_kind.clone(),
+            title: spec.title.unwrap_or_else(|| spec.view_kind.clone()),
+            state_json: spec.state_json,
+            status_summary: None,
+        };
+        let selection = match target {
+            Target::TabLabel(label) => {
+                let tab_id = Uuid::new_v4().to_string();
+                let cleaned = corvid_core::layout::clean_title(&label);
+                let label = if cleaned.trim().is_empty() {
+                    entry.title.clone()
+                } else {
+                    cleaned.trim().to_owned()
+                };
+                self.plugin_panes.insert(pane_id.clone(), entry);
+                self.tabs.push(DirectTab {
+                    tab_id: tab_id.clone(),
+                    label,
+                    manual_name: None,
+                    layout: DirectLayout::Leaf {
+                        pane_id: pane_id.clone(),
+                    },
+                });
+                ViewSelection {
+                    workspace_id: self.workspace_id.clone(),
+                    tab_id,
+                    pane_id,
+                }
+            }
+            Target::SplitAxis(raw_axis) => {
+                let target_pane = self.selected.pane_id.clone();
+                self.split_plugin_pane(&target_pane, raw_axis, pane_id, entry)?
+            }
+            Target::SplitPane(split) => {
+                self.split_plugin_pane(&split.pane_id, split.axis, pane_id, entry)?
+            }
+            Target::OpenPane(_) | Target::WorkspaceLabel(_) | Target::Workspace(_) => {
+                anyhow::bail!("unsupported target for plugin pane")
+            }
+        };
+        self.selected = selection.clone();
+        Ok(selection)
+    }
+
+    fn split_plugin_pane(
+        &mut self,
+        target_pane: &str,
+        raw_axis: i32,
+        new_pane_id: String,
+        entry: DirectPluginPane,
+    ) -> Result<ViewSelection> {
+        let axis = match SplitAxis::try_from(raw_axis) {
+            Ok(SplitAxis::Horizontal) => SplitAxis::Horizontal,
+            Ok(SplitAxis::Vertical) => SplitAxis::Vertical,
+            _ => SplitAxis::Horizontal,
+        };
+        let Some(tab_index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.layout.contains(target_pane))
+        else {
+            anyhow::bail!("target pane not found in workspace");
+        };
+        let tab = &mut self.tabs[tab_index];
+        anyhow::ensure!(
+            tab.layout
+                .split_pane(target_pane, axis, new_pane_id.clone()),
+            "failed to split target pane"
+        );
+        let tab_id = tab.tab_id.clone();
+        self.plugin_panes.insert(new_pane_id.clone(), entry);
+        Ok(ViewSelection {
+            workspace_id: self.workspace_id.clone(),
+            tab_id,
+            pane_id: new_pane_id,
+        })
+    }
+
+    pub(super) fn update_plugin_pane(
+        &mut self,
+        update: corvid_protocol::wire::UpdatePluginPane,
+    ) -> bool {
+        let Some(location) = update.location.as_ref() else {
+            return false;
+        };
+        let Some(entry) = self.plugin_panes.get_mut(&location.pane_id) else {
+            return false;
+        };
+        let mut changed = false;
+        if update.clear_title {
+            entry.title = entry.view_kind.clone();
+            changed = true;
+        } else if let Some(title) = update.title
+            && corvid_protocol::valid_plugin_pane_title(&title)
+        {
+            entry.title = title;
+            changed = true;
+        }
+        if update.clear_state_json {
+            entry.state_json = None;
+            changed = true;
+        } else if let Some(state_json) = update.state_json
+            && corvid_protocol::valid_plugin_pane_state_json(&state_json)
+        {
+            entry.state_json = Some(state_json);
+            changed = true;
+        }
+        if update.clear_status_summary {
+            entry.status_summary = None;
+            changed = true;
+        } else if let Some(summary) = update.status_summary
+            && corvid_protocol::valid_pane_status_summary(&summary)
+        {
+            entry.status_summary = Some(summary);
+            changed = true;
+        }
+        changed
+    }
+
     fn close_pane(&mut self, pane_id: &str, reap_exited: bool) -> (bool, Vec<String>) {
         let mut removed = Vec::new();
+        if self.plugin_panes.remove(pane_id).is_some() {
+            removed.push(pane_id.to_owned());
+        }
         if let Some(mut pane) = self.panes.remove(pane_id) {
             if reap_exited {
                 pane.reap_exited();
@@ -230,7 +366,16 @@ impl DirectWorkspace {
             return (self.tabs.is_empty(), Vec::new());
         };
         let tab = self.tabs.remove(pos);
-        let doomed: Vec<String> = self
+        let plugin_doomed: Vec<String> = self
+            .plugin_panes
+            .keys()
+            .filter(|id| tab.layout.contains(id))
+            .cloned()
+            .collect();
+        for id in &plugin_doomed {
+            self.plugin_panes.remove(id);
+        }
+        let mut doomed: Vec<String> = self
             .panes
             .keys()
             .filter(|id| tab.layout.contains(id))
@@ -241,6 +386,7 @@ impl DirectWorkspace {
                 pane.kill();
             }
         }
+        doomed.extend(plugin_doomed);
         if self.tabs.is_empty() {
             return (true, doomed);
         }
@@ -273,7 +419,8 @@ impl DirectWorkspace {
         let mut terminals = Vec::with_capacity(self.panes.len());
         for tab in &self.tabs {
             let mut nodes = Vec::new();
-            tab.layout.to_wire(&self.panes, &mut nodes);
+            tab.layout
+                .to_wire(&self.panes, &self.plugin_panes, &mut nodes);
             tabs.push(TabState {
                 tab_id: tab.tab_id.clone(),
                 label: tab.label.clone(),
@@ -449,7 +596,10 @@ impl DirectDriver {
     }
 
     fn direct_capabilities() -> DriverCapabilities {
-        DriverCapabilities::default()
+        DriverCapabilities {
+            plugin_panes_supported: true,
+            ..DriverCapabilities::default()
+        }
     }
 }
 
@@ -813,6 +963,31 @@ fn handle_driver_action(
                 next_animation_due,
             );
         }
+        Action::CreatePluginPane {
+            target,
+            plugin_pane,
+            reply,
+        } => {
+            action_create_plugin_pane(
+                workspace,
+                shared,
+                target,
+                plugin_pane,
+                reply,
+                reservation.take(),
+            );
+        }
+        Action::UpdatePluginPane(update) => {
+            if workspace.update_plugin_pane(update) {
+                shared.update_inventory_releasing(
+                    workspace.inventory(),
+                    Vec::new(),
+                    reservation.take(),
+                );
+            } else if let Some(reservation) = reservation.take() {
+                shared.update_ui_releasing(Some(reservation), |ui| ui.changing = false);
+            }
+        }
         Action::Select(selection, _) => {
             action_select(
                 workspace,
@@ -895,6 +1070,32 @@ fn action_create(
     } else {
         workspace.publish_view_releasing(shared, true, reservation);
         *next_animation_due = refresh_active_animation(workspace, anim_epoch);
+    }
+}
+
+fn action_create_plugin_pane(
+    workspace: &mut DirectWorkspace,
+    shared: &Arc<Shared>,
+    target: corvid_protocol::wire::create_view::Target,
+    spec: corvid_protocol::wire::PluginPaneCreate,
+    reply: oneshot::Sender<Result<ViewSelection, corvid_protocol::ProtocolFault>>,
+    reservation: Option<ViewChange>,
+) {
+    match workspace.create_plugin_pane(target, spec) {
+        Ok(selection) => {
+            workspace.publish_view_releasing(shared, false, reservation);
+            let _ = reply.send(Ok(selection));
+        }
+        Err(error) => {
+            let msg = crate::error_format::format_desktop_error(&error);
+            shared.update_ui_releasing(reservation, move |ui| {
+                ui.message = msg;
+            });
+            let _ = reply.send(Err(corvid_protocol::ProtocolFault::new(
+                "InvalidArgument",
+                &format!("{error:#}"),
+            )));
+        }
     }
 }
 
@@ -1226,6 +1427,7 @@ mod tests {
                 },
             ],
             panes: HashMap::new(),
+            plugin_panes: HashMap::new(),
             selected: ViewSelection {
                 workspace_id: "w1".into(),
                 tab_id: "t2".into(),
@@ -1257,5 +1459,94 @@ mod tests {
         // Closing the final pane ends the workspace.
         let (done, _) = workspace.close_pane("p1", false);
         assert!(done);
+    }
+
+    #[test]
+    fn direct_workspace_creates_updates_projects_and_closes_plugin_panes_without_pty() {
+        let (events_tx, _) = mpsc::channel(4);
+        let grid = Grid::new(10, 20);
+        let mut workspace = DirectWorkspace {
+            destination: Destination::DirectLocal,
+            directory: None,
+            workspace_id: "w1".into(),
+            workspace_label: "Local".into(),
+            tabs: vec![DirectTab {
+                tab_id: "t1".into(),
+                label: "Shell 1".into(),
+                manual_name: None,
+                layout: DirectLayout::Leaf {
+                    pane_id: "p1".into(),
+                },
+            }],
+            panes: HashMap::new(),
+            plugin_panes: HashMap::new(),
+            selected: ViewSelection {
+                workspace_id: "w1".into(),
+                tab_id: "t1".into(),
+                pane_id: "p1".into(),
+            },
+            events_tx,
+            grid,
+            terminal_colors: None,
+        };
+
+        // Split horizontal plugin pane allocates zero PTYs.
+        let split_sel = workspace
+            .create_plugin_pane(
+                corvid_protocol::wire::create_view::Target::SplitAxis(SplitAxis::Horizontal as i32),
+                corvid_protocol::wire::PluginPaneCreate {
+                    plugin_id: "corvid.code-reader".into(),
+                    view_kind: "code_reader".into(),
+                    title: Some("Code Reader".into()),
+                    state_json: Some(r#"{"path":"src/main.rs"}"#.into()),
+                },
+            )
+            .expect("split plugin pane");
+        assert!(workspace.panes.is_empty());
+        assert_eq!(workspace.selected, split_sel);
+
+        // New plugin tab also allocates zero PTYs.
+        let tab_sel = workspace
+            .create_plugin_pane(
+                corvid_protocol::wire::create_view::Target::TabLabel(String::new()),
+                corvid_protocol::wire::PluginPaneCreate {
+                    plugin_id: "corvid.code-reader".into(),
+                    view_kind: "file_viewer".into(),
+                    title: None,
+                    state_json: None,
+                },
+            )
+            .expect("new plugin tab");
+        assert!(workspace.panes.is_empty());
+        assert_ne!(tab_sel.tab_id, "t1");
+
+        // Update plugin pane metadata and clear status summary.
+        assert!(
+            workspace.update_plugin_pane(corvid_protocol::wire::UpdatePluginPane {
+                expected_view_revision: None,
+                location: Some(split_sel.clone()),
+                title: Some("Updated Reader".into()),
+                state_json: Some(r#"{"line":9}"#.into()),
+                clear_title: false,
+                clear_state_json: false,
+                status_summary: Some("Step 1/2".into()),
+                clear_status_summary: false,
+            })
+        );
+        let inv = workspace.inventory();
+        assert!(inv.is_plugin_pane(&split_sel));
+        let meta = inv
+            .plugin_pane_node(&split_sel)
+            .unwrap()
+            .plugin_pane
+            .as_ref()
+            .unwrap();
+        assert_eq!(meta.status_summary.as_deref(), Some("Step 1/2"));
+        assert_eq!(meta.state_json.as_deref(), Some(r#"{"line":9}"#));
+
+        let (done, removed) = workspace.close_pane(&split_sel.pane_id, false);
+        assert!(!done);
+        assert_eq!(removed, vec![split_sel.pane_id.clone()]);
+        assert!(!workspace.inventory().is_plugin_pane(&split_sel));
     }
 }

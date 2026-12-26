@@ -400,6 +400,7 @@ pub(in crate::workspace) fn test_ui(connected: bool, direct_mode: bool, message:
         restore_results: Vec::new(),
         restore_unavailable: false,
         create_view_launch_supported: false,
+        plugin_panes_supported: false,
         host_id: None,
         epoch: None,
         endpoint: None,

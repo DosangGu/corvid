@@ -164,6 +164,60 @@ impl WorkspaceView {
                             }
                         }))
                     });
+                let plugin_meta = tab
+                    .nodes
+                    .get(index)
+                    .and_then(|node| node.plugin_pane.as_ref());
+                if let Some(plugin_meta) = plugin_meta {
+                    let node_title = tab.nodes.get(index).map(|n| n.title.as_str()).unwrap_or("");
+                    if preview_only {
+                        let leaf = leaf.child(self.plugin_pane_preview_card(
+                            node_title,
+                            plugin_meta,
+                            theme,
+                        ));
+                        return region.child(leaf);
+                    }
+                    let show_hover_close = ui.connected
+                        && ui.can_close()
+                        && self.navigation.is_none()
+                        && !self.leader
+                        && !self.menu_open
+                        && !self.switcher_open
+                        && self.naming.is_none()
+                        && self.creation.is_none()
+                        && self.pane_hover.is_hovered(pane);
+                    let close_target = CloseView {
+                        workspace_id: target.workspace_id.clone(),
+                        tab_id: Some(target.tab_id.clone()),
+                        pane_id: Some(target.pane_id.clone()),
+                        ..CloseView::default()
+                    };
+                    let plugin_body = if let Some(plugin_view) = self.plugin_panes.get(pane) {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .child(plugin_view.clone())
+                    } else {
+                        self.plugin_pane_preview_card(node_title, plugin_meta, theme)
+                    };
+                    let leaf = leaf
+                        .child(plugin_body)
+                        .when(highlighted, |leaf| {
+                            leaf.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .border_2()
+                                    .border_color(rgb(theme.accent)),
+                            )
+                        })
+                        .when(show_hover_close, |leaf| {
+                            leaf.child(self.pane_hover_close_button(pane, close_target, theme, cx))
+                        });
+                    return region.child(leaf);
+                }
                 if preview_only {
                     let leaf = leaf
                         .when_some(inventory.exit_status(&target), |leaf, status| {
@@ -444,6 +498,54 @@ impl WorkspaceView {
             .child("×")
     }
 
+    fn plugin_pane_preview_card(
+        &self,
+        title: &str,
+        meta: &corvid_protocol::wire::PluginPaneState,
+        theme: ThemePalette,
+    ) -> Div {
+        let heading = if title.is_empty() {
+            meta.view_kind.as_str()
+        } else {
+            title
+        };
+        div()
+            .flex()
+            .flex_1()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(ui_px(8.))
+            .p(ui_px(16.))
+            .bg(rgb(theme.background))
+            .child(pill_badge("Plugin pane", theme.active_surface, theme.muted))
+            .child(
+                div()
+                    .text_size(ui_px(15.))
+                    .text_color(rgb(theme.text))
+                    .child(heading.to_owned()),
+            )
+            .child(
+                div()
+                    .text_size(ui_px(12.))
+                    .text_color(rgb(theme.muted))
+                    .child(format!("{} · {}", meta.plugin_id, meta.view_kind)),
+            )
+            .when_some(
+                meta.status_summary.as_deref().filter(|s| !s.is_empty()),
+                |card, summary| {
+                    card.child(
+                        div()
+                            .max_w(ui_px(420.))
+                            .text_center()
+                            .text_size(ui_px(12.))
+                            .text_color(rgb(theme.text))
+                            .child(summary.to_owned()),
+                    )
+                },
+            )
+    }
+
     fn preview_status(&self, message: &'static str, theme: ThemePalette) -> Div {
         div()
             .flex()
@@ -476,7 +578,13 @@ impl WorkspaceView {
     }
 
     fn show_terminal_view(&self, ui: &Ui) -> bool {
-        ui.keeps_terminal_view() && self.terminal.is_some()
+        ui.keeps_terminal_view()
+            && (self.terminal.is_some()
+                || ui
+                    .selected
+                    .as_ref()
+                    .zip(ui.inventory.as_ref())
+                    .is_some_and(|(sel, inv)| inv.is_plugin_pane(sel)))
     }
 
     fn exited_pane_bar(
@@ -556,8 +664,17 @@ impl WorkspaceView {
             return self.terminal_placeholder(Some(ui), cx);
         };
         let show_terminal = self.show_terminal_view(ui);
+        let active_is_plugin = inventory.is_plugin_pane(selected);
         if self.zoom_pane && show_terminal && preview_tab.is_none() {
             let theme = cx.global::<Appearance>().palette();
+            if active_is_plugin {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .children(self.plugin_panes.get(&selected.pane_id).cloned());
+            }
             return div()
                 .flex()
                 .flex_col()
@@ -579,6 +696,14 @@ impl WorkspaceView {
                 && let Some(Node::PaneId(pane)) = &node.body
             {
                 let theme = cx.global::<Appearance>().palette();
+                if let Some(plugin_meta) = node.plugin_pane.as_ref() {
+                    return div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.plugin_pane_preview_card(&node.title, plugin_meta, theme));
+                }
                 let target = ViewSelection {
                     tab_id: tab.tab_id.clone(),
                     pane_id: pane.clone(),
@@ -611,6 +736,14 @@ impl WorkspaceView {
         }) && show_terminal
         {
             let theme = cx.global::<Appearance>().palette();
+            if active_is_plugin {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .children(self.plugin_panes.get(&selected.pane_id).cloned());
+            }
             return div()
                 .flex()
                 .flex_col()
@@ -622,8 +755,18 @@ impl WorkspaceView {
                 .children(self.terminal.iter().cloned());
         }
         let body = match tab {
-            Some(tab) if tab.nodes.iter().any(|node| matches!(&node.body, Some(Node::PaneId(pane)) if *pane == selected.pane_id)) =>
-                self.panes(tab, 0, ui, inventory, cx),
+            Some(tab)
+                if tab
+                    .nodes
+                    .iter()
+                    .any(|node| matches!(&node.body, Some(Node::PaneId(pane)) if *pane == selected.pane_id)) =>
+            {
+                self.panes(tab, 0, ui, inventory, cx)
+            }
+            _ if active_is_plugin => div()
+                .flex_1()
+                .min_h_0()
+                .children(self.plugin_panes.get(&selected.pane_id).cloned()),
             _ => div().flex_1().children(self.terminal.iter().cloned()),
         };
         div()

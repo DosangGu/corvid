@@ -1,4 +1,58 @@
 use super::*;
+use corvid_protocol::ProtocolFault;
+use corvid_protocol::wire::create_view::Target;
+use corvid_protocol::wire::layout_node_state::Body as NodeBody;
+use corvid_protocol::wire::{
+    OpenPluginPane, PaneOpenTarget, PluginPaneCreate, PluginPaneOpened, SplitAxis, UpdatePluginPane,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OpenPluginPanePlan {
+    Reuse(ViewSelection),
+    Create(Target),
+}
+
+pub(super) fn resolve_open_plugin_pane_plan(
+    inventory: &Inventory,
+    selected: &ViewSelection,
+    plugin_id: &str,
+    view_kind: &str,
+    target: PaneOpenTarget,
+) -> OpenPluginPanePlan {
+    match target {
+        PaneOpenTarget::NewTab => OpenPluginPanePlan::Create(Target::TabLabel(String::new())),
+        PaneOpenTarget::SplitHorizontal | PaneOpenTarget::Unspecified => {
+            OpenPluginPanePlan::Create(Target::SplitAxis(SplitAxis::Horizontal as i32))
+        }
+        PaneOpenTarget::SplitVertical => {
+            OpenPluginPanePlan::Create(Target::SplitAxis(SplitAxis::Vertical as i32))
+        }
+        PaneOpenTarget::ReuseOrSplit => {
+            if let Some(workspace) = inventory
+                .workspaces
+                .iter()
+                .find(|ws| ws.workspace_id == selected.workspace_id)
+            {
+                for tab in &workspace.tabs {
+                    for node in &tab.nodes {
+                        if let Some(NodeBody::PaneId(pane_id)) = &node.body
+                            && let Some(meta) = &node.plugin_pane
+                            && meta.plugin_id == plugin_id
+                            && meta.view_kind == view_kind
+                        {
+                            return OpenPluginPanePlan::Reuse(ViewSelection {
+                                workspace_id: workspace.workspace_id.clone(),
+                                tab_id: tab.tab_id.clone(),
+                                pane_id: pane_id.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            OpenPluginPanePlan::Create(Target::SplitAxis(SplitAxis::Horizontal as i32))
+        }
+    }
+}
 
 impl WorkspaceView {
     pub(crate) fn invoke_plugin_action(
@@ -51,5 +105,241 @@ impl WorkspaceView {
                 cx,
             );
         }
+    }
+
+    pub(crate) fn open_plugin_pane_from_plugin(
+        &mut self,
+        plugin_id: String,
+        req: OpenPluginPane,
+        reply: std::sync::mpsc::SyncSender<Result<PluginPaneOpened, ProtocolFault>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            let _ = reply.send(Err(ProtocolFault::new(
+                "Offline",
+                "workspace has no active session",
+            )));
+            return;
+        };
+        let ui = session.ui();
+        if !ui.connected || ui.changing {
+            let _ = reply.send(Err(ProtocolFault::new(
+                "Busy",
+                "workspace session is busy or disconnected",
+            )));
+            return;
+        }
+        if !ui.plugin_panes_supported {
+            let _ = reply.send(Err(ProtocolFault::new(
+                "UnsupportedCapability",
+                "connected host does not support plugin panes",
+            )));
+            return;
+        }
+        let (Some(selected), Some(inventory)) = (ui.selected.as_ref(), ui.inventory.as_ref())
+        else {
+            let _ = reply.send(Err(ProtocolFault::new(
+                "NotFound",
+                "workspace layout is not ready",
+            )));
+            return;
+        };
+        let host_id = ui
+            .host_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::nil().to_string());
+        let snapshot = self.windows.plugin_snapshot();
+        let default_title = snapshot
+            .registry
+            .plugins()
+            .iter()
+            .find(|p| p.manifest.id == plugin_id)
+            .and_then(|p| {
+                p.manifest
+                    .contributions
+                    .panes
+                    .iter()
+                    .find(|c| c.view_kind == req.view_kind)
+            })
+            .map(|c| c.title.clone());
+        let resolved_title = req.title.clone().or(default_title);
+        let target_mode = PaneOpenTarget::try_from(req.target).unwrap_or(PaneOpenTarget::NewTab);
+
+        match resolve_open_plugin_pane_plan(
+            inventory,
+            selected,
+            &plugin_id,
+            &req.view_kind,
+            target_mode,
+        ) {
+            OpenPluginPanePlan::Reuse(existing) => {
+                if req.title.is_some() || req.state_json.is_some() {
+                    session.update_plugin_pane(UpdatePluginPane {
+                        expected_view_revision: None,
+                        location: Some(existing.clone()),
+                        title: req.title,
+                        state_json: req.state_json,
+                        clear_title: false,
+                        clear_state_json: false,
+                        status_summary: None,
+                        clear_status_summary: false,
+                    });
+                }
+                if req.focus {
+                    self.clear_overlays(cx);
+                    window.activate_window();
+                    if ui.selected.as_ref() != Some(&existing) {
+                        self.select(existing.clone(), false, window, cx);
+                    } else {
+                        self.focus_terminal(window, cx);
+                    }
+                }
+                let _ = reply.send(Ok(PluginPaneOpened {
+                    pane_id: existing.pane_id,
+                    tab_id: existing.tab_id,
+                    workspace_id: existing.workspace_id,
+                    host_id,
+                }));
+            }
+            OpenPluginPanePlan::Create(target) => {
+                if req.focus {
+                    self.clear_overlays(cx);
+                    window.activate_window();
+                }
+                let rx = session.create_plugin_pane(
+                    target,
+                    PluginPaneCreate {
+                        plugin_id,
+                        view_kind: req.view_kind,
+                        title: resolved_title,
+                        state_json: req.state_json,
+                    },
+                );
+                cx.background_executor()
+                    .spawn(async move {
+                        let outcome = match rx.await {
+                            Ok(Ok(selection)) => Ok(PluginPaneOpened {
+                                pane_id: selection.pane_id,
+                                tab_id: selection.tab_id,
+                                workspace_id: selection.workspace_id,
+                                host_id,
+                            }),
+                            Ok(Err(fault)) => Err(fault),
+                            Err(_) => Err(ProtocolFault::new(
+                                "Offline",
+                                "session ended before creating plugin pane",
+                            )),
+                        };
+                        let _ = reply.send(outcome);
+                    })
+                    .detach();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corvid_protocol::wire::{LayoutNodeState, PluginPaneState};
+
+    #[test]
+    fn resolve_open_plugin_pane_plan_handles_all_targets_and_reuse() {
+        let inventory = Inventory {
+            workspaces: vec![WorkspaceState {
+                workspace_id: "w1".into(),
+                label: "Work".into(),
+                tabs: vec![
+                    TabState {
+                        tab_id: "t1".into(),
+                        label: "Term".into(),
+                        manual_name: None,
+                        nodes: vec![LayoutNodeState {
+                            title: "Shell".into(),
+                            body: Some(NodeBody::PaneId("p1".into())),
+                            ..Default::default()
+                        }],
+                    },
+                    TabState {
+                        tab_id: "t2".into(),
+                        label: "Reader".into(),
+                        manual_name: None,
+                        nodes: vec![LayoutNodeState {
+                            title: "Code Reader".into(),
+                            body: Some(NodeBody::PaneId("p2".into())),
+                            plugin_pane: Some(PluginPaneState {
+                                plugin_id: "corvid.code-reader".into(),
+                                view_kind: "code_reader".into(),
+                                state_json: None,
+                                status_summary: None,
+                            }),
+                            ..Default::default()
+                        }],
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let selected = ViewSelection {
+            workspace_id: "w1".into(),
+            tab_id: "t1".into(),
+            pane_id: "p1".into(),
+        };
+
+        assert_eq!(
+            resolve_open_plugin_pane_plan(
+                &inventory,
+                &selected,
+                "corvid.code-reader",
+                "code_reader",
+                PaneOpenTarget::NewTab,
+            ),
+            OpenPluginPanePlan::Create(Target::TabLabel(String::new()))
+        );
+        assert_eq!(
+            resolve_open_plugin_pane_plan(
+                &inventory,
+                &selected,
+                "corvid.code-reader",
+                "code_reader",
+                PaneOpenTarget::SplitHorizontal,
+            ),
+            OpenPluginPanePlan::Create(Target::SplitAxis(SplitAxis::Horizontal as i32))
+        );
+        assert_eq!(
+            resolve_open_plugin_pane_plan(
+                &inventory,
+                &selected,
+                "corvid.code-reader",
+                "code_reader",
+                PaneOpenTarget::SplitVertical,
+            ),
+            OpenPluginPanePlan::Create(Target::SplitAxis(SplitAxis::Vertical as i32))
+        );
+        assert_eq!(
+            resolve_open_plugin_pane_plan(
+                &inventory,
+                &selected,
+                "corvid.code-reader",
+                "code_reader",
+                PaneOpenTarget::ReuseOrSplit,
+            ),
+            OpenPluginPanePlan::Reuse(ViewSelection {
+                workspace_id: "w1".into(),
+                tab_id: "t2".into(),
+                pane_id: "p2".into(),
+            })
+        );
+        assert_eq!(
+            resolve_open_plugin_pane_plan(
+                &inventory,
+                &selected,
+                "corvid.code-reader",
+                "file_viewer",
+                PaneOpenTarget::ReuseOrSplit,
+            ),
+            OpenPluginPanePlan::Create(Target::SplitAxis(SplitAxis::Horizontal as i32))
+        );
     }
 }

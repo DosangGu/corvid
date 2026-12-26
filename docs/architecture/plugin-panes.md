@@ -1,6 +1,6 @@
 # Plugin Panes (`ui.pane`)
 
-> Status: **Partially Implemented** (PR 1 of [#1079](https://github.com/DosangGu/corvid/issues/1079)).
+> Status: **Implemented** (PRs 1–3 of [#1079](https://github.com/DosangGu/corvid/issues/1079)).
 > See [Architecture Overview](overview.md) for layout ownership, [Plugin Access Architecture](plugins.md) for the security model,
 > and [IPC, Protocol, and Snapshot Consistency](protocol.md) for framing and capability negotiation.
 
@@ -12,7 +12,7 @@ Plugin Panes allow out-of-process, OS-sandboxed Corvid plugins to occupy a pane 
 |---|---|---|
 | **PR 1 (Core, Protocol, Daemon, TUI)** | `PaneContent::Plugin`, `plugin_panes.v1`, `CreateView.plugin_pane`, `UpdatePluginPane`, writer-lease fencing, non-exclusive multi-viewer access, persistence, and TUI fallback placeholder | **Implemented** |
 | **PR 2 (Offscreen Surface Protocol, RAM SHM, Sandbox, ExtensionHost & SDK)** | `SandboxProfile::OffscreenPane`, cross-platform RAM double-buffered SHM, `extension_plugin_panes.v1` (`PluginPermission::UiPane`, `PluginKind::Pane`, `contributions.panes`, lazy spawn, `ConfigurePaneSurface` / `PresentPaneFrame` / `PaneFrameAck` / `PaneInputEvent` / `PaneHostRequest`), and framework-neutral `corvid-plugin-sdk::pane` (`PaneSurface`) with software-rendered E2E tests | **Implemented** |
-| **PR 3 (Desktop GPUI Surface Compositor & Input/IME Bridge)** | `PluginPaneView` mounting inside `WorkspaceView::panes`, `dirty_rects` → `Arc<gpui::RenderImage>` → `window.paint_image` / `drop_image` (zero Airspace bugs), `PaneFrameAck` pacing, global shortcut & `Ctrl+]` leader interception, full pointer/key/clipboard/IME (`InputHandler` + `ime_cursor_rect`) bridge, theme/DPI sync, missing/crashed placeholder cards, and TUI `status_summary` display | Planned |
+| **PR 3 (Desktop GPUI Surface Compositor & Input/IME Bridge)** | `PluginPaneView` mounting inside `WorkspaceView::panes`, `dirty_rects` → `Arc<gpui::RenderImage>` → `window.paint_image` / `drop_image` (zero Airspace bugs), `PaneFrameAck` pacing, global shortcut & `Ctrl+]` leader interception, full pointer/key/clipboard/IME (`InputHandler` + `ime_cursor_rect`) bridge, theme/DPI sync, missing/crashed placeholder cards, and TUI `status_summary` display | **Implemented** |
 
 ## 2. Implemented Architecture (`plugin_panes.v1`)
 

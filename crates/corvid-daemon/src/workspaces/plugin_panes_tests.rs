@@ -25,6 +25,7 @@ fn sample_spec(view_kind: &str, title: Option<&str>) -> PluginPaneSpec {
         view_kind: view_kind.to_owned(),
         title: title.map(str::to_owned),
         state_json: Some(r#"{"path":"src/lib.rs"}"#.to_owned()),
+        status_summary: None,
     }
 }
 
@@ -133,13 +134,14 @@ async fn plugin_pane_split_fences_terminal_keeps_preview_and_handles_close() {
     assert_eq!(previews.len(), 1);
     assert_eq!(previews[0].0, term_loc.pane);
 
-    // UpdatePluginPane updates title and state_json in persisted layout.
+    // UpdatePluginPane updates title, state_json, and status_summary in persisted layout.
     workspaces
         .update_plugin_pane(
             &plugin_active,
             plugin_loc,
             Some(Some("Updated Reader".to_owned())),
             Some(Some(r#"{"path":"src/main.rs","line":10}"#.to_owned())),
+            Some(Some("Step 1/4: entrypoints".to_owned())),
         )
         .await
         .expect("update plugin pane");
@@ -152,6 +154,10 @@ async fn plugin_pane_split_fences_terminal_keeps_preview_and_handles_close() {
     assert_eq!(
         updated_spec.state_json.as_deref(),
         Some(r#"{"path":"src/main.rs","line":10}"#)
+    );
+    assert_eq!(
+        updated_spec.status_summary.as_deref(),
+        Some("Step 1/4: entrypoints")
     );
 
     // restart_terminal rejects a plugin pane.
@@ -603,6 +609,8 @@ async fn tui_server_plugin_pane_wire_flow_renders_fallback_and_rejects_stale_inp
             state_json: Some(r#"{"path":"AGENTS.md"}"#.to_owned()),
             clear_title: false,
             clear_state_json: false,
+            status_summary: Some("Reading AGENTS.md".to_owned()),
+            clear_status_summary: false,
         }),
     )
     .await;
@@ -610,6 +618,17 @@ async fn tui_server_plugin_pane_wire_flow_renders_fallback_and_rejects_stale_inp
         Some(Body::PluginPaneUpdated(_)) => {}
         other => panic!("expected PluginPaneUpdated, got {other:?}"),
     }
+    assert_eq!(
+        metadata
+            .layout()
+            .plugin_pane(corvid_core::layout::Location {
+                workspace: Uuid::parse_str(&plugin_sel.workspace_id).unwrap(),
+                tab: Uuid::parse_str(&plugin_sel.tab_id).unwrap(),
+                pane: Uuid::parse_str(&plugin_sel.pane_id).unwrap(),
+            })
+            .and_then(|s| s.status_summary.as_deref()),
+        Some("Reading AGENTS.md")
+    );
 
     // Ctrl+] q detaches cleanly from the plugin pane.
     send_req(

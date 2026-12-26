@@ -1379,6 +1379,7 @@ message PluginPaneState {
   string plugin_id = 1;
   string view_kind = 2;
   optional string state_json = 3;
+  optional string status_summary = 4;
 }
 
 message PluginPaneCreate {
@@ -1395,6 +1396,8 @@ message UpdatePluginPane {
   optional string state_json = 4;
   bool clear_title = 5;
   bool clear_state_json = 6;
+  optional string status_summary = 7;
+  bool clear_status_summary = 8;
 }
 
 message PluginPaneUpdated {}

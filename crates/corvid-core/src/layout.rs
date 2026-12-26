@@ -13,6 +13,7 @@ const MAX_PATH: usize = 4096;
 pub const MAX_PLUGIN_PANE_ID_BYTES: usize = 64;
 pub const MAX_PLUGIN_PANE_TITLE_BYTES: usize = 128;
 pub const MAX_PLUGIN_PANE_STATE_BYTES: usize = 4096;
+pub const MAX_PLUGIN_PANE_STATUS_SUMMARY_BYTES: usize = 256;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -43,6 +44,8 @@ pub struct PluginPaneSpec {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_summary: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -561,6 +564,7 @@ impl Layout {
         location: Location,
         title: Option<Option<String>>,
         state_json: Option<Option<String>>,
+        status_summary: Option<Option<String>>,
     ) -> Result<(), InvalidLayout> {
         let workspace = self
             .workspaces
@@ -582,6 +586,9 @@ impl Layout {
         }
         if let Some(new_state) = state_json {
             updated.state_json = new_state;
+        }
+        if let Some(new_summary) = status_summary {
+            updated.status_summary = new_summary;
         }
         validate_plugin_pane_spec(&updated)?;
         *spec = updated;
@@ -969,6 +976,12 @@ pub fn validate_plugin_pane_spec(spec: &PluginPaneSpec) -> Result<(), InvalidLay
     {
         return Err(InvalidLayout);
     }
+    if let Some(status_summary) = &spec.status_summary
+        && (status_summary.len() > MAX_PLUGIN_PANE_STATUS_SUMMARY_BYTES
+            || status_summary.chars().any(is_unsafe_display_char))
+    {
+        return Err(InvalidLayout);
+    }
     Ok(())
 }
 
@@ -1166,6 +1179,7 @@ mod tests {
             view_kind: "code_reader".into(),
             title: Some("Code Reader".into()),
             state_json: Some(r#"{"path":"src/lib.rs"}"#.into()),
+            status_summary: Some("Reading lib.rs (Step 1/3)".into()),
         };
         let plugin_tab = layout
             .add_plugin_tab(terminal.workspace, "Code".into(), None, spec.clone())
@@ -1182,6 +1196,7 @@ mod tests {
             view_kind: "file_viewer".into(),
             title: None,
             state_json: None,
+            status_summary: None,
         };
         let split_plugin = layout
             .split_plugin_pane(terminal, Axis::Horizontal, split_spec)
@@ -1202,16 +1217,18 @@ mod tests {
                 split_plugin,
                 Some(Some("Updated".into())),
                 Some(Some(r#"{"line":42}"#.into())),
+                Some(Some("src/main.rs:42".into())),
             )
             .unwrap();
         let updated = layout.plugin_pane(split_plugin).unwrap().clone();
         assert_eq!(updated.title.as_deref(), Some("Updated"));
         assert_eq!(updated.state_json.as_deref(), Some(r#"{"line":42}"#));
+        assert_eq!(updated.status_summary.as_deref(), Some("src/main.rs:42"));
 
         // Terminal pane update must fail.
         assert!(
             layout
-                .update_plugin_pane(terminal, Some(Some("Nope".into())), None)
+                .update_plugin_pane(terminal, Some(Some("Nope".into())), None, None)
                 .is_err()
         );
 
@@ -1227,6 +1244,7 @@ mod tests {
             view_kind: "viewer".into(),
             title: None,
             state_json: None,
+            status_summary: None,
         };
         assert!(validate_plugin_pane_spec(&bad).is_err());
         bad.plugin_id = "ok.plugin".into();
@@ -1238,6 +1256,11 @@ mod tests {
         bad.state_json = Some("x".repeat(MAX_PLUGIN_PANE_STATE_BYTES + 1));
         assert!(validate_plugin_pane_spec(&bad).is_err());
         bad.state_json = Some("a\0b".into());
+        assert!(validate_plugin_pane_spec(&bad).is_err());
+        bad.state_json = None;
+        bad.status_summary = Some("s".repeat(MAX_PLUGIN_PANE_STATUS_SUMMARY_BYTES + 1));
+        assert!(validate_plugin_pane_spec(&bad).is_err());
+        bad.status_summary = Some("bad\nsummary".into());
         assert!(validate_plugin_pane_spec(&bad).is_err());
 
         let mut invalid_layout = Layout::empty_terminal();

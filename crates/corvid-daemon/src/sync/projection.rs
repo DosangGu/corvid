@@ -103,6 +103,7 @@ fn flatten(
                         plugin_id: spec.plugin_id.clone(),
                         view_kind: spec.view_kind.clone(),
                         state_json: spec.state_json.clone(),
+                        status_summary: spec.status_summary.clone(),
                     });
                 }
             }

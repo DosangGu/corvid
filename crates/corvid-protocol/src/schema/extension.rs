@@ -242,6 +242,10 @@ pub fn valid_plugin_pane_state(state: &PluginPaneState) -> bool {
             .state_json
             .as_deref()
             .is_none_or(valid_plugin_pane_state_json)
+        && state
+            .status_summary
+            .as_deref()
+            .is_none_or(valid_pane_status_summary)
 }
 
 pub fn valid_plugin_pane_create(create: &PluginPaneCreate) -> bool {

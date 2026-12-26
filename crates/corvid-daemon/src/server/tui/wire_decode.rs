@@ -65,6 +65,7 @@ pub(super) async fn create_destination(
             view_kind: plugin.view_kind.clone(),
             title: plugin.title.clone(),
             state_json: plugin.state_json.clone(),
+            status_summary: None,
         };
         return match view
             .target

@@ -127,6 +127,8 @@ pub(crate) struct Inner {
     pub(crate) plugin_snapshot: RefCell<Option<crate::plugin_host::PluginSnapshot>>,
     pub(crate) plugin_error: RefCell<Option<String>>,
     pub(crate) plugin_shutdown: PluginShutdownSlot,
+    pub(crate) plugin_pane_views:
+        RefCell<HashMap<Uuid, WeakEntity<crate::workspace::plugin_pane::PluginPaneView>>>,
     pub(crate) host_router: HostRouter,
     pub(crate) host_registry: RefCell<DesktopHostRegistry>,
     notifications: RefCell<Option<crate::platform::notifications::NotificationService>>,
@@ -167,6 +169,7 @@ impl DesktopWindows {
             plugin_snapshot: RefCell::new(None),
             plugin_error: RefCell::new(None),
             plugin_shutdown: Default::default(),
+            plugin_pane_views: RefCell::new(HashMap::new()),
             host_router,
             host_registry: RefCell::new(host_registry),
             notifications: RefCell::new(None),

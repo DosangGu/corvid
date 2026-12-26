@@ -129,11 +129,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
         reply: FocusReply,
     ) {
-        let Some(terminal) = &self.terminal else {
+        let Some(focus) = self.active_focus_handle(cx) else {
             reply.finish();
             return;
         };
-        let focus = terminal.read(cx).focus_handle().clone();
         self.clear_overlays(cx);
         window.focus(&focus, cx);
         activate(window, cx, reply);

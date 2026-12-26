@@ -359,6 +359,11 @@ impl WorkspaceView {
         if let Some(terminal) = &self.terminal {
             terminal.update(cx, |view, cx| view.set_leader_active(active, cx));
         }
+        if let Some(selected) = &self.selected
+            && let Some(plugin_pane) = self.plugin_panes.get(&selected.pane_id)
+        {
+            plugin_pane.update(cx, |view, cx| view.set_leader_active(active, cx));
+        }
     }
 }
 
@@ -416,6 +421,7 @@ mod tests {
             restore_results: Vec::new(),
             restore_unavailable: false,
             create_view_launch_supported: false,
+            plugin_panes_supported: false,
             host_id: None,
             epoch: None,
             endpoint: None,

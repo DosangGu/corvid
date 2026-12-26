@@ -569,15 +569,28 @@ impl TuiConnection<'_> {
             } else {
                 None
             };
-            Ok((location, title, state_json))
+            let status_summary = if update.clear_status_summary {
+                Some(None)
+            } else if let Some(raw) = &update.status_summary {
+                if !corvid_protocol::valid_pane_status_summary(raw) {
+                    return Err(ProtocolFault::new(
+                        "InvalidArgument",
+                        "invalid plugin pane status_summary",
+                    ));
+                }
+                Some(Some(raw.clone()))
+            } else {
+                None
+            };
+            Ok((location, title, state_json, status_summary))
         })();
-        let (location, title, state_json) = match parsed {
+        let (location, title, state_json, status_summary) = match parsed {
             Ok(values) => values,
             Err(fault) => return self.fault(request_id, fault).await,
         };
         match self
             .workspaces
-            .update_plugin_pane(&self.active, location, title, state_json)
+            .update_plugin_pane(&self.active, location, title, state_json, status_summary)
             .await
         {
             Ok(()) => {

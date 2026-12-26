@@ -12,8 +12,8 @@ use corvid_protocol::wire::{
 };
 use corvid_protocol::{
     CLIPBOARD_WRITE_CAPABILITY, COMMAND_TIMEOUT, CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY,
-    Frame, PANE_PREVIEW_CAPABILITY, ProtocolFault, SESSION_CLIENTS_CAPABILITY,
-    WRITER_RESUME_CAPABILITY, decode_envelope,
+    Frame, PANE_PREVIEW_CAPABILITY, PLUGIN_PANES_CAPABILITY, ProtocolFault,
+    SESSION_CLIENTS_CAPABILITY, WRITER_RESUME_CAPABILITY, decode_envelope,
 };
 use uuid::Uuid;
 
@@ -150,16 +150,17 @@ pub(super) async fn run_reconnecting(
         if ssh {
             if ui.connected {
                 retry = Some(SshRetry::default());
-                target = AttachTarget::Reconnect {
-                    view: selected,
-                    host_id: ui.host_id.clone().context("missing reconnect host")?,
-                    epoch: ui.epoch.clone().context("missing reconnect epoch")?,
-                    terminal_id: ui
-                        .terminal_id
-                        .clone()
-                        .context("missing reconnect terminal")?,
-                    writer_resume_token: requests.writer_resume_token,
-                    endpoint: ui.endpoint.clone(),
+                target = if let Some(terminal_id) = ui.terminal_id.clone() {
+                    AttachTarget::Reconnect {
+                        view: selected,
+                        host_id: ui.host_id.clone().context("missing reconnect host")?,
+                        epoch: ui.epoch.clone().context("missing reconnect epoch")?,
+                        terminal_id,
+                        writer_resume_token: requests.writer_resume_token,
+                        endpoint: ui.endpoint.clone(),
+                    }
+                } else {
+                    AttachTarget::Pane(selected, false)
                 };
             } else if let Some(previous) = &ui.reconnect_target {
                 target = previous.clone();
@@ -243,6 +244,7 @@ fn attach_capabilities(target: &AttachTarget) -> Vec<String> {
         CREATE_VIEW_CAPABILITY,
         PANE_PREVIEW_CAPABILITY,
         DEFAULT_SHELL_CAPABILITY,
+        PLUGIN_PANES_CAPABILITY,
     ]
     .into_iter()
     .map(str::to_owned)
@@ -1024,6 +1026,16 @@ pub(super) async fn attach(
             .terminal_capabilities
             .push(WRITER_RESUME_CAPABILITY.into());
     }
+    if link
+        .session()
+        .capabilities
+        .iter()
+        .any(|cap| cap == PLUGIN_PANES_CAPABILITY)
+    {
+        request
+            .terminal_capabilities
+            .push(PLUGIN_PANES_CAPABILITY.into());
+    }
     if request.requested_role == AttachRole::Unspecified as i32 {
         request.requested_role = AttachRole::Writer as i32;
     }
@@ -1076,7 +1088,8 @@ pub(in crate::terminal::session) fn envelope(
 }
 
 pub(super) fn valid_route(route: &RouteToken) -> bool {
-    Uuid::parse_str(&route.client_id).is_ok() && Uuid::parse_str(&route.terminal_id).is_ok()
+    Uuid::parse_str(&route.client_id).is_ok()
+        && (route.terminal_id.is_empty() || Uuid::parse_str(&route.terminal_id).is_ok())
 }
 
 pub(super) fn validate_selection(view: &ViewSelection) -> Result<()> {
@@ -1084,4 +1097,42 @@ pub(super) fn validate_selection(view: &ViewSelection) -> Result<()> {
     Uuid::parse_str(&view.tab_id)?;
     Uuid::parse_str(&view.pane_id)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_route_accepts_plugin_pane_empty_terminal_id_and_rejects_bad_ids() {
+        let client_id = Uuid::new_v4().to_string();
+        assert!(valid_route(&RouteToken {
+            client_id: client_id.clone(),
+            terminal_id: String::new(),
+            connection_generation: 1,
+            view_revision: 1,
+            writer_lease_generation: 1,
+        }));
+        assert!(valid_route(&RouteToken {
+            client_id: client_id.clone(),
+            terminal_id: Uuid::new_v4().to_string(),
+            connection_generation: 1,
+            view_revision: 1,
+            writer_lease_generation: 1,
+        }));
+        assert!(!valid_route(&RouteToken {
+            client_id,
+            terminal_id: "not-a-uuid".into(),
+            connection_generation: 1,
+            view_revision: 1,
+            writer_lease_generation: 1,
+        }));
+    }
+
+    #[test]
+    fn attach_capabilities_includes_plugin_panes_v1() {
+        assert!(
+            attach_capabilities(&AttachTarget::Default).contains(&PLUGIN_PANES_CAPABILITY.into())
+        );
+    }
 }

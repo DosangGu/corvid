@@ -730,6 +730,58 @@ impl Session {
         self.change(Action::Create(target, Some(state::CreateLaunch { argv })));
     }
 
+    pub fn create_plugin_pane(
+        &self,
+        target: Target,
+        plugin_pane: corvid_protocol::wire::PluginPaneCreate,
+    ) -> oneshot::Receiver<Result<ViewSelection, corvid_protocol::ProtocolFault>> {
+        let (tx, rx) = oneshot::channel();
+        let snapshot = self.shared.snapshot();
+        if !snapshot.ui.can_write() || self.changing(&snapshot) {
+            let _ = tx.send(Err(corvid_protocol::ProtocolFault::new(
+                "Busy",
+                "session is not ready to create a plugin pane",
+            )));
+            return rx;
+        }
+        let Some(reservation) = self.shared.reserve_view_change() else {
+            let _ = tx.send(Err(corvid_protocol::ProtocolFault::new(
+                "Busy",
+                "another view change is already in progress",
+            )));
+            return rx;
+        };
+        self.shared.clear_pending_select_input();
+        match self.actions.try_send(Action::Change {
+            action: Box::new(Action::CreatePluginPane {
+                target,
+                plugin_pane,
+                reply: tx,
+            }),
+            view_epoch: snapshot.view_epoch,
+            reservation,
+        }) {
+            Ok(()) => {
+                self.shared.ui_changed.send_replace(());
+            }
+            Err(error) => {
+                if let Action::Change { action, .. } = error.into_inner()
+                    && let Action::CreatePluginPane { reply, .. } = *action
+                {
+                    let _ = reply.send(Err(corvid_protocol::ProtocolFault::new(
+                        "Busy",
+                        "session action queue is full",
+                    )));
+                }
+            }
+        }
+        rx
+    }
+
+    pub fn update_plugin_pane(&self, update: corvid_protocol::wire::UpdatePluginPane) {
+        self.change(Action::UpdatePluginPane(update));
+    }
+
     pub fn view_revision(&self) -> u64 {
         self.shared.snapshot().revision
     }

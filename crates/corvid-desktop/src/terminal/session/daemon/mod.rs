@@ -223,6 +223,8 @@ struct DeferredViewPublish {
 enum Operation {
     Rename,
     View,
+    CreatePluginPane(Option<oneshot::Sender<Result<ViewSelection, ProtocolFault>>>),
+    UpdatePluginPane,
     Close,
     RestartTerminal(ViewSelection),
     Resize { requested_cell_size: bool },
@@ -683,6 +685,7 @@ impl Client<'_> {
     async fn maybe_resize(&mut self, (view_epoch, revision, grid): (u64, u64, Grid)) -> Result<()> {
         if self.pending.is_none()
             && self.deferred_view_publish.is_none()
+            && !self.route.terminal_id.is_empty()
             && self.matches_view(view_epoch, revision)
             && !self.grid.matches_viewport(grid, self.cell_size_supported)
         {
@@ -734,6 +737,8 @@ impl Client<'_> {
                     action,
                     Action::Select(..)
                         | Action::Create(..)
+                        | Action::CreatePluginPane { .. }
+                        | Action::UpdatePluginPane(..)
                         | Action::Close(_)
                         | Action::RestartTerminal(_)
                 ) {
@@ -761,6 +766,8 @@ impl Client<'_> {
                 queued.action,
                 Action::Select(..)
                     | Action::Create(..)
+                    | Action::CreatePluginPane { .. }
+                    | Action::UpdatePluginPane(..)
                     | Action::Close(_)
                     | Action::RestartTerminal(_)
             ) {
@@ -828,6 +835,7 @@ impl Client<'_> {
                 paste,
             } if self.pending.is_none()
                 && self.deferred_view_publish.is_none()
+                && !self.route.terminal_id.is_empty()
                 && self.applied.is_some()
                 && self.matches_view(view_epoch, revision) =>
             {
@@ -842,6 +850,7 @@ impl Client<'_> {
                 || (self.pending.is_none()
                     && self.deferred_view_publish.is_none()
                     && self.applied.is_none()))
+                && !self.route.terminal_id.is_empty()
                 && self.queued_change.is_none()
                 && self.matches_view(view_epoch, revision) =>
             {
@@ -849,12 +858,13 @@ impl Client<'_> {
             }
             Action::Input { .. } => {}
             Action::UpdateTerminalColors(colors) => {
-                if self
-                    .link
-                    .session()
-                    .capabilities
-                    .iter()
-                    .any(|cap| cap == corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY)
+                if !self.route.terminal_id.is_empty()
+                    && self
+                        .link
+                        .session()
+                        .capabilities
+                        .iter()
+                        .any(|cap| cap == corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY)
                     && corvid_protocol::valid_terminal_colors(&colors)
                 {
                     let _ = self
@@ -870,6 +880,14 @@ impl Client<'_> {
             }
             Action::Select(selection, open) => self.select(selection, open, None).await?,
             Action::Create(target, launch) => self.create(target, launch).await?,
+            Action::CreatePluginPane {
+                target,
+                plugin_pane,
+                reply,
+            } => {
+                self.create_plugin_pane(target, plugin_pane, reply).await?;
+            }
+            Action::UpdatePluginPane(update) => self.update_plugin_pane(update).await?,
             Action::Close(target) => {
                 self.request(Body::CloseView(target), Operation::Close)
                     .await?
@@ -1054,6 +1072,59 @@ impl Client<'_> {
         .await
     }
 
+    async fn create_plugin_pane(
+        &mut self,
+        target: Target,
+        plugin_pane: corvid_protocol::wire::PluginPaneCreate,
+        reply: oneshot::Sender<Result<ViewSelection, ProtocolFault>>,
+    ) -> Result<()> {
+        if !self.shared.snapshot().ui.plugin_panes_supported {
+            let _ = reply.send(Err(ProtocolFault::new(
+                "UnsupportedCapability",
+                "this daemon does not support plugin panes",
+            )));
+            self.shared
+                .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
+            return Ok(());
+        }
+        let target = if matches!(target, Target::TabLabel(_)) {
+            Target::TabLabel(String::new())
+        } else {
+            target
+        };
+        let id = self
+            .link
+            .send(Body::CreateView(CreateView {
+                expected_view_revision: Some(self.route.view_revision),
+                target: Some(target),
+                launch: None,
+                plugin_pane: Some(plugin_pane),
+            }))
+            .await?;
+        self.pending = Some(Pending {
+            id,
+            deadline: Instant::now() + COMMAND_TIMEOUT,
+            kind: Operation::CreatePluginPane(Some(reply)),
+        });
+        Ok(())
+    }
+
+    async fn update_plugin_pane(
+        &mut self,
+        mut update: corvid_protocol::wire::UpdatePluginPane,
+    ) -> Result<()> {
+        if !self.shared.snapshot().ui.plugin_panes_supported {
+            self.shared
+                .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
+            return Ok(());
+        }
+        if update.expected_view_revision.is_none() {
+            update.expected_view_revision = Some(self.route.view_revision);
+        }
+        self.request(Body::UpdatePluginPane(update), Operation::UpdatePluginPane)
+            .await
+    }
+
     async fn resize(&mut self, grid: Grid) -> Result<()> {
         let body = Body::ResizeViewport(ResizeViewport {
             client_id: self.route.client_id.clone(),
@@ -1152,6 +1223,7 @@ impl Client<'_> {
             Body::TerminalImage(image) => self.shared.ingest_terminal_image(image),
             Body::TerminalDndRequest(request) => self.receive_dnd_request(request),
             Body::ViewRenamed(_) => self.receive_view_renamed(id.as_deref())?,
+            Body::PluginPaneUpdated(_) => self.receive_plugin_pane_updated(id.as_deref())?,
             Body::ViewChanged(view) => self.receive_view_changed(id.as_deref(), view).await?,
             Body::Pong(_) => {
                 if id.is_some() && id == self.preview_tab_req {
@@ -1159,7 +1231,10 @@ impl Client<'_> {
                 }
             }
             Body::Error(error) => self.receive_error(id, error),
-            Body::TerminalExited(exit) if exit.terminal_id == self.route.terminal_id => {
+            Body::TerminalExited(exit)
+                if !self.route.terminal_id.is_empty()
+                    && exit.terminal_id == self.route.terminal_id =>
+            {
                 return Ok(Some(self.receive_terminal_exited(exit)));
             }
             Body::WorkspaceClientsDisconnected(reply) => {
@@ -1242,6 +1317,20 @@ impl Client<'_> {
         Ok(())
     }
 
+    fn receive_plugin_pane_updated(&mut self, id: Option<&str>) -> Result<()> {
+        let pending = self
+            .pending
+            .take()
+            .context("unexpected plugin pane update result")?;
+        ensure!(
+            id == Some(&pending.id) && matches!(pending.kind, Operation::UpdatePluginPane),
+            "plugin pane update result targets another request"
+        );
+        self.shared
+            .update_ui_releasing(self.view_change.take(), |ui| ui.changing = false);
+        Ok(())
+    }
+
     async fn receive_view_changed(
         &mut self,
         id: Option<&str>,
@@ -1283,24 +1372,24 @@ impl Client<'_> {
                 })
                 .flatten()
         });
-        let pending = pending_kind.is_some();
-        let was_resize = pending_kind == Some(true);
-        if pending {
-            self.pending = None;
-        }
+        let matched_pending = if pending_kind.is_some() {
+            self.pending.take()
+        } else {
+            None
+        };
         if route != self.route {
             self.apply_new_route(
                 route,
                 selection,
                 view.viewport.context("view update has no viewport")?,
                 switched_pane,
-                pending,
-                was_resize,
+                matched_pending,
                 pending_resize_cell_size,
             )
             .await?;
-        } else if pending {
-            self.finish_same_route_pending(was_resize).await?;
+        } else if matched_pending.is_some() {
+            self.finish_same_route_pending(pending_kind == Some(true))
+                .await?;
         }
         Ok(())
     }
@@ -1312,8 +1401,7 @@ impl Client<'_> {
         selection: ViewSelection,
         viewport: corvid_protocol::wire::Viewport,
         switched_pane: bool,
-        pending: bool,
-        was_resize: bool,
+        mut matched_pending: Option<Pending>,
         pending_resize_cell_size: Option<bool>,
     ) -> Result<()> {
         let grid = Grid::read(viewport)?;
@@ -1325,6 +1413,14 @@ impl Client<'_> {
         self.route = route;
         self.selected = selection;
         self.applied = None;
+        let create_reply = match matched_pending.as_mut().map(|pending| &mut pending.kind) {
+            Some(Operation::CreatePluginPane(reply)) => reply.take(),
+            _ => None,
+        };
+        let pending = matched_pending.is_some();
+        let was_resize = matched_pending
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.kind, Operation::Resize { .. }));
         let finish_plugin_focus = pending
             || self
                 .deferred_view_publish
@@ -1336,10 +1432,17 @@ impl Client<'_> {
             if self.queued_change.take().is_some() {
                 self.shared.clear_pending_select_input();
             }
-            self.deferred_view_publish = Some(DeferredViewPublish {
-                deadline: Instant::now() + VIEW_CHANGE_RENDER_WAIT,
-                finish_plugin_focus,
-            });
+            if self.route.terminal_id.is_empty() {
+                self.publish_view();
+                if finish_plugin_focus && !self.has_user_view_change() {
+                    self.finish_plugin_focus(true);
+                }
+            } else {
+                self.deferred_view_publish = Some(DeferredViewPublish {
+                    deadline: Instant::now() + VIEW_CHANGE_RENDER_WAIT,
+                    finish_plugin_focus,
+                });
+            }
         } else if was_resize {
             self.publish_resize_revision();
             if finish_plugin_focus && !self.has_user_view_change() {
@@ -1352,6 +1455,9 @@ impl Client<'_> {
             if finish_plugin_focus && !self.has_user_view_change() {
                 self.finish_plugin_focus(true);
             }
+        }
+        if let Some(reply) = create_reply {
+            let _ = reply.send(Ok(self.selected.clone()));
         }
         Ok(())
     }
@@ -1381,15 +1487,17 @@ impl Client<'_> {
             self.preview_tab_req = None;
             return;
         }
-        let matched = self
+        let matched_pending = self
             .pending
-            .as_ref()
-            .is_some_and(|pending| id.as_deref() == Some(&pending.id));
-        if matched {
-            self.pending = None;
-        }
+            .take_if(|pending| id.as_deref() == Some(&pending.id));
+        let matched = matched_pending.is_some();
         let fault = ProtocolFault::from_wire(&error);
         let message = crate::error_format::format_protocol_fault(&fault);
+        if let Some(pending) = matched_pending
+            && let Operation::CreatePluginPane(Some(reply)) = pending.kind
+        {
+            let _ = reply.send(Err(fault));
+        }
         if matched {
             self.finish_plugin_focus(false);
         }
@@ -1638,7 +1746,15 @@ fn restamp_change_revision(
             *revision = current_revision;
             true
         }
-        Action::Select(..) | Action::Create(..) | Action::RestartTerminal(_) => true,
+        Action::Select(..)
+        | Action::Create(..)
+        | Action::CreatePluginPane { .. }
+        | Action::RestartTerminal(_) => true,
+        Action::UpdatePluginPane(update) => restamp_expected_revision(
+            &mut update.expected_view_revision,
+            resize_base_revision,
+            current_revision,
+        ),
         _ => false,
     }
 }

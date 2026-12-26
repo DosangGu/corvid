@@ -2,9 +2,18 @@ use std::collections::HashMap;
 
 use corvid_protocol::wire::layout_node_state::Body as NodeBody;
 use corvid_protocol::wire::reorder_tab::Placement;
-use corvid_protocol::wire::{LayoutNodeState, SplitAxis, SplitState, TabStep};
+use corvid_protocol::wire::{LayoutNodeState, PluginPaneState, SplitAxis, SplitState, TabStep};
 
 use super::pty::DirectPane;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DirectPluginPane {
+    pub(super) plugin_id: String,
+    pub(super) view_kind: String,
+    pub(super) title: String,
+    pub(super) state_json: Option<String>,
+    pub(super) status_summary: Option<String>,
+}
 
 #[derive(Clone)]
 pub(super) enum DirectLayout {
@@ -110,27 +119,48 @@ impl DirectLayout {
     pub(super) fn to_wire(
         &self,
         panes: &HashMap<String, DirectPane>,
+        plugin_panes: &HashMap<String, DirectPluginPane>,
         nodes: &mut Vec<LayoutNodeState>,
     ) -> u32 {
         let index = nodes.len() as u32;
         match self {
             Self::Leaf { pane_id } => {
-                let title = panes
-                    .get(pane_id)
-                    .map_or_else(|| "Shell".to_owned(), |pane| pane.title.clone());
-                nodes.push(LayoutNodeState {
-                    title,
-                    body: Some(NodeBody::PaneId(pane_id.clone())),
-                    resume_info: None,
-                    saved_snapshot_unix_secs: None,
-                    plugin_pane: None,
-                });
+                if let Some(plugin) = plugin_panes.get(pane_id) {
+                    let title = if plugin.title.is_empty() {
+                        plugin.view_kind.clone()
+                    } else {
+                        plugin.title.clone()
+                    };
+                    nodes.push(LayoutNodeState {
+                        title,
+                        body: Some(NodeBody::PaneId(pane_id.clone())),
+                        resume_info: None,
+                        saved_snapshot_unix_secs: None,
+                        plugin_pane: Some(PluginPaneState {
+                            plugin_id: plugin.plugin_id.clone(),
+                            view_kind: plugin.view_kind.clone(),
+                            state_json: plugin.state_json.clone(),
+                            status_summary: plugin.status_summary.clone(),
+                        }),
+                    });
+                } else {
+                    let title = panes
+                        .get(pane_id)
+                        .map_or_else(|| "Shell".to_owned(), |pane| pane.title.clone());
+                    nodes.push(LayoutNodeState {
+                        title,
+                        body: Some(NodeBody::PaneId(pane_id.clone())),
+                        resume_info: None,
+                        saved_snapshot_unix_secs: None,
+                        plugin_pane: None,
+                    });
+                }
             }
             Self::Split { axis, children } => {
                 nodes.push(LayoutNodeState::default());
                 let mut child_indices = Vec::with_capacity(children.len());
                 for child in children {
-                    child_indices.push(child.to_wire(panes, nodes));
+                    child_indices.push(child.to_wire(panes, plugin_panes, nodes));
                 }
                 nodes[index as usize] = LayoutNodeState {
                     title: String::new(),
