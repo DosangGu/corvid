@@ -38,6 +38,7 @@ pub(crate) struct PluginServices {
     pub(crate) extension_stop: Option<async_channel::Sender<()>>,
     pub(crate) extension_thread: Option<std::thread::JoinHandle<()>>,
     pub(crate) extension_runtime_dir: PathBuf,
+    pub(crate) remote_service_events: crate::remote_service_events::RemoteServiceEventHub,
     pub(crate) supervisor: std::sync::Arc<std::sync::Mutex<PluginSupervisor>>,
     pub(crate) supervisor_stop: Option<async_channel::Sender<()>>,
     pub(crate) ready: bool,
@@ -103,8 +104,13 @@ impl DesktopWindows {
         };
         extension_handle.set_hub(hub_handle.clone(), actions);
         supervisor.set_extension_handle(extension_handle.clone());
+        let remote_service_events = crate::remote_service_events::RemoteServiceEventHub::new(
+            host_router.clone(),
+            extension_handle.clone(),
+        );
         extension_handle.set_mediator(std::sync::Arc::new(DesktopMediator {
             host_router: host_router.clone(),
+            remote_service_events: remote_service_events.clone(),
             open_pane_tx,
         }));
         let (extension_stop, ext_stop_rx) = async_channel::bounded(1);
@@ -150,6 +156,7 @@ impl DesktopWindows {
             extension_stop: Some(extension_stop),
             extension_thread: Some(extension_thread),
             extension_runtime_dir: ext_runtime_dir,
+            remote_service_events,
             supervisor: supervisor_arc,
             supervisor_stop: Some(supervisor_stop),
             ready: false,
@@ -915,6 +922,7 @@ impl HubActionHandler for DesktopHubActions {
 
 struct DesktopMediator {
     host_router: HostRouter,
+    remote_service_events: crate::remote_service_events::RemoteServiceEventHub,
     open_pane_tx: mpsc::Sender<OpenPluginPaneRequest>,
 }
 
@@ -1014,6 +1022,27 @@ impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
                 )
                 .await
         })
+    }
+
+    fn subscribe_remote_service(
+        &self,
+        _caller_plugin_id: &str,
+        host_id: Uuid,
+        service_id: &str,
+        topics: Vec<String>,
+    ) -> Result<(), corvid_protocol::ProtocolFault> {
+        self.remote_service_events
+            .subscribe(host_id, service_id, topics)
+    }
+
+    fn unsubscribe_remote_service(
+        &self,
+        _caller_plugin_id: &str,
+        host_id: Uuid,
+        service_id: &str,
+    ) -> Result<(), corvid_protocol::ProtocolFault> {
+        self.remote_service_events.unsubscribe(host_id, service_id);
+        Ok(())
     }
 
     fn workspace_read_file(

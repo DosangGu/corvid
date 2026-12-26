@@ -136,6 +136,46 @@ pub enum ExtensionHostEvent {
     },
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServiceStreamItem {
+    Events(ServiceEventBatch),
+    ProviderChanged(ServiceProviderChanged),
+}
+
+pub struct ServiceEventReceiver {
+    service_id: String,
+    id: u64,
+    rx: async_channel::Receiver<ServiceStreamItem>,
+    cmd_tx: async_channel::Sender<actor::ActorOp>,
+}
+
+impl ServiceEventReceiver {
+    pub async fn recv(&self) -> Option<ServiceStreamItem> {
+        self.rx.recv().await.ok()
+    }
+}
+
+impl Drop for ServiceEventReceiver {
+    fn drop(&mut self) {
+        let service_id = std::mem::take(&mut self.service_id);
+        let id = self.id;
+        let _ = self.cmd_tx.try_send(Box::new(move |inner| {
+            if let Some(subs) = inner.external_service_subs.get_mut(&service_id) {
+                subs.retain(|sub| sub.id != id);
+                if subs.is_empty() {
+                    inner.external_service_subs.remove(&service_id);
+                }
+            }
+        }));
+    }
+}
+
+pub(super) struct ExternalServiceSubscription {
+    pub(super) id: u64,
+    pub(super) topics: BTreeSet<String>,
+    pub(super) tx: async_channel::Sender<ServiceStreamItem>,
+}
+
 pub(super) enum OutboundCommand {
     InvokeAction { action_id: String },
     ServiceCall(ServiceCallRequest),
@@ -182,7 +222,7 @@ pub struct MountedPaneState {
 
 pub(super) struct ServiceSubscription {
     pub(super) plugin_id: String,
-    generation: Uuid,
+    pub(super) generation: Uuid,
     pub(super) topics: BTreeSet<String>,
 }
 
@@ -219,6 +259,31 @@ pub trait ExtensionHostMediator: Send + Sync {
         Err(ProtocolFault::new(
             "UnsupportedCapability",
             "remote service bus is unavailable on this host",
+        ))
+    }
+
+    fn subscribe_remote_service(
+        &self,
+        _caller_plugin_id: &str,
+        _host_id: Uuid,
+        _service_id: &str,
+        _topics: Vec<String>,
+    ) -> std::result::Result<(), ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "remote service event streaming is unavailable on this host",
+        ))
+    }
+
+    fn unsubscribe_remote_service(
+        &self,
+        _caller_plugin_id: &str,
+        _host_id: Uuid,
+        _service_id: &str,
+    ) -> std::result::Result<(), ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "remote service event streaming is unavailable on this host",
         ))
     }
 
@@ -306,10 +371,13 @@ pub(super) struct ServerInner {
     pub(super) mounted_panes: HashMap<Uuid, MountedPaneState>,
     pub(super) pending_actions: HashMap<String, Vec<String>>,
     pub(super) notification_rates: HashMap<String, VecDeque<Instant>>,
-    service_providers: HashMap<String, (String, Uuid)>,
-    service_subscriptions: HashMap<String, Vec<ServiceSubscription>>,
+    pub(super) service_providers: HashMap<String, (String, Uuid)>,
+    pub(super) service_subscriptions: HashMap<String, Vec<ServiceSubscription>>,
+    pub(super) remote_service_subscriptions: HashMap<(Uuid, String), Vec<ServiceSubscription>>,
+    pub(super) external_service_subs: HashMap<String, Vec<ExternalServiceSubscription>>,
+    pub(super) next_external_sub_id: u64,
     pub(super) pending_service_calls: HashMap<String, PendingServiceCall>,
-    service_event_seq: u64,
+    pub(super) service_event_seq: u64,
     events_version: corvid_async::watch::Sender<u64>,
     events_tx: async_channel::Sender<ExtensionHostEvent>,
 }
@@ -410,6 +478,9 @@ impl ExtensionServer {
             notification_rates: HashMap::new(),
             service_providers: HashMap::new(),
             service_subscriptions: HashMap::new(),
+            remote_service_subscriptions: HashMap::new(),
+            external_service_subs: HashMap::new(),
+            next_external_sub_id: 1,
             pending_service_calls: HashMap::new(),
             service_event_seq: 0,
             events_version: events_version.clone(),

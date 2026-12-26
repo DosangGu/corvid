@@ -489,6 +489,7 @@ mod tests {
             workspace_id: Uuid::from_u128(10),
             tab_id: Uuid::from_u128(20),
             terminal_id: Some(Uuid::from_u128(30)),
+            workspace_label: None,
             pane_title: Some("Pane".into()),
             is_live: true,
             program_status: app.map(|app| ProgramStatusSummary {

@@ -221,6 +221,8 @@ pub(crate) struct Workspaces {
     host: Option<HostConfig>,
     plugins: crate::plugins::PluginBridge,
     snapshots: Option<Arc<crate::sync::cold_snapshots::ColdSnapshotManager>>,
+    host_id: Option<String>,
+    runtime_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -388,7 +390,19 @@ impl Workspaces {
             host: None,
             plugins: crate::plugins::PluginBridge::default(),
             snapshots,
+            host_id: None,
+            runtime_dir: None,
         }
+    }
+
+    pub(crate) fn with_pty_context(
+        mut self,
+        host_id: String,
+        runtime_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.host_id = Some(host_id);
+        self.runtime_dir = runtime_dir;
+        self
     }
 
     pub(crate) fn subscribe_display(
@@ -514,6 +528,8 @@ impl Workspaces {
             host: self.host.clone(),
             plugins: self.plugins.clone(),
             snapshots: self.snapshots.clone(),
+            host_id: self.host_id.clone(),
+            runtime_dir: self.runtime_dir.clone(),
         }
     }
 

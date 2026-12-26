@@ -498,16 +498,23 @@ impl HostClient {
         .await
     }
 
-    fn subscribe_service_body(service_id: &str, topics: &[&str]) -> Body {
+    fn subscribe_service_body(
+        service_id: &str,
+        topics: &[&str],
+        host_id: Option<Uuid>,
+        unsubscribe: bool,
+    ) -> Body {
         Body::SubscribeService(SubscribeService {
             service_id: service_id.to_owned(),
             topics: topics.iter().map(|s| (*s).to_owned()).collect(),
+            host_id: host_id.map(|id| id.to_string()),
+            unsubscribe,
         })
     }
 
     pub fn subscribe_service(&self, service_id: &str, topics: &[&str]) -> Result<(), SdkError> {
         self.call_rpc_sync(
-            Self::subscribe_service_body(service_id, topics),
+            Self::subscribe_service_body(service_id, topics, None, false),
             decode_unit,
         )
     }
@@ -518,7 +525,70 @@ impl HostClient {
         topics: &[&str],
     ) -> Result<(), SdkError> {
         self.call_rpc_async(
-            Self::subscribe_service_body(service_id, topics),
+            Self::subscribe_service_body(service_id, topics, None, false),
+            decode_unit,
+        )
+        .await
+    }
+
+    pub fn subscribe_service_on_host(
+        &self,
+        host_id: Uuid,
+        service_id: &str,
+        topics: &[&str],
+    ) -> Result<(), SdkError> {
+        self.call_rpc_sync(
+            Self::subscribe_service_body(service_id, topics, Some(host_id), false),
+            decode_unit,
+        )
+    }
+
+    pub async fn subscribe_service_on_host_async(
+        &self,
+        host_id: Uuid,
+        service_id: &str,
+        topics: &[&str],
+    ) -> Result<(), SdkError> {
+        self.call_rpc_async(
+            Self::subscribe_service_body(service_id, topics, Some(host_id), false),
+            decode_unit,
+        )
+        .await
+    }
+
+    pub fn unsubscribe_service(&self, service_id: &str) -> Result<(), SdkError> {
+        self.call_rpc_sync(
+            Self::subscribe_service_body(service_id, &[], None, true),
+            decode_unit,
+        )
+    }
+
+    pub async fn unsubscribe_service_async(&self, service_id: &str) -> Result<(), SdkError> {
+        self.call_rpc_async(
+            Self::subscribe_service_body(service_id, &[], None, true),
+            decode_unit,
+        )
+        .await
+    }
+
+    pub fn unsubscribe_service_on_host(
+        &self,
+        host_id: Uuid,
+        service_id: &str,
+    ) -> Result<(), SdkError> {
+        self.call_rpc_sync(
+            Self::subscribe_service_body(service_id, &[], Some(host_id), true),
+            decode_unit,
+        )
+    }
+
+    pub async fn unsubscribe_service_on_host_async(
+        &self,
+        host_id: Uuid,
+        service_id: &str,
+    ) -> Result<(), SdkError> {
+        self.call_rpc_async(
+            Self::subscribe_service_body(service_id, &[], Some(host_id), true),
             decode_unit,
         )
         .await
@@ -1325,6 +1395,10 @@ async fn run_host_session(
                     }
                     Some(Body::ServiceEventBatch(batch)) => {
                         for ev in batch.events {
+                            let host_id = ev
+                                .host_id
+                                .as_deref()
+                                .and_then(|raw| Uuid::parse_str(raw).ok());
                             stage_event(
                                 &event_tx,
                                 &event_rx,
@@ -1333,11 +1407,16 @@ async fn run_host_session(
                                     topic: ev.topic,
                                     payload_json: ev.payload_json,
                                     sequence: ev.sequence,
+                                    host_id,
                                 }),
                             );
                         }
                     }
                     Some(Body::ServiceProviderChanged(changed)) => {
+                        let host_id = changed
+                            .host_id
+                            .as_deref()
+                            .and_then(|raw| Uuid::parse_str(raw).ok());
                         stage_event(
                             &event_tx,
                             &event_rx,
@@ -1345,6 +1424,7 @@ async fn run_host_session(
                                 service_id: changed.service_id,
                                 available: changed.available,
                                 provider_plugin_id: changed.provider_plugin_id,
+                                host_id,
                             },
                         );
                     }

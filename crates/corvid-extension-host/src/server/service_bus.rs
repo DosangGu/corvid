@@ -6,10 +6,12 @@ use compio::runtime::spawn;
 use corvid_hub::{HubActionHandler, HubHandle};
 
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{ServiceCallRequest, ServiceProviderChanged, ServiceResponse};
+use corvid_protocol::wire::{
+    ServiceCallRequest, ServiceEventBatch, ServiceProviderChanged, ServiceResponse,
+};
 use corvid_protocol::{
-    COMMAND_TIMEOUT, MAX_SERVICE_PAYLOAD_BYTES, ProtocolFault, valid_service_id,
-    valid_service_method,
+    COMMAND_TIMEOUT, MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB, ProtocolFault,
+    valid_service_id, valid_service_method, valid_service_topic,
 };
 use uuid::Uuid;
 
@@ -19,9 +21,11 @@ use crate::host::{CommandEntryState, ExtensionRegistry};
 use crate::permissions::PluginPermission;
 
 use super::{
-    ExtensionHostMediator, ExtensionServerHandle, MAX_PENDING_ACTIONS_PER_PLUGIN,
-    MAX_PENDING_SERVICE_CALLS_PER_PEER, OutboundCommand, OutboundPair, PeerEntry,
-    PendingServiceCall, ReplyCommand, ReplyPair, ServerInner, ServiceCallOrigin,
+    ExtensionHostMediator, ExtensionServerHandle, ExternalServiceSubscription,
+    MAX_PENDING_ACTIONS_PER_PLUGIN, MAX_PENDING_SERVICE_CALLS_PER_PEER,
+    MAX_SUBSCRIBERS_PER_SERVICE, OutboundCommand, OutboundPair, PeerEntry, PendingServiceCall,
+    ReplyCommand, ReplyPair, ServerInner, ServiceCallOrigin, ServiceEventReceiver,
+    ServiceStreamItem,
 };
 
 impl ExtensionServerHandle {
@@ -40,6 +44,137 @@ impl ExtensionServerHandle {
     pub fn set_require_auth_token(&self, required: bool) {
         self.send_state(move |inner| {
             inner.require_auth_token = required;
+        });
+    }
+
+    pub fn subscribe_service_stream(
+        &self,
+        service_id: &str,
+        topics: Vec<String>,
+    ) -> std::result::Result<ServiceEventReceiver, ProtocolFault> {
+        if !valid_service_id(service_id)
+            || topics.len() > MAX_SERVICE_TOPICS_PER_SUB
+            || topics.iter().any(|t| !valid_service_topic(t))
+        {
+            return Err(ProtocolFault::new(
+                "InvalidArgument",
+                "invalid service stream subscription",
+            ));
+        }
+        let service_id_owned = service_id.to_owned();
+        let topic_set: std::collections::BTreeSet<String> = topics.into_iter().collect();
+        let (tx, rx) = async_channel::bounded::<ServiceStreamItem>(64);
+        let tx_sub = tx.clone();
+        let (sub_id, initial) =
+            self.with_state(move |inner| {
+                let subs = inner
+                    .external_service_subs
+                    .entry(service_id_owned.clone())
+                    .or_default();
+                if subs.len() >= MAX_SUBSCRIBERS_PER_SERVICE {
+                    return Err(ProtocolFault::new(
+                        "ResourceExhausted",
+                        "external service subscriber limit reached",
+                    ));
+                }
+                let id = inner.next_external_sub_id;
+                inner.next_external_sub_id = inner.next_external_sub_id.saturating_add(1);
+                subs.push(ExternalServiceSubscription {
+                    id,
+                    topics: topic_set,
+                    tx: tx_sub,
+                });
+                let active_provider = inner.service_providers.get(&service_id_owned).and_then(
+                    |(prov_id, prov_gen)| {
+                        inner
+                            .peers
+                            .get(prov_id)
+                            .filter(|p| p.generation == *prov_gen && !p.tx.is_closed())
+                            .map(|_| prov_id.clone())
+                    },
+                );
+                Ok((id, active_provider))
+            })?;
+        if let Some(prov_id) = initial {
+            let _ = tx.try_send(ServiceStreamItem::ProviderChanged(ServiceProviderChanged {
+                service_id: service_id.to_owned(),
+                available: true,
+                provider_plugin_id: Some(prov_id),
+                host_id: None,
+            }));
+        }
+        Ok(ServiceEventReceiver {
+            service_id: service_id.to_owned(),
+            id: sub_id,
+            rx,
+            cmd_tx: self.cmd_tx.clone(),
+        })
+    }
+
+    pub fn deliver_remote_service_events(&self, host_id: Uuid, mut batch: ServiceEventBatch) {
+        let host_id_str = host_id.to_string();
+        for ev in &mut batch.events {
+            ev.host_id = Some(host_id_str.clone());
+        }
+        self.send_state(move |inner| {
+            let mut by_peer: std::collections::HashMap<
+                String,
+                (
+                    async_channel::Sender<OutboundCommand>,
+                    Vec<corvid_protocol::wire::ServiceEventItem>,
+                ),
+            > = std::collections::HashMap::new();
+            for ev in batch.events {
+                let key = (host_id, ev.service_id.clone());
+                let Some(subs) = inner.remote_service_subscriptions.get(&key) else {
+                    continue;
+                };
+                for sub in subs {
+                    if !sub.topics.is_empty() && !sub.topics.contains(&ev.topic) {
+                        continue;
+                    }
+                    if let Some(peer) = inner.peers.get(&sub.plugin_id)
+                        && peer.generation == sub.generation
+                        && !peer.tx.is_closed()
+                    {
+                        by_peer
+                            .entry(sub.plugin_id.clone())
+                            .or_insert_with(|| (peer.tx.clone(), Vec::new()))
+                            .1
+                            .push(ev.clone());
+                    }
+                }
+            }
+            for (_, (tx, events)) in by_peer {
+                if !events.is_empty() {
+                    let _ =
+                        tx.try_send(OutboundCommand::ServiceEvents(ServiceEventBatch { events }));
+                }
+            }
+        });
+    }
+
+    pub fn deliver_remote_service_provider_changed(
+        &self,
+        host_id: Uuid,
+        mut changed: ServiceProviderChanged,
+    ) {
+        changed.host_id = Some(host_id.to_string());
+        self.send_state(move |inner| {
+            let key = (host_id, changed.service_id.clone());
+            let Some(subs) = inner.remote_service_subscriptions.get(&key) else {
+                return;
+            };
+            for sub in subs {
+                if let Some(peer) = inner.peers.get(&sub.plugin_id)
+                    && peer.generation == sub.generation
+                    && !peer.tx.is_closed()
+                {
+                    let _ = peer
+                        .tx
+                        .try_send(OutboundCommand::ServiceProviderChanged(changed.clone()));
+                }
+            }
         });
     }
 
@@ -513,6 +648,12 @@ pub(super) fn cleanup_peer_services(
         .collect();
     for svc in owned_services {
         inner.service_providers.remove(&svc);
+        let changed = ServiceProviderChanged {
+            service_id: svc.clone(),
+            available: false,
+            provider_plugin_id: None,
+            host_id: None,
+        };
         if let Some(subs) = inner.service_subscriptions.get(&svc) {
             for sub in subs {
                 if sub.plugin_id == plugin_id && sub.generation == generation {
@@ -524,13 +665,16 @@ pub(super) fn cleanup_peer_services(
                 {
                     outbound.push((
                         peer.tx.clone(),
-                        OutboundCommand::ServiceProviderChanged(ServiceProviderChanged {
-                            service_id: svc.clone(),
-                            available: false,
-                            provider_plugin_id: None,
-                        }),
+                        OutboundCommand::ServiceProviderChanged(changed.clone()),
                     ));
                 }
+            }
+        }
+        if let Some(ext_subs) = inner.external_service_subs.get(&svc) {
+            for sub in ext_subs {
+                let _ = sub
+                    .tx
+                    .try_send(ServiceStreamItem::ProviderChanged(changed.clone()));
             }
         }
     }
@@ -589,6 +733,29 @@ pub(super) fn cleanup_peer_services(
     inner
         .service_subscriptions
         .retain(|_, subs| !subs.is_empty());
+
+    let mut dropped_remote = Vec::new();
+    for ((host_id, service_id), subs) in &mut inner.remote_service_subscriptions {
+        let before = subs.len();
+        subs.retain(|sub| !(sub.plugin_id == plugin_id && sub.generation == generation));
+        if before != subs.len() && subs.is_empty() {
+            dropped_remote.push((*host_id, service_id.clone()));
+        }
+    }
+    inner
+        .remote_service_subscriptions
+        .retain(|_, subs| !subs.is_empty());
+    if !dropped_remote.is_empty() {
+        let mediator = Arc::clone(&inner.mediator);
+        let caller = plugin_id.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("corvid-remote-unsub".into())
+            .spawn(move || {
+                for (host_id, service_id) in dropped_remote {
+                    let _ = mediator.unsubscribe_remote_service(&caller, host_id, &service_id);
+                }
+            });
+    }
 
     let removed_commands = inner
         .dynamic_commands

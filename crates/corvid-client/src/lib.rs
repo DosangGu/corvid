@@ -33,8 +33,8 @@ pub use control::{clients, host, ping, status, workspaces};
 #[cfg(windows)]
 pub use transport::endpoint::check_system_openssh;
 pub use transport::endpoint::{
-    ControlEndpoint, DaemonInstallation, HostPlatform, InteractiveConnection, RemoteHost, SshAlias,
-    WslDistribution,
+    ControlEndpoint, DaemonInstallation, HostPlatform, InteractiveConnection, RemoteHost,
+    RemoteServiceStream, RemoteServiceStreamEvent, SshAlias, WslDistribution,
 };
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use transport::runtime::{daemon_missing, runtime_path, tui_runtime};

@@ -150,6 +150,7 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                         terminal_id: Some(term_a),
                         workspace_id: Uuid::new_v4(),
                         tab_id: Uuid::new_v4(),
+                        workspace_label: None,
                         pane_title: Some("Claude Code".to_owned()),
                         is_live: true,
                         program_status: Some(ProgramStatus {
@@ -174,6 +175,7 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                         terminal_id: None,
                         workspace_id: empty_ws,
                         tab_id: empty_tab,
+                        workspace_label: None,
                         pane_title: Some("Rebooted Claude".to_owned()),
                         is_live: false,
                         program_status: None,
@@ -348,6 +350,7 @@ fn packaged_ai_agents_binary_serves_launcher_and_deck_cards_from_clean_install()
                     terminal_id: Some(term_b),
                     workspace_id: Uuid::new_v4(),
                     tab_id: Uuid::new_v4(),
+                    workspace_label: None,
                     pane_title: Some("Codex".to_owned()),
                     is_live: true,
                     program_status: Some(ProgramStatus {
@@ -495,6 +498,7 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
                         terminal_id: Some(Uuid::new_v4()),
                         workspace_id: ws,
                         tab_id: tab,
+                        workspace_label: None,
                         pane_title: Some("Claude OSC 7501".into()),
                         is_live: true,
                         program_status: Some(ProgramStatus {
@@ -531,6 +535,7 @@ fn packaged_ai_agents_persists_saved_sessions_across_restart() {
                         terminal_id: Some(Uuid::new_v4()),
                         workspace_id: ws,
                         tab_id: tab,
+                        workspace_label: None,
                         pane_title: Some("Codex UserVar".into()),
                         is_live: true,
                         program_status: None,

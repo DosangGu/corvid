@@ -460,6 +460,8 @@ async fn service_bus_routes_calls_events_permissions_and_hot_reload_notification
             Body::SubscribeService(SubscribeService {
                 service_id: "ai.agents.v1".into(),
                 topics: vec!["agents.updated".into()],
+                host_id: None,
+                unsubscribe: false,
             }),
         ))
         .await
@@ -1676,6 +1678,7 @@ async fn extension_server_enforces_read_terminals_and_redacts_user_vars_without_
                     terminal_id: Some(Uuid::new_v4()),
                     workspace_id: Uuid::new_v4(),
                     tab_id: Uuid::new_v4(),
+                    workspace_label: None,
                     pane_title: Some("Claude".into()),
                     is_live: true,
                     program_status: None,
@@ -2418,6 +2421,7 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
                     workspace_id: Uuid::new_v4(),
                     tab_id: Uuid::new_v4(),
                     terminal_id: Some(term),
+                    workspace_label: None,
                     pane_title: None,
                     is_live: true,
                     program_status: None,

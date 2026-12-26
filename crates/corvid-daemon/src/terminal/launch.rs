@@ -40,6 +40,19 @@ pub(crate) struct LaunchScope {
     pub(crate) host: Option<HostConfig>,
     pub(crate) plugins: crate::plugins::PluginBridge,
     pub(crate) snapshots: Option<Arc<crate::sync::cold_snapshots::ColdSnapshotManager>>,
+    pub(crate) host_id: Option<String>,
+    pub(crate) runtime_dir: Option<PathBuf>,
+}
+
+pub(crate) fn apply_pty_context_env(command: &mut CommandBuilder, scope: &LaunchScope) {
+    command.env("CORVID_WORKSPACE_ID", scope.location.workspace.to_string());
+    command.env("CORVID_PANE_ID", scope.location.pane.to_string());
+    if let Some(host_id) = scope.host_id.as_deref().filter(|id| !id.is_empty()) {
+        command.env("CORVID_HOST_ID", host_id);
+    }
+    if let Some(runtime_dir) = scope.runtime_dir.as_deref() {
+        command.env("CORVID_RUNTIME_DIR", runtime_dir.as_os_str());
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -138,7 +151,8 @@ impl TerminalProcess {
         } else {
             None
         };
-        let command = launch.into_command(launcher);
+        let mut command = launch.into_command(launcher);
+        apply_pty_context_env(&mut command, scope);
         let session = Backend::start(scope.host.as_ref(), id, command, viewport, cold_seed)?;
         let process = Self::started(&session, scope, id);
         Ok((session, process, shell))

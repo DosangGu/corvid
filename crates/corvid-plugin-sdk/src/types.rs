@@ -34,6 +34,8 @@ pub struct ServiceEvent {
     pub topic: String,
     pub payload_json: Vec<u8>,
     pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +184,7 @@ pub enum HostEvent {
         service_id: String,
         available: bool,
         provider_plugin_id: Option<String>,
+        host_id: Option<Uuid>,
     },
     HubEvents(Vec<HubEvent>),
     Pane(crate::pane::PaneHostEvent),

@@ -40,6 +40,7 @@ fn sample_terminal(
         terminal_id: Some(terminal_id),
         workspace_id: Uuid::new_v4(),
         tab_id: Uuid::new_v4(),
+        workspace_label: None,
         pane_title: Some("Aider Session".to_owned()),
         is_live: true,
         program_status: Some(ProgramStatus {
@@ -88,6 +89,7 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
         terminal_id: None,
         workspace_id: Uuid::new_v4(),
         tab_id: Uuid::new_v4(),
+        workspace_label: None,
         pane_title: Some("Saved Claude".to_owned()),
         is_live: false,
         program_status: None,

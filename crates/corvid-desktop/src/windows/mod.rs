@@ -1322,8 +1322,12 @@ impl DesktopWindows {
         update: crate::connection::snapshot_hub::SnapshotUpdate,
         cx: &mut App,
     ) {
+        let is_ready = update.status == crate::connection::snapshot_hub::WatchStatus::Ready;
         let effects = {
             let plugins_guard = self.0.plugins.borrow();
+            if is_ready && let Some(services) = plugins_guard.as_ref() {
+                services.remote_service_events.notify_host_online(host_id);
+            }
             let hub = plugins_guard.as_ref().map(|s| &s.hub_handle);
             self.0
                 .host_registry
@@ -1525,6 +1529,7 @@ impl DesktopWindows {
         }
         pending.extend(self.0.host_registry.borrow_mut().take_shutdown_watchers());
         if let Some(mut services) = self.0.plugins.borrow_mut().take() {
+            services.remote_service_events.shutdown();
             services.supervisor_stop.take();
             let hub_stop = services.hub_stop.take();
             let extension_stop = services.extension_stop.take();

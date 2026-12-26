@@ -410,6 +410,147 @@ impl ControlEndpoint {
             _ => bail!("unexpected response to WorkspaceGitQueryRequest"),
         }
     }
+
+    pub async fn subscribe_remote_service_stream(
+        &self,
+        caller_plugin_id: Option<&str>,
+        host_id: Option<Uuid>,
+        service_id: &str,
+        topics: &[String],
+    ) -> Result<RemoteServiceStream> {
+        let conn = self
+            .connect(
+                corvid_protocol::REMOTE_SERVICE_EVENTS_CAPABILITY,
+                caller_plugin_id.map(str::to_owned),
+            )
+            .await?;
+        ensure!(
+            conn.wire
+                .session
+                .capabilities
+                .iter()
+                .any(|cap| cap == corvid_protocol::REMOTE_SERVICE_EVENTS_CAPABILITY),
+            ProtocolFault::new(
+                "UnsupportedCapability",
+                "target host daemon does not support remote service event streaming"
+            )
+        );
+        let mut stream = RemoteServiceStream {
+            wire: conn.wire,
+            pending_events: std::collections::VecDeque::new(),
+        };
+        stream.subscribe(host_id, service_id, topics).await?;
+        Ok(stream)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RemoteServiceStreamEvent {
+    Events(corvid_protocol::wire::ServiceEventBatch),
+    ProviderChanged(corvid_protocol::wire::ServiceProviderChanged),
+}
+
+pub struct RemoteServiceStream {
+    wire: Wire,
+    pending_events: std::collections::VecDeque<RemoteServiceStreamEvent>,
+}
+
+impl RemoteServiceStream {
+    pub fn session(&self) -> &Session {
+        &self.wire.session
+    }
+
+    pub async fn subscribe(
+        &mut self,
+        host_id: Option<Uuid>,
+        service_id: &str,
+        topics: &[String],
+    ) -> Result<()> {
+        self.exchange_ack(Body::SubscribeRemoteService(
+            corvid_protocol::wire::SubscribeRemoteService {
+                service_id: service_id.to_owned(),
+                topics: topics.to_vec(),
+                host_id: host_id.map(|id| id.to_string()),
+            },
+        ))
+        .await
+    }
+
+    pub async fn unsubscribe(&mut self, host_id: Option<Uuid>, service_id: &str) -> Result<()> {
+        self.exchange_ack(Body::UnsubscribeRemoteService(
+            corvid_protocol::wire::UnsubscribeRemoteService {
+                service_id: service_id.to_owned(),
+                host_id: host_id.map(|id| id.to_string()),
+            },
+        ))
+        .await
+    }
+
+    pub async fn ping(&mut self) -> Result<()> {
+        self.exchange_ack(Body::Ping(corvid_protocol::wire::Ping {}))
+            .await
+    }
+
+    pub async fn next_event(&mut self) -> Result<Option<RemoteServiceStreamEvent>> {
+        if let Some(ev) = self.pending_events.pop_front() {
+            return Ok(Some(ev));
+        }
+        loop {
+            let Some(env) = self.wire.reader.next_envelope().await? else {
+                return Ok(None);
+            };
+            self.wire.session.validate_scope(&env)?;
+            match env.body {
+                Some(Body::ServiceEventBatch(batch)) => {
+                    return Ok(Some(RemoteServiceStreamEvent::Events(batch)));
+                }
+                Some(Body::ServiceProviderChanged(changed)) => {
+                    return Ok(Some(RemoteServiceStreamEvent::ProviderChanged(changed)));
+                }
+                Some(Body::Error(err)) => return Err(ProtocolFault::from_wire(&err).into()),
+                Some(Body::Pong(_)) | None => continue,
+                Some(_) => continue,
+            }
+        }
+    }
+
+    async fn exchange_ack(&mut self, body: Body) -> Result<()> {
+        let req_id = Uuid::new_v4().to_string();
+        let env = self.wire.session.envelope(Some(req_id.clone()), body);
+        timeout(COMMAND_TIMEOUT, self.wire.writer.envelope(&env)).await??;
+        loop {
+            let reply = timeout(COMMAND_TIMEOUT, self.wire.reader.next_envelope())
+                .await??
+                .ok_or_else(|| {
+                    ProtocolFault::new("Offline", "daemon closed remote service event stream")
+                })?;
+            self.wire.session.validate_scope(&reply)?;
+            if reply.request_id.is_none() {
+                match reply.body {
+                    Some(Body::ServiceEventBatch(batch)) => {
+                        self.pending_events
+                            .push_back(RemoteServiceStreamEvent::Events(batch));
+                        continue;
+                    }
+                    Some(Body::ServiceProviderChanged(changed)) => {
+                        self.pending_events
+                            .push_back(RemoteServiceStreamEvent::ProviderChanged(changed));
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
+            ensure!(
+                reply.request_id.as_deref() == Some(req_id.as_str()),
+                "remote service stream response ID mismatch"
+            );
+            match reply.body {
+                Some(Body::Pong(_)) => return Ok(()),
+                Some(Body::Error(err)) => return Err(ProtocolFault::from_wire(&err).into()),
+                _ => bail!("unexpected response on remote service event stream"),
+            }
+        }
+    }
 }
 
 fn relay_failure(diagnostic: &[u8]) -> ProtocolFault {

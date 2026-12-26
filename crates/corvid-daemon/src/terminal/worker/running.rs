@@ -159,7 +159,8 @@ impl Running {
         cold_seed: Option<crate::sync::cold_snapshots::ColdSnapshotSeed>,
     ) -> Result<Backend> {
         let cwd = launch.cwd.clone();
-        let command = launch.into_command()?;
+        let mut command = launch.into_command()?;
+        super::super::launch::apply_pty_context_env(&mut command, scope);
         let session = Backend::start(scope.host.as_ref(), id, command, viewport, cold_seed);
         if let Ok(ref started) = session {
             let location = scope.location;

@@ -296,6 +296,8 @@ pub struct TerminalInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane_title: Option<String>,
     pub is_live: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +325,7 @@ impl From<HubTerminalRecord> for TerminalInfo {
             workspace_id: value.workspace_id,
             tab_id: value.tab_id,
             terminal_id: value.terminal_id,
+            workspace_label: value.workspace_label,
             pane_title: value.pane_title,
             is_live: value.is_live,
             program_status: value.program_status.map(ProgramStatusSummary::from),
@@ -431,6 +434,7 @@ mod tests {
                 workspace_id: Uuid::new_v4(),
                 tab_id: Uuid::new_v4(),
                 terminal_id: Some(terminal_id),
+                workspace_label: Some("main".to_owned()),
                 pane_title: Some("shell".to_owned()),
                 is_live: true,
                 program_status: Some(corvid_protocol::wire::ProgramStatus {
@@ -473,10 +477,19 @@ mod tests {
             },
         ));
         let term_json = serde_json::to_string(&term_event).unwrap();
+        assert!(term_json.contains(r#""workspace_label":"main""#));
         assert_eq!(
             serde_json::from_str::<HubEvent>(&term_json).unwrap(),
             term_event
         );
+
+        let mut no_label_term = match term_event {
+            HubEvent::TerminalUpserted(t) => t,
+            _ => unreachable!(),
+        };
+        no_label_term.workspace_label = None;
+        let no_label_json = serde_json::to_string(&no_label_term).unwrap();
+        assert!(!no_label_json.contains("workspace_label"));
 
         let removed_term =
             HubEvent::from(crate::state::HubEvent::TerminalRemoved(HubTerminalKey {

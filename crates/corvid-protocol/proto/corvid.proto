@@ -149,6 +149,10 @@ message Envelope {
     PaneInputEvent pane_input_event = 288;
     PaneHostRequest pane_host_request = 289;
     PaneHostResponse pane_host_response = 290;
+
+    // Cross-host ServiceEvent streaming (tags 291..=292)
+    SubscribeRemoteService subscribe_remote_service = 291;
+    UnsubscribeRemoteService unsubscribe_remote_service = 292;
   }
 }
 
@@ -1068,6 +1072,7 @@ message HubTerminalRecord {
   optional uint64 program_status_observed_unix_ms = 15;
   optional uint64 last_input_unix_ms = 16;
   optional TerminalNotificationObservation last_notification = 17;
+  optional string workspace_label = 18;
 }
 
 message HubEventItem {
@@ -1180,6 +1185,8 @@ message ServiceResponse {
 message SubscribeService {
   string service_id = 1;
   repeated string topics = 2;
+  optional string host_id = 3;
+  bool unsubscribe = 4;
 }
 
 message ServiceEventItem {
@@ -1187,6 +1194,7 @@ message ServiceEventItem {
   string topic = 2;
   bytes payload_json = 3;
   uint64 sequence = 4;
+  optional string host_id = 5;
 }
 
 message PublishServiceEvent {
@@ -1203,6 +1211,18 @@ message ServiceProviderChanged {
   string service_id = 1;
   bool available = 2;
   optional string provider_plugin_id = 3;
+  optional string host_id = 4;
+}
+
+message SubscribeRemoteService {
+  string service_id = 1;
+  repeated string topics = 2;
+  optional string host_id = 3;
+}
+
+message UnsubscribeRemoteService {
+  string service_id = 1;
+  optional string host_id = 2;
 }
 
 message PluginCommandContribution {

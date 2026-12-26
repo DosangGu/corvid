@@ -221,6 +221,35 @@ impl PluginBridge {
             .call_service_from_host(caller_plugin_id, service_id, method, payload_json)
             .await
     }
+
+    pub(crate) fn subscribe_service_stream(
+        &self,
+        service_id: &str,
+        topics: Vec<String>,
+    ) -> std::result::Result<corvid_extension_host::ServiceEventReceiver, ProtocolFault> {
+        let ext_handle = {
+            let guard = self.inner.lock().unwrap();
+            let Some(inner) = guard.as_ref() else {
+                return Err(ProtocolFault::new(
+                    "ServiceUnavailable",
+                    "plugin host is unavailable",
+                ));
+            };
+            inner.ext_handle.clone()
+        };
+        ext_handle.subscribe_service_stream(service_id, topics)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn attach_ext_for_test(&self, ext_handle: ExtensionServerHandle) {
+        let (spawn_tx, _spawn_rx) = async_channel::bounded(1);
+        self.attach(Arc::new(PluginBridgeInner {
+            ext_handle,
+            spawn_tx,
+            pending_launches: Mutex::new(HashMap::new()),
+            next_waiter_id: AtomicU64::new(1),
+        }));
+    }
 }
 
 pub(crate) struct DaemonPlugins {

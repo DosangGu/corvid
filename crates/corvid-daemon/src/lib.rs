@@ -121,6 +121,20 @@ pub async fn run_native_with_options(
 const MAX_CONTROL_CONNECTIONS: usize = MAX_WATCHES + 8;
 const MAX_TUI_CONNECTIONS: usize = 8;
 
+pub(crate) fn non_default_runtime_dir(runtime_path: &Path) -> Option<std::path::PathBuf> {
+    if std::env::var_os("CORVID_RUNTIME_DIR").is_some() {
+        return Some(runtime_path.to_path_buf());
+    }
+    match corvid_protocol::paths::daemon_runtime(None) {
+        Ok(corvid_protocol::paths::DaemonRuntime::Default(default))
+            if default.path() == runtime_path =>
+        {
+            None
+        }
+        _ => Some(runtime_path.to_path_buf()),
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn run(
     runtime_path: &Path,
@@ -165,7 +179,11 @@ async fn serve_daemon(
         .collect();
     snapshot_manager.gc_on_startup(&valid_panes);
     let workspaces =
-        Workspaces::new_with_cold_snapshots(updates, Some(Arc::clone(&snapshot_manager)));
+        Workspaces::new_with_cold_snapshots(updates, Some(Arc::clone(&snapshot_manager)))
+            .with_pty_context(
+                identity.host_id.clone(),
+                non_default_runtime_dir(runtime_path),
+            );
     let workspaces = if autostarted {
         workspaces.enable_terminal_hosts(runtime.path())?
     } else {

@@ -6,6 +6,7 @@ use crate::wire::{
 };
 
 pub const MAX_SERVICES_PER_PLUGIN: usize = 8;
+pub const MAX_REMOTE_SERVICE_SUBSCRIPTIONS: usize = 32;
 pub const MAX_SERVICE_TOPICS_PER_SUB: usize = 32;
 pub const MAX_SERVICE_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_DYNAMIC_COMMANDS_PER_PLUGIN: usize = 64;

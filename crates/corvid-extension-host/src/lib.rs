@@ -51,7 +51,8 @@ pub use server::{
     ExtensionClientStream, ExtensionHostEvent, ExtensionHostMediator, ExtensionServer,
     ExtensionServerHandle, ExtensionServerStream, MountedPaneState, PluginLaunchTarget,
     PluginNotificationDismissRequest, PluginNotificationFocus, PluginNotificationRequest,
-    PluginPaneLaunchState, SessionRestoreRequest, UnavailableMediator, connect_extension,
+    PluginPaneLaunchState, ServiceEventReceiver, ServiceStreamItem, SessionRestoreRequest,
+    UnavailableMediator, connect_extension,
 };
 #[cfg(feature = "plugin-runtime")]
 pub use server::{http_proxy, storage};

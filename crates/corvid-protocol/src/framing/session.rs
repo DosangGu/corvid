@@ -337,7 +337,9 @@ impl Session {
                 | Body::WorkspaceReadFileRequest(_)
                 | Body::WorkspaceListDirRequest(_)
                 | Body::WorkspaceGitQueryRequest(_)
-                | Body::CallService(_),
+                | Body::CallService(_)
+                | Body::SubscribeRemoteService(_)
+                | Body::UnsubscribeRemoteService(_),
             ) => Ok(body),
             (PeerRole::Tui, Body::Attach(attach)) => {
                 match AttachRole::try_from(attach.requested_role) {
@@ -759,5 +761,51 @@ mod tests {
             }),
         );
         assert!(session.validate_request(&env).is_ok());
+    }
+
+    #[test]
+    fn control_role_allows_remote_service_event_rpcs_and_tui_rejects_them() {
+        let make_session = |role| Session {
+            role,
+            protocol_minor: PROTOCOL_MINOR,
+            host_id: "host-1".into(),
+            server_epoch: "epoch-1".into(),
+            controller_id: Some("ctrl".into()),
+            capabilities: vec![crate::REMOTE_SERVICE_EVENTS_CAPABILITY.into()],
+            daemon_version: None,
+            client_version: None,
+            min_compatible_client_version: None,
+        };
+        let control = make_session(PeerRole::Control);
+        let tui = make_session(PeerRole::Tui);
+
+        let sub = Body::SubscribeRemoteService(crate::wire::SubscribeRemoteService {
+            service_id: "ai.agents.v1".into(),
+            topics: vec!["agents.updated".into()],
+            host_id: None,
+        });
+        let unsub = Body::UnsubscribeRemoteService(crate::wire::UnsubscribeRemoteService {
+            service_id: "ai.agents.v1".into(),
+            host_id: None,
+        });
+
+        assert!(
+            control
+                .validate_request(&control.envelope(Some("r1".into()), sub.clone()))
+                .is_ok()
+        );
+        assert!(
+            control
+                .validate_request(&control.envelope(Some("r2".into()), unsub.clone()))
+                .is_ok()
+        );
+        assert!(
+            tui.validate_request(&tui.envelope(Some("r3".into()), sub))
+                .is_err()
+        );
+        assert!(
+            tui.validate_request(&tui.envelope(Some("r4".into()), unsub))
+                .is_err()
+        );
     }
 }
