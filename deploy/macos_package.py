@@ -67,6 +67,10 @@ def app_bundle(stage, version):
     binaries.mkdir(parents=True)
     for name in ["corvid", "corvidd", "corvid-desktop"]:
         shutil.move(stage / name, binaries / name)
+    guide_cli = stage / "corvid-guide"
+    has_guide_cli = guide_cli.exists()
+    if has_guide_cli:
+        shutil.move(guide_cli, binaries / "corvid-guide")
     plist(app, "Corvid", "corvid-desktop", "org.corvid.desktop", version)
     copy(stage / "package.json", app / "Contents/Resources/package.json")
     shutil.move(stage / "daemon", app / "Contents/Resources/daemon")
@@ -78,6 +82,8 @@ def app_bundle(stage, version):
     copy(stage / "STIX-OFL.txt", app / "Contents/Resources/STIX-OFL.txt")
     sign(binaries / "corvid")
     sign(binaries / "corvidd")
+    if has_guide_cli:
+        sign(binaries / "corvid-guide")
     build_relaunch_helper(app)
     # Remote runtime manifests describe the exact transferred bytes. Do not re-sign them.
     plugin = stage / "plugins/agent-deck/corvid-agent-deck"
@@ -107,6 +113,21 @@ def app_bundle(stage, version):
         if ai_license.exists():
             copy(ai_license, ai_dest / "LICENSE")
         sign(ai_dest / "corvid-ai-agents")
+    for folder, exe_name in [
+        ("code-guide", "corvid-code-guide"),
+        ("code-reader", "corvid-code-reader"),
+    ]:
+        src_bin = stage / f"plugins/{folder}/{exe_name}"
+        if src_bin.exists():
+            dest = app / f"Contents/Resources/plugins/{folder}"
+            copy(src_bin, dest / exe_name, True)
+            manifest_src = stage / f"plugins/{folder}/plugin.json"
+            if manifest_src.exists():
+                copy(manifest_src, dest / "plugin.json")
+            license_src = stage / f"plugins/{folder}/LICENSE"
+            if license_src.exists():
+                copy(license_src, dest / "LICENSE")
+            sign(dest / exe_name)
     if (stage / "plugins").exists():
         shutil.rmtree(stage / "plugins")
     shutil.rmtree(stage / "icons")

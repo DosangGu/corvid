@@ -5,7 +5,11 @@ use corvid_code_reader::{CODE_READER_PERMISSIONS, CODE_READER_PLUGIN_ID, CodeRea
 use corvid_plugin_sdk::{HostClient, PluginEnv, watch_host_liveness};
 
 #[derive(Parser)]
-#[command(name = "corvid-code-reader", about = "Corvid Code Reader plugin")]
+#[command(
+    name = "corvid-code-reader",
+    version,
+    about = "Corvid Code Reader plugin"
+)]
 struct Options {}
 
 fn main() -> Result<()> {
