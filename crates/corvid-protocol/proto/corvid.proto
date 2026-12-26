@@ -390,7 +390,7 @@ message LayoutNodeState {
   ProgramResumeInfo resume_info = 5;
   // Unix timestamp (seconds) of the latest saved cold snapshot for this pane.
   optional uint64 saved_snapshot_unix_secs = 6;
-  // Metadata for a host-rendered plugin pane (absent for terminal panes).
+  // Metadata for a plugin pane (absent for terminal panes).
   PluginPaneState plugin_pane = 7;
   oneof body {
     string pane_id = 1;

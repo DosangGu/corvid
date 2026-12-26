@@ -1,19 +1,18 @@
-# Host-Rendered Plugin Panes (`ui.pane`)
+# Plugin Panes (`ui.pane`)
 
 > Status: **Partially Implemented** (PR 1 of [#1079](https://github.com/DosangGu/corvid/issues/1079)).
 > See [Architecture Overview](overview.md) for layout ownership, [Plugin Access Architecture](plugins.md) for the security model,
 > and [IPC, Protocol, and Snapshot Consistency](protocol.md) for framing and capability negotiation.
 
-Host-rendered Plugin Panes allow out-of-process, OS-sandboxed Corvid plugins to occupy a pane inside Corvid's `Workspace → Tab → Split Tree → Pane` layout alongside ordinary terminals, without spawning a PTY or opening a separate OS window.
+Plugin Panes allow out-of-process, OS-sandboxed Corvid plugins to occupy a pane inside Corvid's `Workspace → Tab → Split Tree → Pane` layout alongside ordinary terminals, without spawning a PTY or opening a separate OS window.
 
 ## 1. Status Breakdown
 
 | Layer | Scope | Status |
 |---|---|---|
 | **PR 1 (Core, Protocol, Daemon, TUI)** | `PaneContent::Plugin`, `plugin_panes.v1`, `CreateView.plugin_pane`, `UpdatePluginPane`, writer-lease fencing, non-exclusive multi-viewer access, persistence, and TUI fallback placeholder | **Implemented** |
-| **PR 2 (ExtensionHost & SDK)** | `PluginPermission::UiPane`, `PluginKind::Pane`, `contributions.panes`, lazy-spawn `AttachPluginPane` / `DetachPluginPane`, `UpsertPaneView`, chunked `UpsertPaneBuffer`, `PaneInteractionEvent` | Planned |
-| **PR 3 (Desktop Mount & Core Widgets)** | GPUI mounting inside `WorkspaceView::panes`, core declarative widgets (`Split`, `Stack`, `Tabs`, `Toolbar`, `Banner`, `Button`, `Toggle`, `Select`, `TextInput`, `ListTree`, `Markdown`, `EmptyState`), missing-plugin placeholder | Planned |
-| **PR 4 (Virtualized Code/Diff Canvases)** | Virtualized GPUI `CodeCanvas` and `DiffCanvas`, `SyntaxPalette`, spotlighting/dimming, collapsible inline callouts, drag line-range selection | Planned |
+| **PR 2 (Offscreen Surface Protocol, RAM SHM, Sandbox, ExtensionHost & SDK)** | `SandboxProfile::OffscreenPane`, cross-platform RAM double-buffered SHM, `extension_plugin_panes.v1` (`PluginPermission::UiPane`, `PluginKind::Pane`, `contributions.panes`, lazy spawn, `ConfigurePaneSurface` / `PresentPaneFrame` / `PaneFrameAck` / `PaneInputEvent` / `PaneHostRequest`), and framework-neutral `corvid-plugin-sdk::pane` (`PaneSurface`) with a minimal software-rendered test plugin | Planned |
+| **PR 3 (Desktop GPUI Surface Compositor & Input/IME Bridge)** | `PluginPaneView` mounting inside `WorkspaceView::panes`, `dirty_rects` → `Arc<gpui::RenderImage>` → `window.paint_image` / `drop_image` (zero Airspace bugs), `PaneFrameAck` pacing, global shortcut & `Ctrl+]` leader interception, full pointer/key/clipboard/IME (`InputHandler` + `ime_cursor_rect`) bridge, theme/DPI sync, missing/crashed placeholder cards, and TUI `status_summary` display | Planned |
 
 ## 2. Implemented Architecture (`plugin_panes.v1`)
 
@@ -53,8 +52,14 @@ Advertised via `PLUGIN_PANES_CAPABILITY = "plugin_panes.v1"`:
 
 For terminal clients (`!workspace_ui`) attached to a plugin pane, `Composition::paint` renders a centered placeholder displaying the pane title, `plugin_id · view_kind`, `"Plugin pane · rendered in Corvid Desktop"`, and shortcut hints (`Ctrl+] p`, `Ctrl+] t`, `Ctrl+] q`). Sibling terminal panes in the same split tab continue rendering normally. Ordinary keystrokes are discarded without leaking into any PTY; minimal leader-key navigation (`Ctrl+]` followed by `q`, `n`, `p`, `]`/`[`/`Tab`, `x`, `c`) remains available.
 
-## 3. Planned Extension & Rendering Contract (PRs 2–4)
+## 3. Planned Extension & Offscreen Surface Contract (PRs 2–3)
 
-- **Strict sandbox**: `ui.pane` plugins will run under `SandboxProfile::Strict` with zero direct workspace disk, raw network, credential, or display-server access.
-- **Bounded host-rendered frames**: Widget trees (`<= 16` depth, `<= 512` nodes) and decoupled chunked `CodeBuffer` / `DiffBuffer` patches (`<= 192 KiB` per chunk within `CONTROL_LIMIT`, `<= 2 MiB` assembled per buffer) will be rendered natively in GPUI by `corvid-desktop`.
+- **Framework-neutral UI**: Plugins render with whichever UI framework they choose (Rust GUI such as `egui`, `iced`, `slint`, `gpui`, or web offscreen rendering) into BGRA8 pixel buffers composited natively by `corvid-desktop` GPUI (`window.paint_image`). This eliminates Airspace / z-order bugs without imposing a host-defined declarative widget tree.
+- **`SandboxProfile::OffscreenPane`**: Positioned strictly between `Strict` and `UiSurface`, permitting read-only system/user fonts, RAM shared memory, and optional headless GPU render nodes while denying display sockets (X11/Wayland/WindowServer), arbitrary disk, direct network, credentials, and daemon sockets.
+- **Cross-platform RAM double-buffered SHM (zero SSD writes, `SIGBUS`-safe)**:
+  - Linux: `shm_open` (`/dev/shm`) + `ftruncate`, immediate `shm_unlink` after attach, and host reads via `pread` so a misbehaving plugin cannot trigger `SIGBUS` in `corvid-desktop`.
+  - macOS: fixed-size `shm_open` + `ftruncate` + `mmap`, unlinked immediately after attach.
+  - Windows: `CreateFileMappingW(INVALID_HANDLE_VALUE, ...)` with owner-only DACL + `MapViewOfFile`.
+  - Transport enum starts with `ShmDoubleBufferBgra8` and reserves future zero-copy GPU transports (`Iosurface`, `Dmabuf`, `Dxgi`).
+- **Bounded pacing & IME bridge**: Double-buffered `PresentPaneFrame` ↔ `PaneFrameAck` limits in-flight frames to 1 (0% CPU when idle), resolution is capped (`<= 4096×4096`), global Corvid shortcuts and `Ctrl+]` leader keys are intercepted before forwarding, and GPUI `InputHandler` forwards `ImePreedit` / `ImeCommit` / `ImeCancel` using the plugin-reported `ime_cursor_rect`. Optional `status_summary` metadata enhances TUI fallback display.
 - **Locked invariants**: Preserves `#700` invariants (`no pty.write`, `no agent.approve`, `no raw PTY bytes`).

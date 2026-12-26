@@ -84,7 +84,7 @@ Read the relevant guide before making changes in that area:
 | Terminal OSC trust tiers, native-vs-plugin OSC policy, or OSC 7577 resume | [docs/architecture/osc-policy.md](docs/architecture/osc-policy.md) |
 | Terminal OSC observation (`OSC 7501`, `OSC 9;4`) and exact focus | [docs/architecture/providers-and-focus.md](docs/architecture/providers-and-focus.md), [docs/guides/providers.md](docs/guides/providers.md) |
 | Plugin development, Hub bridge, or `corvid-plugin-sdk` | [docs/architecture/plugins.md](docs/architecture/plugins.md), [docs/guides/plugins.md](docs/guides/plugins.md) |
-| Host-rendered Plugin Panes (`ui.pane`, `plugin_panes.v1`) | [docs/architecture/plugin-panes.md](docs/architecture/plugin-panes.md) |
+| Plugin Panes (`ui.pane`, `plugin_panes.v1`) | [docs/architecture/plugin-panes.md](docs/architecture/plugin-panes.md) |
 | Acceptance matrix (A1–A32) | [docs/contributing/coding-and-testing.md](docs/contributing/coding-and-testing.md) |
 | Worktree reuse/caching, multi-PR feature branches, release branches, external PR security review, TODO automation details, or GitHub Release titles | [docs/contributing/workflow-and-prs.md](docs/contributing/workflow-and-prs.md) |
 | Desktop/TUI UX parity and shared workspace behavior | [docs/contributing/presentation-ux.md](docs/contributing/presentation-ux.md) |
