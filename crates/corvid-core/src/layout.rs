@@ -10,6 +10,40 @@ const MAX_NODES: usize = 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_LABEL: usize = 1024;
 const MAX_PATH: usize = 4096;
+pub const MAX_PLUGIN_PANE_ID_BYTES: usize = 64;
+pub const MAX_PLUGIN_PANE_TITLE_BYTES: usize = 128;
+pub const MAX_PLUGIN_PANE_STATE_BYTES: usize = 4096;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PaneContent {
+    #[default]
+    Terminal,
+    Plugin(PluginPaneSpec),
+}
+
+impl PaneContent {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal)
+    }
+
+    pub fn plugin(&self) -> Option<&PluginPaneSpec> {
+        match self {
+            Self::Terminal => None,
+            Self::Plugin(spec) => Some(spec),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPaneSpec {
+    pub plugin_id: String,
+    pub view_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_json: Option<String>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layout {
@@ -92,6 +126,8 @@ pub enum Node {
     Pane {
         id: Uuid,
         last_cwd: Option<CwdObservation>,
+        #[serde(default, skip_serializing_if = "PaneContent::is_terminal")]
+        content: PaneContent,
     },
     Split {
         axis: Axis,
@@ -203,13 +239,32 @@ impl Layout {
             .find(|tab| tab.id == location.tab)?;
         let mut index = 0;
         let mut title = None;
-        tab.root.visit_panes(&mut |id| {
+        tab.root.visit_pane_nodes(&mut |id, content| {
             if id == location.pane {
-                title = Some(pane_name(id, index, titles));
+                title = Some(pane_name_with_content(id, index, content, titles));
             }
             index += 1;
         });
         title
+    }
+
+    pub fn pane_content(&self, location: Location) -> Option<&PaneContent> {
+        let tab = self
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == location.workspace)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == location.tab)?;
+        tab.root.content(location.pane)
+    }
+
+    pub fn plugin_pane(&self, location: Location) -> Option<&PluginPaneSpec> {
+        self.pane_content(location)?.plugin()
+    }
+
+    pub fn is_plugin_pane(&self, location: Location) -> bool {
+        matches!(self.pane_content(location), Some(PaneContent::Plugin(_)))
     }
 
     pub fn empty_terminal() -> Self {
@@ -225,6 +280,7 @@ impl Layout {
                     root: Node::Pane {
                         id: Uuid::new_v4(),
                         last_cwd: None,
+                        content: PaneContent::Terminal,
                     },
                 }],
             }],
@@ -403,6 +459,25 @@ impl Layout {
         location: Location,
         axis: Axis,
     ) -> Result<Location, InvalidLayout> {
+        self.split_pane_with_content(location, axis, PaneContent::Terminal)
+    }
+
+    pub fn split_plugin_pane(
+        &mut self,
+        location: Location,
+        axis: Axis,
+        spec: PluginPaneSpec,
+    ) -> Result<Location, InvalidLayout> {
+        validate_plugin_pane_spec(&spec)?;
+        self.split_pane_with_content(location, axis, PaneContent::Plugin(spec))
+    }
+
+    fn split_pane_with_content(
+        &mut self,
+        location: Location,
+        axis: Axis,
+        content: PaneContent,
+    ) -> Result<Location, InvalidLayout> {
         let nodes: usize = self
             .workspaces
             .iter()
@@ -428,6 +503,7 @@ impl Layout {
                 Node::Pane {
                     id: pane,
                     last_cwd: None,
+                    content,
                 },
             ],
         };
@@ -444,7 +520,28 @@ impl Layout {
         label: String,
         manual_name: Option<String>,
     ) -> Result<Location, InvalidLayout> {
-        let (tab, pane) = self.make_tab(label, manual_name)?;
+        self.add_tab_with_content(workspace, label, manual_name, PaneContent::Terminal)
+    }
+
+    pub fn add_plugin_tab(
+        &mut self,
+        workspace: Uuid,
+        label: String,
+        manual_name: Option<String>,
+        spec: PluginPaneSpec,
+    ) -> Result<Location, InvalidLayout> {
+        validate_plugin_pane_spec(&spec)?;
+        self.add_tab_with_content(workspace, label, manual_name, PaneContent::Plugin(spec))
+    }
+
+    fn add_tab_with_content(
+        &mut self,
+        workspace: Uuid,
+        label: String,
+        manual_name: Option<String>,
+        content: PaneContent,
+    ) -> Result<Location, InvalidLayout> {
+        let (tab, pane) = self.make_tab_with_content(label, manual_name, content)?;
         let location = Location {
             workspace,
             tab: tab.id,
@@ -457,6 +554,38 @@ impl Layout {
             .tabs
             .push(tab);
         Ok(location)
+    }
+
+    pub fn update_plugin_pane(
+        &mut self,
+        location: Location,
+        title: Option<Option<String>>,
+        state_json: Option<Option<String>>,
+    ) -> Result<(), InvalidLayout> {
+        let workspace = self
+            .workspaces
+            .iter_mut()
+            .find(|item| item.id == location.workspace)
+            .ok_or(InvalidLayout)?;
+        let tab = workspace
+            .tabs
+            .iter_mut()
+            .find(|item| item.id == location.tab)
+            .ok_or(InvalidLayout)?;
+        let content = tab.root.content_mut(location.pane).ok_or(InvalidLayout)?;
+        let PaneContent::Plugin(spec) = content else {
+            return Err(InvalidLayout);
+        };
+        let mut updated = spec.clone();
+        if let Some(new_title) = title {
+            updated.title = new_title;
+        }
+        if let Some(new_state) = state_json {
+            updated.state_json = new_state;
+        }
+        validate_plugin_pane_spec(&updated)?;
+        *spec = updated;
+        Ok(())
     }
 
     pub fn move_pane_tab(
@@ -496,6 +625,15 @@ impl Layout {
         label: String,
         manual_name: Option<String>,
     ) -> Result<(Tab, Uuid), InvalidLayout> {
+        self.make_tab_with_content(label, manual_name, PaneContent::Terminal)
+    }
+
+    fn make_tab_with_content(
+        &self,
+        label: String,
+        manual_name: Option<String>,
+        content: PaneContent,
+    ) -> Result<(Tab, Uuid), InvalidLayout> {
         validate_label(&label)?;
         if let Some(name) = &manual_name {
             validate_label(name)?;
@@ -515,6 +653,7 @@ impl Layout {
                 root: Node::Pane {
                     id: pane,
                     last_cwd: None,
+                    content,
                 },
             },
             pane,
@@ -556,8 +695,8 @@ impl Tab {
         if let Some(name) = &self.manual_name {
             return name.clone();
         }
-        if let Node::Pane { id, .. } = &self.root {
-            return pane_name(*id, 0, titles);
+        if let Node::Pane { id, content, .. } = &self.root {
+            return pane_name_with_content(*id, 0, content, titles);
         }
         format!("Tab {}", index + 1)
     }
@@ -569,6 +708,26 @@ pub fn pane_name(id: Uuid, index: usize, titles: &HashMap<Uuid, String>) -> Stri
         .filter(|title| !title.is_empty())
         .cloned()
         .unwrap_or_else(|| format!("Pane {}", index + 1))
+}
+
+pub fn pane_name_with_content(
+    id: Uuid,
+    index: usize,
+    content: &PaneContent,
+    titles: &HashMap<Uuid, String>,
+) -> String {
+    if let Some(title) = titles.get(&id).filter(|title| !title.is_empty()) {
+        return title.clone();
+    }
+    if let PaneContent::Plugin(spec) = content {
+        if let Some(title) = spec.title.as_deref().filter(|title| !title.is_empty()) {
+            return title.to_owned();
+        }
+        if !spec.view_kind.is_empty() {
+            return spec.view_kind.clone();
+        }
+    }
+    format!("Pane {}", index + 1)
 }
 
 pub fn is_bidi_format_char(ch: char) -> bool {
@@ -629,6 +788,35 @@ impl Node {
                     child.visit_panes(visit);
                 }
             }
+        }
+    }
+
+    fn visit_pane_nodes(&self, visit: &mut impl FnMut(Uuid, &PaneContent)) {
+        match self {
+            Self::Pane { id, content, .. } => visit(*id, content),
+            Self::Split { children, .. } => {
+                for child in children {
+                    child.visit_pane_nodes(visit);
+                }
+            }
+        }
+    }
+
+    fn content(&self, pane: Uuid) -> Option<&PaneContent> {
+        match self {
+            Self::Pane { id, content, .. } if *id == pane => Some(content),
+            Self::Pane { .. } => None,
+            Self::Split { children, .. } => children.iter().find_map(|child| child.content(pane)),
+        }
+    }
+
+    fn content_mut(&mut self, pane: Uuid) -> Option<&mut PaneContent> {
+        match self {
+            Self::Pane { id, content, .. } if *id == pane => Some(content),
+            Self::Pane { .. } => None,
+            Self::Split { children, .. } => children
+                .iter_mut()
+                .find_map(|child| child.content_mut(pane)),
         }
     }
     fn contains(&self, pane: Uuid) -> bool {
@@ -717,10 +905,20 @@ impl Limits {
             return Err(InvalidLayout);
         }
         match node {
-            Node::Pane { id, last_cwd } => {
+            Node::Pane {
+                id,
+                last_cwd,
+                content,
+            } => {
                 self.id(*id)?;
                 if let Some(cwd) = last_cwd {
                     validate_path(&cwd.path)?;
+                }
+                if let PaneContent::Plugin(spec) = content {
+                    if last_cwd.is_some() {
+                        return Err(InvalidLayout);
+                    }
+                    validate_plugin_pane_spec(spec)?;
                 }
             }
             Node::Split { children, .. } => {
@@ -738,6 +936,37 @@ impl Limits {
 
 fn validate_label(label: &str) -> Result<(), InvalidLayout> {
     if label.is_empty() || label.len() > MAX_LABEL || label.chars().any(is_unsafe_display_char) {
+        return Err(InvalidLayout);
+    }
+    Ok(())
+}
+
+fn valid_plugin_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_PLUGIN_PANE_ID_BYTES
+        && !value.starts_with('.')
+        && !value.starts_with('-')
+        && !value.ends_with('.')
+        && !value.contains("..")
+        && value.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-' || b == b'_'
+        })
+}
+
+pub fn validate_plugin_pane_spec(spec: &PluginPaneSpec) -> Result<(), InvalidLayout> {
+    if !valid_plugin_identifier(&spec.plugin_id) || !valid_plugin_identifier(&spec.view_kind) {
+        return Err(InvalidLayout);
+    }
+    if let Some(title) = &spec.title
+        && (title.is_empty()
+            || title.len() > MAX_PLUGIN_PANE_TITLE_BYTES
+            || title.chars().any(is_unsafe_display_char))
+    {
+        return Err(InvalidLayout);
+    }
+    if let Some(state_json) = &spec.state_json
+        && (state_json.len() > MAX_PLUGIN_PANE_STATE_BYTES || state_json.contains('\0'))
+    {
         return Err(InvalidLayout);
     }
     Ok(())
@@ -896,5 +1125,137 @@ mod tests {
         let displayed = layout.display(&titles);
         assert_eq!(displayed.workspaces[0].tabs[1].label, "✳ Fix title sync");
         assert_eq!(displayed.workspaces[0].tabs[2].label, "Pinned");
+    }
+
+    #[test]
+    fn plugin_pane_legacy_json_round_trip_and_default_skip() {
+        let legacy_json = serde_json::json!({
+            "workspaces": [{
+                "id": Uuid::new_v4(),
+                "label": "Main",
+                "tabs": [{
+                    "id": Uuid::new_v4(),
+                    "label": "Shell",
+                    "root": {
+                        "kind": "pane",
+                        "id": Uuid::new_v4(),
+                        "last_cwd": null
+                    }
+                }]
+            }]
+        });
+        let layout: Layout = serde_json::from_value(legacy_json).unwrap();
+        layout.validate().unwrap();
+        let primary = layout.primary().unwrap();
+        assert_eq!(layout.pane_content(primary), Some(&PaneContent::Terminal));
+        assert!(!layout.is_plugin_pane(primary));
+        let serialized = serde_json::to_value(&layout).unwrap();
+        assert!(
+            serialized["workspaces"][0]["tabs"][0]["root"]
+                .get("content")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn plugin_pane_lifecycle_titles_and_validation() {
+        let mut layout = Layout::empty_terminal();
+        let terminal = layout.primary().unwrap();
+        let spec = PluginPaneSpec {
+            plugin_id: "corvid.code-reader".into(),
+            view_kind: "code_reader".into(),
+            title: Some("Code Reader".into()),
+            state_json: Some(r#"{"path":"src/lib.rs"}"#.into()),
+        };
+        let plugin_tab = layout
+            .add_plugin_tab(terminal.workspace, "Code".into(), None, spec.clone())
+            .unwrap();
+        assert!(layout.is_plugin_pane(plugin_tab));
+        assert_eq!(layout.plugin_pane(plugin_tab), Some(&spec));
+        assert_eq!(
+            layout.display(&HashMap::new()).workspaces[0].tabs[1].label,
+            "Code Reader"
+        );
+
+        let split_spec = PluginPaneSpec {
+            plugin_id: "corvid.code-reader".into(),
+            view_kind: "file_viewer".into(),
+            title: None,
+            state_json: None,
+        };
+        let split_plugin = layout
+            .split_plugin_pane(terminal, Axis::Horizontal, split_spec)
+            .unwrap();
+        assert_eq!(
+            layout.pane_title(split_plugin, &HashMap::new()).as_deref(),
+            Some("file_viewer")
+        );
+
+        let titles = HashMap::from([(split_plugin.pane, "Override Title".to_owned())]);
+        assert_eq!(
+            layout.pane_title(split_plugin, &titles).as_deref(),
+            Some("Override Title")
+        );
+
+        layout
+            .update_plugin_pane(
+                split_plugin,
+                Some(Some("Updated".into())),
+                Some(Some(r#"{"line":42}"#.into())),
+            )
+            .unwrap();
+        let updated = layout.plugin_pane(split_plugin).unwrap().clone();
+        assert_eq!(updated.title.as_deref(), Some("Updated"));
+        assert_eq!(updated.state_json.as_deref(), Some(r#"{"line":42}"#));
+
+        // Terminal pane update must fail.
+        assert!(
+            layout
+                .update_plugin_pane(terminal, Some(Some("Nope".into())), None)
+                .is_err()
+        );
+
+        // JSON persistence round-trip preserves plugin pane metadata.
+        let json = serde_json::to_string(&layout).unwrap();
+        let restored: Layout = serde_json::from_str(&json).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.plugin_pane(split_plugin), Some(&updated));
+
+        // Validation rejects invalid IDs, unsafe titles, oversized state, NUL, and last_cwd.
+        let mut bad = PluginPaneSpec {
+            plugin_id: "Bad/Id".into(),
+            view_kind: "viewer".into(),
+            title: None,
+            state_json: None,
+        };
+        assert!(validate_plugin_pane_spec(&bad).is_err());
+        bad.plugin_id = "ok.plugin".into();
+        bad.title = Some("bad\u{202e}title".into());
+        assert!(validate_plugin_pane_spec(&bad).is_err());
+        bad.title = Some("a".repeat(MAX_PLUGIN_PANE_TITLE_BYTES + 1));
+        assert!(validate_plugin_pane_spec(&bad).is_err());
+        bad.title = None;
+        bad.state_json = Some("x".repeat(MAX_PLUGIN_PANE_STATE_BYTES + 1));
+        assert!(validate_plugin_pane_spec(&bad).is_err());
+        bad.state_json = Some("a\0b".into());
+        assert!(validate_plugin_pane_spec(&bad).is_err());
+
+        let mut invalid_layout = Layout::empty_terminal();
+        if let Node::Pane {
+            last_cwd, content, ..
+        } = &mut invalid_layout.workspaces[0].tabs[0].root
+        {
+            *last_cwd = Some(CwdObservation {
+                path: b"/tmp".to_vec(),
+                observed_unix_ms: 1,
+                source: CwdSource::LaunchDirectory,
+            });
+            *content = PaneContent::Plugin(spec);
+        }
+        assert!(invalid_layout.validate().is_err());
+
+        // Closing terminal next to plugin pane leaves plugin pane intact.
+        layout.close(CloseTarget::Pane(terminal)).unwrap();
+        assert!(layout.is_plugin_pane(split_plugin));
     }
 }

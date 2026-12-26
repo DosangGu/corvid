@@ -282,7 +282,7 @@ impl Lease {
                             result = scope
                                 .registry
                                 .request(move |registry| {
-                                    registry.reorder_tab(route, workspace, tab, placement)
+                                    registry.reorder_tab(route.into(), workspace, tab, placement)
                                 })
                                 .ok_or_else(terminal_fault)
                                 .and_then(|result| result.map(|_| ()));

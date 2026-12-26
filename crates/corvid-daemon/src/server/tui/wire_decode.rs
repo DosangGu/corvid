@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::runtime::platform::decode_os_string;
-use corvid_core::layout::{Axis, CloseTarget, Location};
+use corvid_core::layout::{Axis, CloseTarget, Location, PluginPaneSpec};
 use corvid_core::{InputRoute, Viewport};
 use corvid_protocol::ProtocolFault;
 use corvid_protocol::wire::envelope::Body;
@@ -17,7 +17,7 @@ use corvid_protocol::{
 use uuid::Uuid;
 
 use crate::terminal::{Action, Keymap, Launch, TuiViewport};
-use crate::workspaces::{AttachTarget, Destination};
+use crate::workspaces::{AttachTarget, ClientRoute, Destination};
 
 const MAX_INPUT_CHUNK: usize = 8192;
 
@@ -36,10 +36,67 @@ pub(super) fn exact_destination(
 pub(super) async fn create_destination(
     view: &CreateView,
     revision: u64,
+    plugin_panes_enabled: bool,
 ) -> Result<Destination, ProtocolFault> {
     use corvid_protocol::wire::create_view::Target;
 
     require_view(view.expected_view_revision, revision)?;
+    if view.launch.is_some() && view.plugin_pane.is_some() {
+        return Err(ProtocolFault::new(
+            "InvalidArgument",
+            "launch command and plugin_pane are mutually exclusive",
+        ));
+    }
+    if let Some(plugin) = &view.plugin_pane {
+        if !plugin_panes_enabled {
+            return Err(ProtocolFault::new(
+                "UnsupportedCapability",
+                "plugin panes were not negotiated",
+            ));
+        }
+        if !corvid_protocol::valid_plugin_pane_create(plugin) {
+            return Err(ProtocolFault::new(
+                "InvalidArgument",
+                "invalid plugin pane specification",
+            ));
+        }
+        let spec = PluginPaneSpec {
+            plugin_id: plugin.plugin_id.clone(),
+            view_kind: plugin.view_kind.clone(),
+            title: plugin.title.clone(),
+            state_json: plugin.state_json.clone(),
+        };
+        return match view
+            .target
+            .as_ref()
+            .ok_or_else(|| invalid("missing view target"))?
+        {
+            Target::TabLabel(label) => Ok(Destination::CreatePluginTab(label.clone(), spec)),
+            Target::SplitAxis(axis) => match SplitAxis::try_from(*axis) {
+                Ok(SplitAxis::Horizontal) => Ok(Destination::SplitPlugin(Axis::Horizontal, spec)),
+                Ok(SplitAxis::Vertical) => Ok(Destination::SplitPlugin(Axis::Vertical, spec)),
+                _ => Err(invalid("invalid split axis")),
+            },
+            Target::SplitPane(split) => {
+                let axis = match SplitAxis::try_from(split.axis) {
+                    Ok(SplitAxis::Horizontal) => Axis::Horizontal,
+                    Ok(SplitAxis::Vertical) => Axis::Vertical,
+                    _ => return Err(invalid("invalid split axis")),
+                };
+                Ok(Destination::SplitPanePlugin(
+                    parse_id(&split.pane_id)?,
+                    axis,
+                    spec,
+                ))
+            }
+            Target::WorkspaceLabel(_) | Target::Workspace(_) | Target::OpenPane(_) => {
+                Err(ProtocolFault::new(
+                    "InvalidArgument",
+                    "plugin_pane requires a tab or split target",
+                ))
+            }
+        };
+    }
     let launch_spec = if let Some(command) = &view.launch {
         let mut decoded = launch(command, false)?;
         if decoded.argv.is_empty() {
@@ -356,6 +413,10 @@ pub(super) async fn attach_target(attach: &Attach) -> Result<AttachTarget, Proto
         issue_resume_token,
         terminal_colors: attach.terminal_colors.clone().map(Box::new),
         palette_shortcut_hint: sanitize_shortcut_hint(attach.palette_shortcut_hint.as_deref()),
+        plugin_panes_enabled: attach
+            .terminal_capabilities
+            .iter()
+            .any(|cap| cap == corvid_protocol::PLUGIN_PANES_CAPABILITY),
         keymap: Keymap {
             clipboard_write: attach
                 .terminal_capabilities
@@ -492,12 +553,14 @@ pub(super) fn launch(command: &LaunchCommand, if_empty: bool) -> Result<Launch, 
     })
 }
 
-pub(super) fn wire_route(route: InputRoute) -> RouteToken {
+pub(super) fn wire_route(route: ClientRoute) -> RouteToken {
     RouteToken {
         client_id: route.client_id.to_string(),
         connection_generation: route.connection_generation,
         view_revision: route.view_revision,
-        terminal_id: route.terminal_id.to_string(),
+        terminal_id: route
+            .terminal_id
+            .map_or_else(String::new, |id| id.to_string()),
         writer_lease_generation: route.writer_lease_generation,
     }
 }
@@ -508,6 +571,22 @@ pub(super) fn parse_route(route: &RouteToken) -> Result<InputRoute, ProtocolFaul
             .map_err(|_| invalid("invalid route client ID"))?,
         terminal_id: Uuid::parse_str(&route.terminal_id)
             .map_err(|_| invalid("invalid terminal ID"))?,
+        connection_generation: route.connection_generation,
+        view_revision: route.view_revision,
+        writer_lease_generation: route.writer_lease_generation,
+    })
+}
+
+pub(super) fn parse_client_route(route: &RouteToken) -> Result<ClientRoute, ProtocolFault> {
+    let terminal_id = if route.terminal_id.is_empty() {
+        None
+    } else {
+        Some(Uuid::parse_str(&route.terminal_id).map_err(|_| invalid("invalid terminal ID"))?)
+    };
+    Ok(ClientRoute {
+        client_id: Uuid::parse_str(&route.client_id)
+            .map_err(|_| invalid("invalid route client ID"))?,
+        terminal_id,
         connection_generation: route.connection_generation,
         view_revision: route.view_revision,
         writer_lease_generation: route.writer_lease_generation,
@@ -557,9 +636,10 @@ mod tests {
                 argv: vec![b"claude".to_vec(), b"--resume".to_vec(), b"abc".to_vec()],
                 cwd: Some(cwd_bytes.to_vec()),
             }),
+            plugin_pane: None,
         };
         assert!(matches!(
-            create_destination(&generic_tab, 2).await,
+            create_destination(&generic_tab, 2, false).await,
             Ok(Destination::CreateTab(ref label, Some(ref launch)))
                 if label.is_empty()
                     && launch.use_shell_env
@@ -575,9 +655,10 @@ mod tests {
                 argv: vec![b"codex".to_vec()],
                 ..Default::default()
             }),
+            plugin_pane: None,
         };
         assert!(matches!(
-            create_destination(&generic_split, 2).await,
+            create_destination(&generic_split, 2, false).await,
             Ok(Destination::Split(Axis::Vertical, Some(ref launch)))
                 if launch.use_shell_env && launch.argv == vec![OsString::from("codex")]
         ));
@@ -592,9 +673,10 @@ mod tests {
                 argv: vec![b"agy".to_vec()],
                 ..Default::default()
             }),
+            plugin_pane: None,
         };
         assert!(matches!(
-            create_destination(&split_pane, 2).await,
+            create_destination(&split_pane, 2, false).await,
             Ok(Destination::SplitPane(id, Axis::Vertical, Some(ref launch)))
                 if id == pane_id && launch.argv == vec![OsString::from("agy")]
         ));
@@ -610,9 +692,10 @@ mod tests {
                 argv: vec![b"claude".to_vec()],
                 ..Default::default()
             }),
+            plugin_pane: None,
         };
         assert!(matches!(
-            create_destination(&open_pane, 2).await,
+            create_destination(&open_pane, 2, false).await,
             Ok(Destination::Open(_, Some(ref launch)))
                 if launch.argv == vec![OsString::from("claude")]
         ));
@@ -621,8 +704,9 @@ mod tests {
             expected_view_revision: Some(2),
             target: Some(Target::TabLabel(String::new())),
             launch: Some(LaunchCommand::default()),
+            plugin_pane: None,
         };
-        assert!(create_destination(&generic_empty, 2).await.is_err());
+        assert!(create_destination(&generic_empty, 2, false).await.is_err());
 
         let generic_workspace = CreateView {
             expected_view_revision: Some(2),
@@ -631,7 +715,76 @@ mod tests {
                 argv: vec![b"claude".to_vec()],
                 ..Default::default()
             }),
+            plugin_pane: None,
         };
-        assert!(create_destination(&generic_workspace, 2).await.is_err());
+        assert!(
+            create_destination(&generic_workspace, 2, false)
+                .await
+                .is_err()
+        );
+
+        let plugin_spec = corvid_protocol::wire::PluginPaneCreate {
+            plugin_id: "corvid.code-reader".into(),
+            view_kind: "code_reader".into(),
+            title: Some("Code Reader".into()),
+            state_json: Some(r#"{"path":"src/lib.rs"}"#.into()),
+        };
+        let plugin_tab = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::TabLabel(String::new())),
+            launch: None,
+            plugin_pane: Some(plugin_spec.clone()),
+        };
+        assert_eq!(
+            create_destination(&plugin_tab, 2, false)
+                .await
+                .err()
+                .map(|e| e.code),
+            Some("UnsupportedCapability".to_owned())
+        );
+        assert!(matches!(
+            create_destination(&plugin_tab, 2, true).await,
+            Ok(Destination::CreatePluginTab(ref label, ref spec))
+                if label.is_empty() && spec.plugin_id == "corvid.code-reader"
+        ));
+
+        let plugin_split = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::SplitAxis(SplitAxis::Horizontal as i32)),
+            launch: None,
+            plugin_pane: Some(plugin_spec.clone()),
+        };
+        assert!(matches!(
+            create_destination(&plugin_split, 2, true).await,
+            Ok(Destination::SplitPlugin(Axis::Horizontal, ref spec))
+                if spec.view_kind == "code_reader"
+        ));
+
+        let plugin_and_launch = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::TabLabel(String::new())),
+            launch: Some(LaunchCommand {
+                argv: vec![b"claude".to_vec()],
+                ..Default::default()
+            }),
+            plugin_pane: Some(plugin_spec.clone()),
+        };
+        assert!(
+            create_destination(&plugin_and_launch, 2, true)
+                .await
+                .is_err()
+        );
+
+        let plugin_workspace = CreateView {
+            expected_view_revision: Some(2),
+            target: Some(Target::WorkspaceLabel("ws".into())),
+            launch: None,
+            plugin_pane: Some(plugin_spec),
+        };
+        assert!(
+            create_destination(&plugin_workspace, 2, true)
+                .await
+                .is_err()
+        );
     }
 }

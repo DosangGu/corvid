@@ -62,6 +62,7 @@ pub(super) fn entity(entries: &Entries, item: &SnapshotEntity) -> Result<()> {
                 .ok_or_else(|| resync("terminal location missing"))?;
             require(
                 pane_exists(entries, location)
+                    && !is_plugin_pane(entries, location)
                     && terminal
                         .program_resume
                         .as_ref()
@@ -155,14 +156,24 @@ fn validate_tree<'a>(nodes: &'a [LayoutNodeState], ids: &mut BTreeSet<&'a str>) 
         let depth = depths[index];
         require((1..=32).contains(&depth), "invalid pane tree depth")?;
         match &node.body {
-            Some(NodeBody::PaneId(pane)) => require(
-                valid_id(pane) && ids.insert(pane.as_str()),
-                "duplicate or invalid pane",
-            )?,
+            Some(NodeBody::PaneId(pane)) => {
+                require(
+                    valid_id(pane) && ids.insert(pane.as_str()),
+                    "duplicate or invalid pane",
+                )?;
+                if let Some(plugin_pane) = &node.plugin_pane {
+                    require(
+                        crate::valid_plugin_pane_state(plugin_pane)
+                            && node.resume_info.is_none()
+                            && node.saved_snapshot_unix_secs.is_none(),
+                        "invalid plugin pane metadata",
+                    )?;
+                }
+            }
             Some(NodeBody::Split(split)) => {
                 require(
-                    node.saved_snapshot_unix_secs.is_none(),
-                    "split node cannot carry snapshot metadata",
+                    node.saved_snapshot_unix_secs.is_none() && node.plugin_pane.is_none(),
+                    "split node cannot carry snapshot or plugin pane metadata",
                 )?;
                 require(
                     matches!(
@@ -197,6 +208,22 @@ fn pane_exists(entries: &Entries, location: &ViewSelection) -> bool {
     workspace(entries, &location.workspace_id)
         .and_then(|workspace| workspace.tabs.iter().find(|tab| tab.tab_id == location.tab_id))
         .is_some_and(|tab| tab.nodes.iter().any(|node| matches!(&node.body, Some(NodeBody::PaneId(pane)) if pane == &location.pane_id)))
+}
+
+fn is_plugin_pane(entries: &Entries, location: &ViewSelection) -> bool {
+    workspace(entries, &location.workspace_id)
+        .and_then(|workspace| {
+            workspace
+                .tabs
+                .iter()
+                .find(|tab| tab.tab_id == location.tab_id)
+        })
+        .is_some_and(|tab| {
+            tab.nodes.iter().any(|node| {
+                matches!(&node.body, Some(NodeBody::PaneId(pane)) if pane == &location.pane_id)
+                    && node.plugin_pane.is_some()
+            })
+        })
 }
 
 fn terminal_matches(entries: &Entries, id: &str, location: &ViewSelection) -> bool {

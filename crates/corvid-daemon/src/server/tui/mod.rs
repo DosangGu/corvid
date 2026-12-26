@@ -7,15 +7,15 @@ use corvid_async::{Semaphore, SemaphoreGuard, oneshot};
 use corvid_core::layout::{CloseTarget, Location, TabPlacement};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    Attached, ClipboardWrite, Envelope, FocusViewTerminal, MoveTab, Pong, ReorderTab, TabMoved,
-    TabReordered, TabStep, TerminalExited, ViewChanged, Viewport as WireViewport,
-    WorkspaceClientsDisconnected, WorkspaceRestored,
+    Attached, ClipboardWrite, Envelope, FocusViewTerminal, MoveTab, PluginPaneUpdated, Pong,
+    RenderHeader, ReorderTab, TabMoved, TabReordered, TabStep, TerminalExited, UpdatePluginPane,
+    ViewChanged, Viewport as WireViewport, WorkspaceClientsDisconnected, WorkspaceRestored,
 };
 use corvid_protocol::{
     CLIPBOARD_WRITE_CAPABILITY, CLOSE_VIEW_CAPABILITY, COMMAND_HISTORY_CAPABILITY, COMMAND_TIMEOUT,
     CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY, MOVE_TAB_CAPABILITY, PANE_PREVIEW_CAPABILITY,
-    PeerRole, ProtocolFault, STATUS_BAR_CAPABILITY, Session, TERMINAL_HISTORY_CAPABILITY,
-    WRITER_RESUME_CAPABILITY,
+    PLUGIN_PANES_CAPABILITY, PeerRole, ProtocolFault, RenderFrame, STATUS_BAR_CAPABILITY, Session,
+    TERMINAL_HISTORY_CAPABILITY, WRITER_RESUME_CAPABILITY,
 };
 use uuid::Uuid;
 
@@ -24,7 +24,9 @@ use crate::server::control::handshake;
 use crate::server::incoming::Incoming;
 use crate::sync::projection::selection;
 use crate::terminal::{Action, Event};
-use crate::workspaces::{Active, AttachFailure, Closed, Destination, FocusRecovery, Workspaces};
+use crate::workspaces::{
+    Active, AttachFailure, ClientRoute, Closed, Destination, FocusRecovery, Workspaces,
+};
 
 const CAPABILITIES: &[&str] = &[
     corvid_protocol::ATTACH_RECOVERY_CAPABILITY,
@@ -59,6 +61,7 @@ const CAPABILITIES: &[&str] = &[
     corvid_protocol::KITTY_GRAPHICS_CAPABILITY,
     corvid_protocol::KITTY_DND_CAPABILITY,
     corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY,
+    PLUGIN_PANES_CAPABILITY,
     DEFAULT_SHELL_CAPABILITY,
 ];
 
@@ -193,19 +196,31 @@ async fn serve_attachment(
                 .terminal_capabilities
                 .iter()
                 .any(|capability| capability == PANE_PREVIEW_CAPABILITY);
-            attach_target(attach)
-                .await
-                .map(|target| (target, pane_stream_enabled))
+            attach_target(attach).await.map(|target| {
+                let workspace_ui = target.keymap.workspace_ui;
+                let plugin_panes_enabled = target.plugin_panes_enabled;
+                (
+                    target,
+                    pane_stream_enabled,
+                    workspace_ui,
+                    plugin_panes_enabled,
+                )
+            })
         }
         Ok(_) => Err(invalid("expected Attach request")),
         Err(error) => Err(error),
     };
-    let (active, pane_stream_enabled) = match target {
-        Ok((target, pane_stream_enabled)) => {
+    let (active, pane_stream_enabled, workspace_ui, plugin_panes_enabled) = match target {
+        Ok((target, pane_stream_enabled, workspace_ui, plugin_panes_enabled)) => {
             let active = workspaces.attach(client, target, Some(disconnect)).await;
-            (active, pane_stream_enabled)
+            (
+                active,
+                pane_stream_enabled,
+                workspace_ui,
+                plugin_panes_enabled,
+            )
         }
-        Err(error) => (Err(error.into()), false),
+        Err(error) => (Err(error.into()), false, false, false),
     };
     let active = match active {
         Ok(active) => active,
@@ -231,6 +246,8 @@ async fn serve_attachment(
         ClientEvents {
             disconnected,
             pane_stream_enabled,
+            workspace_ui,
+            plugin_panes_enabled,
         },
     )
     .await;
@@ -257,6 +274,9 @@ async fn serve_active(
     };
     send(session, writer, request_id, Body::Attached(attached)).await?;
     let pane_stream_enabled = client_events.pane_stream_enabled;
+    let workspace_ui = client_events.workspace_ui;
+    let plugin_panes_enabled = client_events.plugin_panes_enabled;
+    let display_rx = workspaces.subscribe_display();
     TuiConnection {
         session,
         writer,
@@ -265,6 +285,12 @@ async fn serve_active(
         client_events,
         preview_tab: None,
         pane_stream_enabled,
+        workspace_ui,
+        plugin_panes_enabled,
+        display_rx,
+        plugin_tui_render_gen: 1,
+        plugin_tui_frame_id: 0,
+        plugin_tui_leader: false,
         pane_stream: PaneStream::default(),
         last_history: None,
         parked: None,
@@ -281,6 +307,12 @@ struct TuiConnection<'a> {
     client_events: ClientEvents,
     preview_tab: Option<Uuid>,
     pane_stream_enabled: bool,
+    workspace_ui: bool,
+    plugin_panes_enabled: bool,
+    display_rx: corvid_async::watch::Receiver<crate::sync::metadata::DisplayLayout>,
+    plugin_tui_render_gen: u64,
+    plugin_tui_frame_id: u64,
+    plugin_tui_leader: bool,
     pane_stream: PaneStream,
     last_history: Option<Instant>,
     parked: ParkedTerminal,
@@ -289,31 +321,84 @@ struct TuiConnection<'a> {
 struct ClientEvents {
     disconnected: oneshot::Receiver<()>,
     pane_stream_enabled: bool,
+    workspace_ui: bool,
+    plugin_panes_enabled: bool,
 }
 
 impl TuiConnection<'_> {
     async fn run(mut self, incoming: &mut Incoming) -> Result<ParkedTerminal> {
         self.sync_pane_stream().await;
+        if self.active.is_plugin_pane() && !self.workspace_ui {
+            self.render_plugin_tui().await?;
+        }
         loop {
-            corvid_async::select! {
-                biased;
-                _ = &mut self.client_events.disconnected => {
-                    self.active.events.close();
-                    self.send(None, Body::Detach(corvid_protocol::wire::Detach {})).await?;
+            if self.active.is_plugin_pane() {
+                let watch_display = !self.workspace_ui;
+                corvid_async::select! {
+                    biased;
+                    _ = &mut self.client_events.disconnected => {
+                        self.send(None, Body::Detach(corvid_protocol::wire::Detach {})).await?;
+                        return Ok(None);
+                    }
+                    request = incoming.requests.recv() => {
+                        let Some(request) = request else { return Ok(None) };
+                        if self.request(request?).await? { return Ok(self.parked) }
+                    }
+                    changed = self.display_rx.changed(), if watch_display => {
+                        if changed.is_ok() {
+                            self.render_plugin_tui().await?;
+                        }
+                    }
+                    ready = self.pane_stream.next_ready() => {
+                        if let Some((pane_id, handle, version)) = ready {
+                            self.push_pane_preview(pane_id, &handle, version).await?;
+                        }
+                    }
+                }
+            } else {
+                let events = self
+                    .active
+                    .terminal_events_mut()
+                    .expect("terminal active must have event receiver");
+                let mut detached = false;
+                let mut next_event = None;
+                let mut next_req = None;
+                let mut next_preview = None;
+                corvid_async::select! {
+                    biased;
+                    _ = &mut self.client_events.disconnected => {
+                        events.close();
+                        detached = true;
+                    }
+                    event = events.recv() => {
+                        next_event = Some(event);
+                    }
+                    request = incoming.requests.recv() => {
+                        next_req = Some(request);
+                    }
+                    ready = self.pane_stream.next_ready() => {
+                        next_preview = ready;
+                    }
+                }
+                if detached {
+                    self.send(None, Body::Detach(corvid_protocol::wire::Detach {}))
+                        .await?;
                     return Ok(None);
                 }
-                event = self.active.events.recv() => {
+                if let Some(event) = next_event {
                     let Some(event) = event else { return Ok(None) };
-                    if self.event(event).await? { return Ok(None) }
-                }
-                request = incoming.requests.recv() => {
-                    let Some(request) = request else { return Ok(None) };
-                    if self.request(request?).await? { return Ok(self.parked) }
-                }
-                ready = self.pane_stream.next_ready() => {
-                    if let Some((pane_id, handle, version)) = ready {
-                        self.push_pane_preview(pane_id, &handle, version).await?;
+                    if self.event(event).await? {
+                        return Ok(None);
                     }
+                } else if let Some(request) = next_req {
+                    let Some(request) = request else {
+                        return Ok(None);
+                    };
+                    if self.request(request?).await? {
+                        return Ok(self.parked);
+                    }
+                } else if let Some((pane_id, handle, version)) = next_preview {
+                    self.push_pane_preview(pane_id, &handle, version).await?;
                 }
             }
         }
@@ -358,17 +443,22 @@ impl TuiConnection<'_> {
             }
             Body::MoveTab(command) => self.handle_move_tab(command, request_id).await?,
             Body::ReorderTab(command) => self.handle_reorder_tab(command, request_id).await?,
+            Body::UpdatePluginPane(update) => {
+                self.handle_update_plugin_pane(update, request_id).await?;
+            }
             Body::UpdateTerminalColors(update) => {
                 if let Err(fault) = self.update_terminal_colors(update).await {
                     self.fault(request_id, fault).await?;
                 }
             }
             body => {
-                let action = command(client, body).unwrap_or_else(Action::Rejected);
-                self.active
-                    .terminal
-                    .action(client, request_id, action)
-                    .await?;
+                if let Some((terminal, _)) = self.active.terminal_handle() {
+                    let terminal = terminal.clone();
+                    let action = command(client, body).unwrap_or_else(Action::Rejected);
+                    terminal.action(client, request_id, action).await?;
+                } else if self.handle_plugin_active_body(body, request_id).await? {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
@@ -380,8 +470,16 @@ impl TuiConnection<'_> {
         request_id: Option<String>,
         client: Uuid,
     ) -> Result<()> {
-        self.active.events.close();
-        let body = match self.active.terminal.retire_view(self.active.route).await {
+        let retire_result = if let Some((terminal, route)) = self.active.terminal_handle() {
+            let terminal = terminal.clone();
+            if let Some(events) = self.active.terminal_events_mut() {
+                events.close();
+            }
+            terminal.retire_view(route).await
+        } else {
+            Ok(())
+        };
+        let body = match retire_result {
             Ok(()) => Body::Detach(corvid_protocol::wire::Detach {}),
             Err(error) => Body::Error(error.into_wire()),
         };
@@ -418,8 +516,74 @@ impl TuiConnection<'_> {
         view: &corvid_protocol::wire::CreateView,
         request_id: Option<String>,
     ) -> Result<()> {
-        match create_destination(view, self.active.route.view_revision).await {
+        match create_destination(
+            view,
+            self.active.route.view_revision,
+            self.plugin_panes_enabled,
+        )
+        .await
+        {
             Ok(destination) => self.switch(destination, request_id, false).await,
+            Err(fault) => self.fault(request_id, fault).await,
+        }
+    }
+
+    async fn handle_update_plugin_pane(
+        &mut self,
+        update: &UpdatePluginPane,
+        request_id: Option<String>,
+    ) -> Result<()> {
+        let parsed = (|| -> Result<_, ProtocolFault> {
+            require_view(
+                update.expected_view_revision,
+                self.active.route.view_revision,
+            )?;
+            let location = update
+                .location
+                .as_ref()
+                .ok_or_else(|| invalid("missing plugin pane location"))
+                .and_then(parse_selection)?;
+            let title = if update.clear_title {
+                Some(None)
+            } else if let Some(raw) = &update.title {
+                if !corvid_protocol::valid_plugin_pane_title(raw) {
+                    return Err(ProtocolFault::new(
+                        "InvalidArgument",
+                        "invalid plugin pane title",
+                    ));
+                }
+                Some(Some(raw.clone()))
+            } else {
+                None
+            };
+            let state_json = if update.clear_state_json {
+                Some(None)
+            } else if let Some(raw) = &update.state_json {
+                if !corvid_protocol::valid_plugin_pane_state_json(raw) {
+                    return Err(ProtocolFault::new(
+                        "InvalidArgument",
+                        "invalid plugin pane state_json",
+                    ));
+                }
+                Some(Some(raw.clone()))
+            } else {
+                None
+            };
+            Ok((location, title, state_json))
+        })();
+        let (location, title, state_json) = match parsed {
+            Ok(values) => values,
+            Err(fault) => return self.fault(request_id, fault).await,
+        };
+        match self
+            .workspaces
+            .update_plugin_pane(&self.active, location, title, state_json)
+            .await
+        {
+            Ok(()) => {
+                self.send(request_id, Body::PluginPaneUpdated(PluginPaneUpdated {}))
+                    .await
+            }
             Err(fault) => self.fault(request_id, fault).await,
         }
     }
@@ -493,9 +657,11 @@ impl TuiConnection<'_> {
                 if let Some(route) = new_route
                     && self.active.location == location
                 {
-                    self.active.route = route;
+                    self.active.route = crate::workspaces::ClientRoute::from(route);
                 }
-                let route_token = wire_route(new_route.unwrap_or(self.active.route));
+                let route_token = wire_route(
+                    new_route.map_or(self.active.route, crate::workspaces::ClientRoute::from),
+                );
                 self.send(
                     request_id,
                     Body::TerminalRestarted(corvid_protocol::wire::TerminalRestarted {
@@ -592,18 +758,22 @@ impl TuiConnection<'_> {
 
     async fn event(&mut self, event: Event) -> Result<bool> {
         match event {
-            Event::RenameTab { route, tab, name } if route == self.active.route => {
+            Event::RenameTab { route, tab, name }
+                if ClientRoute::from(route) == self.active.route =>
+            {
                 self.event_rename_tab(tab, name).await?;
             }
             Event::ClipboardWrite {
                 route,
                 text,
                 user_initiated,
-            } if route == self.active.route && corvid_protocol::valid_clipboard_text(&text) => {
+            } if ClientRoute::from(route) == self.active.route
+                && corvid_protocol::valid_clipboard_text(&text) =>
+            {
                 self.send(
                     None,
                     Body::ClipboardWrite(ClipboardWrite {
-                        route_token: Some(wire_route(route)),
+                        route_token: Some(wire_route(ClientRoute::from(route))),
                         text,
                         user_initiated,
                     }),
@@ -613,21 +783,25 @@ impl TuiConnection<'_> {
             Event::TerminalNotification {
                 route,
                 mut notification,
-            } if route == self.active.route => {
-                notification.route_token = Some(wire_route(route));
+            } if ClientRoute::from(route) == self.active.route => {
+                notification.route_token = Some(wire_route(ClientRoute::from(route)));
                 notification.terminal_id = route.terminal_id.to_string();
                 if corvid_protocol::valid_terminal_notification(&notification) {
                     self.send(None, Body::TerminalNotification(notification))
                         .await?;
                 }
             }
-            Event::TerminalDndRequest { route, request } if route == self.active.route => {
+            Event::TerminalDndRequest { route, request }
+                if ClientRoute::from(route) == self.active.route =>
+            {
                 self.send(None, Body::TerminalDndRequest(request)).await?;
             }
-            Event::TerminalImage { route, image } if route == self.active.route => {
+            Event::TerminalImage { route, image }
+                if ClientRoute::from(route) == self.active.route =>
+            {
                 self.send(None, Body::TerminalImage(image)).await?;
             }
-            Event::Render(render) if render.route == self.active.route => {
+            Event::Render(render) if ClientRoute::from(render.route) == self.active.route => {
                 self.render(*render).await?;
             }
             Event::ViewChanged {
@@ -657,7 +831,7 @@ impl TuiConnection<'_> {
                 action_id,
                 title,
                 allow_panes,
-            } if route == self.active.route => {
+            } if ClientRoute::from(route) == self.active.route => {
                 self.event_invoke_plugin(route, plugin_id, action_id, title, allow_panes)
                     .await?;
             }
@@ -698,7 +872,7 @@ impl TuiConnection<'_> {
         cell_width_px: u32,
         cell_height_px: u32,
     ) -> Result<()> {
-        self.active.route = route;
+        self.active.route = ClientRoute::from(route);
         self.active.viewport.outer = viewport;
         self.active.viewport.cell_width_px = cell_width_px;
         self.active.viewport.cell_height_px = cell_height_px;
@@ -711,7 +885,7 @@ impl TuiConnection<'_> {
         terminal_id: Uuid,
         status: portable_pty::ExitStatus,
     ) -> Result<bool> {
-        if terminal_id != self.active.route.terminal_id {
+        if self.active.route.terminal_id != Some(terminal_id) {
             return Ok(false);
         }
         match self
@@ -751,10 +925,9 @@ impl TuiConnection<'_> {
         {
             Ok(Some(req)) if !corvid_protocol::valid_launcher_argv(&req.argv) => {
                 let notice = format!("Plugin '{plugin_id}' provided an invalid launch command.");
-                self.active
-                    .terminal
-                    .finish_plugin_invoke(route, notice)
-                    .await?;
+                if let Some((terminal, _)) = self.active.terminal_handle() {
+                    terminal.finish_plugin_invoke(route, notice).await?;
+                }
             }
             Ok(Some(req)) => {
                 let axis = match req.target {
@@ -778,16 +951,16 @@ impl TuiConnection<'_> {
                 self.switch(Destination::Tab(cmd), None, true).await?;
             }
             Ok(None) => {
-                self.active
-                    .terminal
-                    .finish_plugin_invoke(route, format!("Ran {title}"))
-                    .await?;
+                if let Some((terminal, _)) = self.active.terminal_handle() {
+                    terminal
+                        .finish_plugin_invoke(route, format!("Ran {title}"))
+                        .await?;
+                }
             }
             Err(message) => {
-                self.active
-                    .terminal
-                    .finish_plugin_invoke(route, message)
-                    .await?;
+                if let Some((terminal, _)) = self.active.terminal_handle() {
+                    terminal.finish_plugin_invoke(route, message).await?;
+                }
             }
         }
         Ok(())
@@ -800,17 +973,12 @@ impl TuiConnection<'_> {
         };
         self.switch(Destination::Exact(destination), None, true)
             .await?;
-        if self.active.location == destination {
-            self.active
-                .terminal
-                .action(
-                    self.active.route.client_id,
-                    None,
-                    Action::MouseClick {
-                        route: self.active.route,
-                        mouse,
-                    },
-                )
+        if self.active.location == destination
+            && let Some((terminal, route)) = self.active.terminal_handle()
+        {
+            let terminal = terminal.clone();
+            terminal
+                .action(route.client_id, None, Action::MouseClick { route, mouse })
                 .await?;
         }
         Ok(())
@@ -826,7 +994,7 @@ impl TuiConnection<'_> {
                 if let Some(route) = new_route
                     && self.active.location == location
                 {
-                    self.active.route = route;
+                    self.active.route = ClientRoute::from(route);
                     self.view_changed(None, false).await?;
                 }
             }
@@ -911,16 +1079,16 @@ impl TuiConnection<'_> {
                     .await?;
             }
             Ok(None) => {
-                if modal {
-                    self.active.terminal.resume(self.active.route).await?;
+                if modal && let Some((terminal, route)) = self.active.terminal_handle() {
+                    terminal.resume(route).await?;
                 }
                 if request_id.is_some() {
                     self.view_changed(request_id, false).await?;
                 }
             }
             Err(fault) => {
-                if modal {
-                    self.active.terminal.resume(self.active.route).await?;
+                if modal && let Some((terminal, route)) = self.active.terminal_handle() {
+                    terminal.resume(route).await?;
                 }
                 self.fault(request_id, fault).await?;
             }
@@ -941,8 +1109,8 @@ impl TuiConnection<'_> {
                     .await?;
             }
             Ok(Closed::Unchanged) => {
-                if modal {
-                    self.active.terminal.resume(self.active.route).await?;
+                if modal && let Some((terminal, route)) = self.active.terminal_handle() {
+                    terminal.resume(route).await?;
                 }
                 self.view_changed(request_id, false).await?;
             }
@@ -952,8 +1120,8 @@ impl TuiConnection<'_> {
                 return Ok(true);
             }
             Err(fault) => {
-                if modal {
-                    self.active.terminal.resume(self.active.route).await?;
+                if modal && let Some((terminal, route)) = self.active.terminal_handle() {
+                    terminal.resume(route).await?;
                 }
                 self.fault(request_id, fault).await?;
             }
@@ -967,6 +1135,7 @@ impl TuiConnection<'_> {
         paste_discarded: bool,
     ) -> Result<()> {
         self.preview_tab = None;
+        self.plugin_tui_leader = false;
         self.sync_pane_stream().await;
         let viewport = self.active.viewport.outer;
         let view = ViewChanged {
@@ -983,14 +1152,24 @@ impl TuiConnection<'_> {
             }),
             paste_discarded,
         };
-        self.send(request_id, Body::ViewChanged(view)).await
+        self.send(request_id, Body::ViewChanged(view)).await?;
+        if self.active.is_plugin_pane() && !self.workspace_ui {
+            self.render_plugin_tui().await?;
+        }
+        Ok(())
     }
 
     async fn history(
         &mut self,
         request: &corvid_protocol::wire::ReadTerminalHistory,
     ) -> Result<corvid_protocol::wire::TerminalHistory, ProtocolFault> {
-        let route = self.active.route;
+        let Some((terminal, route)) = self.active.terminal_handle() else {
+            return Err(ProtocolFault::new(
+                "NoTerminal",
+                "plugin pane has no terminal history",
+            ));
+        };
+        let terminal = terminal.clone();
         require_view(request.expected_view_revision, route.view_revision)?;
         let now = Instant::now();
         if self.last_history.is_some_and(|last| {
@@ -1002,10 +1181,7 @@ impl TuiConnection<'_> {
             ));
         }
         self.last_history = Some(now);
-        self.active
-            .terminal
-            .history(route, request.shell_only)
-            .await
+        terminal.history(route, request.shell_only).await
     }
 
     async fn update_terminal_colors(
@@ -1015,7 +1191,7 @@ impl TuiConnection<'_> {
         let Some(token) = update.route_token.as_ref() else {
             return Err(invalid("missing route token"));
         };
-        if parse_route(token)? != self.active.route {
+        if parse_client_route(token)? != self.active.route {
             return Err(ProtocolFault::new(
                 "StaleRoute",
                 "terminal color update targeted an inactive route",
@@ -1031,10 +1207,217 @@ impl TuiConnection<'_> {
         self.workspaces
             .set_client_colors(self.active.route.client_id, colors.clone())
             .await;
-        self.active
-            .terminal
-            .set_colors(self.active.route, colors.clone())
-            .await
+        if let Some((terminal, route)) = self.active.terminal_handle() {
+            let terminal = terminal.clone();
+            terminal.set_colors(route, colors.clone()).await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_plugin_active_body(
+        &mut self,
+        body: &Body,
+        request_id: Option<String>,
+    ) -> Result<bool> {
+        match body {
+            Body::Ping(_) => {
+                self.send(request_id, Body::Pong(Pong {})).await?;
+            }
+            Body::FrameApplied(_) => {}
+            Body::ResizeViewport(resize)
+                if Uuid::parse_str(&resize.client_id) == Ok(self.active.route.client_id) =>
+            {
+                match viewport(resize.viewport.as_ref()) {
+                    Ok(outer) => {
+                        self.active.viewport.outer = outer;
+                        self.active.viewport.cell_width_px = resize
+                            .viewport
+                            .as_ref()
+                            .and_then(|v| v.cell_width_px)
+                            .unwrap_or(0);
+                        self.active.viewport.cell_height_px = resize
+                            .viewport
+                            .as_ref()
+                            .and_then(|v| v.cell_height_px)
+                            .unwrap_or(0);
+                        self.workspaces.record_view(&self.active).await;
+                        if !self.workspace_ui {
+                            self.render_plugin_tui().await?;
+                        }
+                    }
+                    Err(fault) => self.fault(request_id, fault).await?,
+                }
+            }
+            Body::ResizeViewport(_) => {
+                self.fault(request_id, invalid("resize targets a different client"))
+                    .await?;
+            }
+            Body::RedrawView(_) => {
+                if !self.workspace_ui {
+                    self.render_plugin_tui().await?;
+                }
+            }
+            Body::InputChunk(input) => {
+                let Some(token) = input.route_token.as_ref() else {
+                    self.fault(request_id, invalid("missing input route"))
+                        .await?;
+                    return Ok(false);
+                };
+                match parse_client_route(token) {
+                    Ok(route) if route == self.active.route => {
+                        if self.workspace_ui {
+                            self.fault(
+                                request_id,
+                                ProtocolFault::new(
+                                    "NoTerminal",
+                                    "no terminal is active in this pane",
+                                ),
+                            )
+                            .await?;
+                        } else {
+                            return self.handle_plugin_tui_input(&input.data).await;
+                        }
+                    }
+                    Ok(_) => {
+                        self.fault(
+                            request_id,
+                            ProtocolFault::new(
+                                "StaleRoute",
+                                "input targeted an inactive or retired route",
+                            ),
+                        )
+                        .await?;
+                    }
+                    Err(fault) => self.fault(request_id, fault).await?,
+                }
+            }
+            Body::PasteBegin(_) | Body::PasteChunk(_) | Body::PasteEnd(_) | Body::TuiAction(_) => {
+                self.fault(
+                    request_id,
+                    ProtocolFault::new("NoTerminal", "no terminal is active in this pane"),
+                )
+                .await?;
+            }
+            _ => {
+                self.fault(
+                    request_id,
+                    ProtocolFault::new("UnsupportedCapability", "unavailable TUI command"),
+                )
+                .await?;
+            }
+        }
+        Ok(false)
+    }
+
+    async fn handle_plugin_tui_input(&mut self, bytes: &[u8]) -> Result<bool> {
+        for &byte in bytes {
+            if self.plugin_tui_leader {
+                self.plugin_tui_leader = false;
+                match byte {
+                    b'q' => {
+                        self.send(None, Body::Detach(corvid_protocol::wire::Detach {}))
+                            .await?;
+                        return Ok(true);
+                    }
+                    b'n' => {
+                        self.switch(
+                            Destination::Tab(crate::terminal::TabCommand::Next),
+                            None,
+                            true,
+                        )
+                        .await?;
+                    }
+                    b'p' => {
+                        self.switch(
+                            Destination::Tab(crate::terminal::TabCommand::Previous),
+                            None,
+                            true,
+                        )
+                        .await?;
+                    }
+                    b']' | b'[' | b'\t' => {
+                        self.switch(
+                            Destination::Tab(crate::terminal::TabCommand::NextPane),
+                            None,
+                            true,
+                        )
+                        .await?;
+                    }
+                    b'x' => {
+                        if self
+                            .close(CloseTarget::Pane(self.active.location), None, true)
+                            .await?
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    b'c' => {
+                        self.switch(
+                            Destination::Tab(crate::terminal::TabCommand::Create),
+                            None,
+                            true,
+                        )
+                        .await?;
+                    }
+                    _ => {}
+                }
+            } else if byte == corvid_core::KEY_LEADER {
+                self.plugin_tui_leader = true;
+            }
+        }
+        Ok(false)
+    }
+
+    async fn render_plugin_tui(&mut self) -> Result<()> {
+        let display = self.display_rx.borrow_and_update().clone();
+        let handles = self
+            .workspaces
+            .preview_handles(&self.active, self.active.location.tab)
+            .await;
+        let mut screens = std::collections::HashMap::with_capacity(handles.len());
+        for (pane_id, handle) in handles {
+            if let Some(rx) = handle.try_preview_snapshot()
+                && let Ok(Ok((_viewport, screen))) = rx.await
+            {
+                screens.insert(pane_id, screen);
+            }
+        }
+        let ansi = crate::terminal::render_plugin_tui_frame(
+            self.active.viewport.outer,
+            self.active.location,
+            &display,
+            &screens,
+        );
+        self.plugin_tui_frame_id = self.plugin_tui_frame_id.wrapping_add(1);
+        let header = RenderHeader {
+            host_id: self.session.host_id.clone(),
+            server_epoch: self.session.server_epoch.clone(),
+            client_id: self.active.route.client_id.to_string(),
+            view_revision: self.active.route.view_revision,
+            render_generation: self.plugin_tui_render_gen,
+            frame_id: self.plugin_tui_frame_id,
+            base_frame_id: None,
+            ansi_bytes: ansi.len() as u32,
+            preview: None,
+            wheel_encoding: corvid_protocol::wire::WheelEncoding::Disabled.into(),
+            alternate_screen: None,
+            mouse_tracking: None,
+            terminal_colors: None,
+            pointer_shape: None,
+            kitty_keyboard_flags: None,
+            focus_events: None,
+            image_placements: Vec::new(),
+            dnd_accept_mimes: Vec::new(),
+            sgr_pixels_mouse: None,
+            wrapped_rows: Vec::new(),
+            tui_overlay_active: None,
+        };
+        timeout(
+            COMMAND_TIMEOUT,
+            crate::runtime::platform::render(self.writer, RenderFrame { header, ansi }),
+        )
+        .await??;
+        Ok(())
     }
 
     async fn send(&mut self, id: Option<String>, body: Body) -> Result<()> {

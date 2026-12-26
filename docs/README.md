@@ -18,6 +18,7 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 - [Terminal Runtime, Rendering, and Input](architecture/terminal-runtime.md) — PTY/screen pipeline, writer ownership, input protocols, and overload bounds
 - [Native OSC Policy & OSC 7577](architecture/osc-policy.md) — Four-tier OSC trust model, native-vs-plugin boundary, `HubTopic::Terminals`, and Program Resume Protocol (`OSC 7577`)
 - [Plugin Access Architecture and Multi-Host Routing](architecture/plugins.md) — Two-axis plugin access model, security boundaries, and Desktop multi-host routing
+- [Plugin Panes (`ui.pane`)](architecture/plugin-panes.md) — `PaneContent::Plugin` layout, `plugin_panes.v1` protocol, writer-lease fencing, TUI fallback, and planned offscreen surface compositing
 - [Provider Adapters and Exact Focus](architecture/providers-and-focus.md) — OSC observation contract, provenance boundaries, and Desktop/TUI focus routing
 
 ## Contributors & AI Agents

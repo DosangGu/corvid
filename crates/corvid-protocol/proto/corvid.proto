@@ -83,6 +83,8 @@ message Envelope {
     ClearSnapshots clear_snapshots = 156;
     SnapshotsCleared snapshots_cleared = 157;
     TuiAction tui_action = 158;
+    UpdatePluginPane update_plugin_pane = 159;
+    PluginPaneUpdated plugin_pane_updated = 160;
 
     // Hub service (tags 200..=229)
     SubscribeHubEvents subscribe_hub_events = 200;
@@ -388,6 +390,8 @@ message LayoutNodeState {
   ProgramResumeInfo resume_info = 5;
   // Unix timestamp (seconds) of the latest saved cold snapshot for this pane.
   optional uint64 saved_snapshot_unix_secs = 6;
+  // Metadata for a plugin pane (absent for terminal panes).
+  PluginPaneState plugin_pane = 7;
   oneof body {
     string pane_id = 1;
     SplitState split = 2;
@@ -720,6 +724,7 @@ message CreateView {
     SplitPane split_pane = 7;
   }
   optional LaunchCommand launch = 10;
+  optional PluginPaneCreate plugin_pane = 11;
 }
 
 message SplitPane {
@@ -1356,3 +1361,27 @@ message SnapshotsCleared {
   uint32 removed_count = 1;
   uint64 freed_bytes = 2;
 }
+
+message PluginPaneState {
+  string plugin_id = 1;
+  string view_kind = 2;
+  optional string state_json = 3;
+}
+
+message PluginPaneCreate {
+  string plugin_id = 1;
+  string view_kind = 2;
+  optional string title = 3;
+  optional string state_json = 4;
+}
+
+message UpdatePluginPane {
+  optional uint64 expected_view_revision = 1;
+  ViewSelection location = 2;
+  optional string title = 3;
+  optional string state_json = 4;
+  bool clear_title = 5;
+  bool clear_state_json = 6;
+}
+
+message PluginPaneUpdated {}

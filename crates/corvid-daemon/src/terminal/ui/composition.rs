@@ -297,6 +297,11 @@ impl Composition {
                         body.x + col.min(body.width - 1) + 1
                     ));
                 }
+            } else if let Some(spec) = display.layout.plugin_pane(Location {
+                pane: id,
+                ..location
+            }) {
+                paint_plugin_pane_placeholder(&mut ansi, body, spec, id == location.pane, dimmed);
             } else {
                 for row in 0..body.height {
                     let _ = write!(
@@ -1020,6 +1025,84 @@ impl super::super::lease::Lease {
     }
 }
 
+pub(crate) fn render_plugin_tui_frame(
+    outer: Viewport,
+    location: Location,
+    display: &DisplayLayout,
+    sibling_screens: &std::collections::HashMap<Uuid, std::sync::Arc<ScreenSnapshot>>,
+) -> Vec<u8> {
+    let view = Composition::new(outer, &display.layout, location, None, Some(display));
+    let header = HeaderMotion::default();
+    view.paint(location, None, true, display, &header, |id| {
+        sibling_screens.get(&id).cloned()
+    })
+    .into_bytes()
+}
+
+fn paint_plugin_pane_placeholder(
+    ansi: &mut String,
+    body: Rect,
+    spec: &corvid_core::layout::PluginPaneSpec,
+    focused: bool,
+    dimmed: bool,
+) {
+    for row in 0..body.height {
+        let _ = write!(
+            ansi,
+            "\x1b[{};{}H\x1b[0m\x1b[{}X",
+            body.y + row + 1,
+            body.x + 1,
+            body.width
+        );
+    }
+    let width = usize::from(body.width);
+    let height = usize::from(body.height);
+    if width < 4 || height == 0 {
+        return;
+    }
+    let title = spec
+        .title
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .unwrap_or(spec.view_kind.as_str());
+    let title = corvid_core::layout::clean_title(title);
+    let subtitle = format!("{} · {}", spec.plugin_id, spec.view_kind);
+    let mut lines: Vec<(&str, String)> = Vec::with_capacity(4);
+    let title_style = if dimmed { "\x1b[0;2m" } else { "\x1b[0;1;36m" };
+    let muted_style = "\x1b[0;2m";
+    lines.push((title_style, title));
+    if height >= 2 {
+        lines.push((muted_style, subtitle));
+    }
+    if height >= 4 {
+        lines.push((
+            muted_style,
+            "Plugin pane · rendered in Corvid Desktop".to_owned(),
+        ));
+    }
+    if focused && height >= 5 {
+        lines.push((
+            muted_style,
+            "Ctrl+] p switch/close · Ctrl+] t tabs · Ctrl+] q detach".to_owned(),
+        ));
+    }
+    let start_row = height.saturating_sub(lines.len()) / 2;
+    for (idx, (style, text)) in lines.iter().enumerate() {
+        let row = start_row + idx;
+        if row >= height {
+            break;
+        }
+        let clipped = clip(text, width);
+        let col = width.saturating_sub(clipped.width()) / 2;
+        let _ = write!(
+            ansi,
+            "\x1b[{};{}H{style}{clipped}\x1b[0m",
+            body.y as usize + row + 1,
+            body.x as usize + col + 1,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1422,5 +1505,82 @@ mod tests {
             pane_exit_status(&exited_display, location.pane).as_deref(),
             Some("Exited (7)")
         );
+    }
+
+    #[test]
+    fn composition_paints_plugin_pane_placeholder_standalone_and_split() {
+        let spec = corvid_core::layout::PluginPaneSpec {
+            plugin_id: "corvid.code-reader".into(),
+            view_kind: "code_reader".into(),
+            title: Some("Code Reader".into()),
+            state_json: None,
+        };
+        let mut layout = Layout::empty_terminal();
+        let term_loc = layout.primary().unwrap();
+        let plugin_loc = layout
+            .split_plugin_pane(term_loc, corvid_core::layout::Axis::Horizontal, spec)
+            .unwrap();
+        let display = DisplayLayout {
+            layout: Arc::new(layout.clone()),
+            titles: Default::default(),
+            program_statuses: Default::default(),
+            exit_statuses: Default::default(),
+            program_resumes: Default::default(),
+            reported_directories: Default::default(),
+            execution_contexts: Default::default(),
+            user_vars: Default::default(),
+        };
+        let outer = Viewport::new(100, 12).unwrap();
+        let view = Composition::new(outer, &layout, plugin_loc, None, Some(&display));
+        let screen = Arc::new(ScreenSnapshot::from_ansi(
+            Viewport::new(50, 11).unwrap(),
+            b"agent>",
+            None,
+        ));
+        let ansi = view.paint(
+            plugin_loc,
+            None,
+            false,
+            &display,
+            &HeaderMotion::default(),
+            |id| (id == term_loc.pane).then(|| Arc::clone(&screen)),
+        );
+        assert!(ansi.contains("Code Reader"));
+        assert!(ansi.contains("corvid.code-reader"));
+        assert!(ansi.contains("rendered in Corvid Desktop"));
+        assert!(ansi.contains("Ctrl+] p"));
+        assert!(ansi.contains("\x1b[?25l"));
+
+        // Standalone plugin tab renders cleanly as well.
+        let mut solo = Layout::empty_terminal();
+        let solo_ws = solo.primary().unwrap().workspace;
+        let solo_plugin = solo
+            .add_plugin_tab(
+                solo_ws,
+                "Viewer".into(),
+                None,
+                corvid_core::layout::PluginPaneSpec {
+                    plugin_id: "corvid.file-viewer".into(),
+                    view_kind: "file_viewer".into(),
+                    title: None,
+                    state_json: None,
+                },
+            )
+            .unwrap();
+        let solo_display = DisplayLayout {
+            layout: Arc::new(solo.clone()),
+            ..display
+        };
+        let solo_view = Composition::new(outer, &solo, solo_plugin, None, Some(&solo_display));
+        let solo_ansi = solo_view.paint(
+            solo_plugin,
+            None,
+            false,
+            &solo_display,
+            &HeaderMotion::default(),
+            |_| None,
+        );
+        assert!(solo_ansi.contains("file_viewer"));
+        assert!(solo_ansi.contains("corvid.file-viewer"));
     }
 }

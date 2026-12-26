@@ -1342,6 +1342,7 @@ mod tests {
                 offer_recovery: false,
                 terminal_colors: None,
                 palette_shortcut_hint: None,
+                plugin_panes_enabled: false,
             }
         }
 
@@ -1351,9 +1352,9 @@ mod tests {
         ) -> Vec<String> {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             loop {
-                let history = active
-                    .terminal
-                    .history(active.route, false)
+                let (terminal, route) = active.terminal_handle().expect("terminal active");
+                let history = terminal
+                    .history(route, false)
                     .await
                     .expect("read terminal history");
                 if history.lines.iter().any(|line| line.contains(needle)) {
