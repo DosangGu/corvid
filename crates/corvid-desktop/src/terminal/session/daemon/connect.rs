@@ -11,9 +11,9 @@ use corvid_protocol::wire::{
     Attach, AttachRole, Attached, LaunchCommand, RouteToken, ViewSelection,
 };
 use corvid_protocol::{
-    CLIPBOARD_WRITE_CAPABILITY, COMMAND_TIMEOUT, CREATE_VIEW_CAPABILITY, DEFAULT_SHELL_CAPABILITY,
-    Frame, PANE_PREVIEW_CAPABILITY, PLUGIN_PANES_CAPABILITY, ProtocolFault,
-    SESSION_CLIENTS_CAPABILITY, WRITER_RESUME_CAPABILITY, decode_envelope,
+    CLIPBOARD_WRITE_CAPABILITY, COMMAND_TIMEOUT, DEFAULT_SHELL_CAPABILITY, Frame,
+    PANE_PREVIEW_CAPABILITY, PLUGIN_PANES_CAPABILITY, ProtocolFault, SESSION_CLIENTS_CAPABILITY,
+    WRITER_RESUME_CAPABILITY, decode_envelope,
 };
 use uuid::Uuid;
 
@@ -197,25 +197,17 @@ pub(super) async fn run_reconnecting(
 
 pub(crate) async fn prepare_destination(
     destination: &Destination,
-    capabilities: Vec<String>,
     explicit: bool,
     expected_host: Option<&str>,
     prompts: &Prompts,
     progress: impl Fn(&str),
 ) -> Result<(ControlEndpoint, InteractiveConnection)> {
     if let Some(remote) = destination.remote() {
-        let (remote, link) = remote_bootstrap::connect(
-            remote,
-            capabilities,
-            explicit,
-            expected_host,
-            prompts,
-            progress,
-        )
-        .await?;
+        let (remote, link) =
+            remote_bootstrap::connect(remote, explicit, expected_host, prompts, progress).await?;
         Ok((remote.endpoint(), link))
     } else {
-        local_bootstrap::connect(capabilities, explicit, expected_host, prompts, progress).await
+        local_bootstrap::connect(explicit, expected_host, prompts, progress).await
     }
 }
 
@@ -233,26 +225,6 @@ pub(super) struct AttachedSession {
 pub(super) enum AttachOutcome {
     Attached(Box<AttachedSession>),
     Finished(String),
-}
-
-fn attach_capabilities(target: &AttachTarget) -> Vec<String> {
-    let mut capabilities: Vec<String> = [
-        "attach.v1",
-        "render.v1",
-        "paste.v1",
-        "select_view.v1",
-        CREATE_VIEW_CAPABILITY,
-        PANE_PREVIEW_CAPABILITY,
-        DEFAULT_SHELL_CAPABILITY,
-        PLUGIN_PANES_CAPABILITY,
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    if matches!(target, AttachTarget::Takeover { .. }) {
-        capabilities.push(SESSION_CLIENTS_CAPABILITY.into());
-    }
-    capabilities
 }
 
 fn known_host_for(target: &AttachTarget) -> Option<String> {
@@ -454,7 +426,6 @@ async fn attach_workspace_target(
     destination: &Destination,
     view_store: &ViewStore,
     endpoint: &corvid_client::ControlEndpoint,
-    capabilities: &[String],
     grid: Grid,
     resume: bool,
     link: &mut InteractiveConnection,
@@ -510,7 +481,7 @@ async fn attach_workspace_target(
             }
             Err(error) => return Err(error),
         }
-        *link = endpoint.interactive(capabilities.to_vec()).await?;
+        *link = endpoint.interactive(Vec::new()).await?;
         ensure!(
             link.session().host_id == host_id && link.session().server_epoch == epoch,
             "The Corvid daemon changed while opening the workspace"
@@ -570,7 +541,6 @@ async fn connect_for_attach(
     destination: &Destination,
     connect_destination: &Destination,
     target: &AttachTarget,
-    capabilities: &[String],
     explicit: bool,
     expected_host: Option<&str>,
     expected_epoch: Option<&str>,
@@ -591,14 +561,10 @@ async fn connect_for_attach(
     if let AttachTarget::NewWorkspace { endpoint, .. } | AttachTarget::Terminal { endpoint, .. } =
         target
     {
-        return Ok((
-            endpoint.clone(),
-            endpoint.interactive(capabilities.to_vec()).await?,
-        ));
+        return Ok((endpoint.clone(), endpoint.interactive(Vec::new()).await?));
     }
     prepare_destination(
         connect_destination,
-        capabilities.to_vec(),
         explicit,
         expected_host,
         prompts,
@@ -644,7 +610,6 @@ async fn send_attach_request(
     destination: &Destination,
     view_store: &ViewStore,
     endpoint: &corvid_client::ControlEndpoint,
-    capabilities: &[String],
     grid: Grid,
     resume: bool,
     resume_token: Option<Uuid>,
@@ -692,7 +657,6 @@ async fn send_attach_request(
                 destination,
                 view_store,
                 endpoint,
-                capabilities,
                 grid,
                 resume,
                 link,
@@ -808,7 +772,6 @@ pub(super) async fn attach_session(
     parked: &ParkedConnections,
     shared: &Arc<Shared>,
 ) -> Result<AttachOutcome> {
-    let capabilities = attach_capabilities(&target);
     let known_host = known_host_for(&target);
     let expected_epoch = expected_epoch_for(&target).map(str::to_owned);
     let connect_destination =
@@ -818,7 +781,6 @@ pub(super) async fn attach_session(
         destination,
         &connect_destination,
         &target,
-        &capabilities,
         explicit,
         expected_host,
         expected_epoch.as_deref(),
@@ -860,7 +822,6 @@ pub(super) async fn attach_session(
         destination,
         view_store,
         &endpoint,
-        &capabilities,
         grid,
         resume,
         resume_token,
@@ -940,106 +901,7 @@ pub(super) async fn attach(
                 .any(|name| name == DEFAULT_SHELL_CAPABILITY));
     request.take_over |= resume && supports_resume && existing;
     request.viewport = Some(grid.wire());
-    request.terminal_capabilities.push("legacy_vt.v1".into());
-    if link
-        .session()
-        .capabilities
-        .iter()
-        .any(|cap| cap == CLIPBOARD_WRITE_CAPABILITY)
-    {
-        request
-            .terminal_capabilities
-            .push(CLIPBOARD_WRITE_CAPABILITY.into());
-    }
-    if link
-        .session()
-        .capabilities
-        .iter()
-        .any(|cap| cap == corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY)
-    {
-        request
-            .terminal_capabilities
-            .push(corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY.into());
-    }
-    if link
-        .session()
-        .capabilities
-        .iter()
-        .any(|cap| cap == corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY)
-    {
-        request
-            .terminal_capabilities
-            .push(corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY.into());
-    }
-    if link
-        .session()
-        .capabilities
-        .iter()
-        .any(|cap| cap == corvid_protocol::KITTY_GRAPHICS_CAPABILITY)
-    {
-        request
-            .terminal_capabilities
-            .push(corvid_protocol::KITTY_GRAPHICS_CAPABILITY.into());
-    }
-    if link
-        .session()
-        .capabilities
-        .iter()
-        .any(|cap| cap == corvid_protocol::KITTY_DND_CAPABILITY)
-    {
-        request
-            .terminal_capabilities
-            .push(corvid_protocol::KITTY_DND_CAPABILITY.into());
-    }
-    if link
-        .session()
-        .capabilities
-        .iter()
-        .any(|cap| cap == corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY)
-    {
-        request
-            .terminal_capabilities
-            .push(corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY.into());
-    }
-    if request.create_tab.is_some()
-        && link
-            .session()
-            .capabilities
-            .iter()
-            .any(|name| name == corvid_protocol::VIEW_TITLES_CAPABILITY)
-    {
-        request.create_tab = Some(String::new());
-    }
-    if link
-        .session()
-        .capabilities
-        .iter()
-        .any(|cap| cap == PANE_PREVIEW_CAPABILITY)
-    {
-        request
-            .terminal_capabilities
-            .push(PANE_PREVIEW_CAPABILITY.into());
-    }
-    if link
-        .session()
-        .capabilities
-        .iter()
-        .any(|cap| cap == WRITER_RESUME_CAPABILITY)
-    {
-        request
-            .terminal_capabilities
-            .push(WRITER_RESUME_CAPABILITY.into());
-    }
-    if link
-        .session()
-        .capabilities
-        .iter()
-        .any(|cap| cap == PLUGIN_PANES_CAPABILITY)
-    {
-        request
-            .terminal_capabilities
-            .push(PLUGIN_PANES_CAPABILITY.into());
-    }
+    apply_negotiated_attach_capabilities(&link.session().capabilities, &mut request);
     if request.requested_role == AttachRole::Unspecified as i32 {
         request.requested_role = AttachRole::Writer as i32;
     }
@@ -1112,6 +974,35 @@ pub(super) fn validate_selection(view: &ViewSelection) -> Result<()> {
     Ok(())
 }
 
+fn apply_negotiated_attach_capabilities(session_capabilities: &[String], request: &mut Attach) {
+    let has = |name: &str| session_capabilities.iter().any(|cap| cap == name);
+    request.terminal_capabilities.push("legacy_vt.v1".into());
+    for capability in [
+        CLIPBOARD_WRITE_CAPABILITY,
+        corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY,
+        corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY,
+        corvid_protocol::KITTY_GRAPHICS_CAPABILITY,
+        corvid_protocol::KITTY_DND_CAPABILITY,
+        corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY,
+    ] {
+        if has(capability) {
+            request.terminal_capabilities.push(capability.into());
+        }
+    }
+    if request.create_tab.is_some() && has(corvid_protocol::VIEW_TITLES_CAPABILITY) {
+        request.create_tab = Some(String::new());
+    }
+    for capability in [
+        PANE_PREVIEW_CAPABILITY,
+        WRITER_RESUME_CAPABILITY,
+        PLUGIN_PANES_CAPABILITY,
+    ] {
+        if has(capability) {
+            request.terminal_capabilities.push(capability.into());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,9 +1034,123 @@ mod tests {
     }
 
     #[test]
-    fn attach_capabilities_includes_plugin_panes_v1() {
+    fn bootstrap_hello_handshakes_with_v0_23_and_v0_24_daemons() {
+        const V0_23_0_TUI_CAPABILITIES: &[&str] = &[
+            corvid_protocol::ATTACH_RECOVERY_CAPABILITY,
+            corvid_protocol::PROGRAM_RESUME_CAPABILITY,
+            corvid_protocol::VIEW_TITLES_CAPABILITY,
+            "attach.v1",
+            SESSION_CLIENTS_CAPABILITY,
+            WRITER_RESUME_CAPABILITY,
+            corvid_protocol::GRACEFUL_DETACH_CAPABILITY,
+            corvid_protocol::PARK_TERMINAL_CAPABILITY,
+            corvid_protocol::RESUME_ATTACH_CAPABILITY,
+            "render.v1",
+            "ping.v1",
+            "paste.v1",
+            "tabs.v1",
+            "select_view.v1",
+            corvid_protocol::CREATE_VIEW_CAPABILITY,
+            corvid_protocol::CREATE_VIEW_LAUNCH_CAPABILITY,
+            corvid_protocol::CLOSE_VIEW_CAPABILITY,
+            PANE_PREVIEW_CAPABILITY,
+            corvid_protocol::TAB_PREVIEW_CAPABILITY,
+            corvid_protocol::TERMINAL_HISTORY_CAPABILITY,
+            corvid_protocol::COMMAND_HISTORY_CAPABILITY,
+            CLIPBOARD_WRITE_CAPABILITY,
+            corvid_protocol::MOVE_TAB_CAPABILITY,
+            corvid_protocol::REORDER_TAB_CAPABILITY,
+            corvid_protocol::STATUS_BAR_CAPABILITY,
+            corvid_protocol::WORKSPACE_UI_CAPABILITY,
+            corvid_protocol::TUI_PALETTE_V2_CAPABILITY,
+            corvid_protocol::TERMINAL_NOTIFICATIONS_CAPABILITY,
+            corvid_protocol::TERMINAL_COLORS_SYNC_CAPABILITY,
+            corvid_protocol::KITTY_GRAPHICS_CAPABILITY,
+            corvid_protocol::KITTY_DND_CAPABILITY,
+            corvid_protocol::TERMINAL_HOST_RESTART_CAPABILITY,
+            DEFAULT_SHELL_CAPABILITY,
+        ];
+        let greeting = corvid_protocol::hello_with_version(
+            "hello-1".into(),
+            None,
+            Vec::new(),
+            Some(env!("CARGO_PKG_VERSION").into()),
+        );
+        let (_, reply) = corvid_protocol::accept_hello_with_compatibility(
+            &greeting,
+            corvid_protocol::PeerRole::Tui,
+            "host-1",
+            "epoch-1",
+            V0_23_0_TUI_CAPABILITIES,
+            Some(corvid_protocol::MIN_COMPATIBLE_DAEMON_VERSION),
+            Some(corvid_protocol::MIN_COMPATIBLE_CLIENT_VERSION),
+        )
+        .expect("v0.23.0 daemon should accept bootstrap Hello");
+        let session =
+            corvid_protocol::check_hello_result(&greeting, &reply, corvid_protocol::PeerRole::Tui)
+                .expect("Desktop should accept v0.23.0 HelloResult");
+        let compatibility = corvid_protocol::evaluate_compatibility(
+            env!("CARGO_PKG_VERSION"),
+            corvid_protocol::MIN_COMPATIBLE_DAEMON_VERSION,
+            &session,
+        );
         assert!(
-            attach_capabilities(&AttachTarget::Default).contains(&PLUGIN_PANES_CAPABILITY.into())
+            matches!(
+                compatibility,
+                corvid_protocol::CompatibilityStatus::CompatibleUpgradeAvailable { .. }
+                    | corvid_protocol::CompatibilityStatus::CompatibleCurrent
+            ),
+            "unexpected compatibility status: {compatibility:?}"
+        );
+        assert!(
+            !DriverCapabilities::from_daemon_session(&session.capabilities, false)
+                .plugin_panes_supported
+        );
+
+        let mut modern_capabilities = V0_23_0_TUI_CAPABILITIES.to_vec();
+        modern_capabilities.push(PLUGIN_PANES_CAPABILITY);
+        let (_, reply) = corvid_protocol::accept_hello_with_compatibility(
+            &greeting,
+            corvid_protocol::PeerRole::Tui,
+            "host-1",
+            "epoch-2",
+            &modern_capabilities,
+            Some(env!("CARGO_PKG_VERSION")),
+            Some(corvid_protocol::MIN_COMPATIBLE_CLIENT_VERSION),
+        )
+        .expect("v0.24+ daemon should accept bootstrap Hello");
+        let session =
+            corvid_protocol::check_hello_result(&greeting, &reply, corvid_protocol::PeerRole::Tui)
+                .expect("Desktop should accept v0.24+ HelloResult");
+        assert!(
+            DriverCapabilities::from_daemon_session(&session.capabilities, false)
+                .plugin_panes_supported
+        );
+    }
+
+    #[test]
+    fn apply_negotiated_attach_capabilities_gates_plugin_panes_on_session_capabilities() {
+        let legacy_session = vec![
+            CLIPBOARD_WRITE_CAPABILITY.to_owned(),
+            PANE_PREVIEW_CAPABILITY.to_owned(),
+            WRITER_RESUME_CAPABILITY.to_owned(),
+        ];
+        let mut legacy_request = Attach::default();
+        apply_negotiated_attach_capabilities(&legacy_session, &mut legacy_request);
+        assert!(
+            !legacy_request
+                .terminal_capabilities
+                .contains(&PLUGIN_PANES_CAPABILITY.into())
+        );
+
+        let mut modern_session = legacy_session;
+        modern_session.push(PLUGIN_PANES_CAPABILITY.to_owned());
+        let mut modern_request = Attach::default();
+        apply_negotiated_attach_capabilities(&modern_session, &mut modern_request);
+        assert!(
+            modern_request
+                .terminal_capabilities
+                .contains(&PLUGIN_PANES_CAPABILITY.into())
         );
     }
 

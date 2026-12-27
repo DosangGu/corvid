@@ -895,6 +895,14 @@ impl Client<'_> {
             }
             Action::UpdatePluginPane(update) => self.update_plugin_pane(update).await?,
             Action::RearrangeTabPanes(mut cmd) => {
+                if !self.shared.snapshot().ui.plugin_panes_supported {
+                    self.shared
+                        .update_ui_releasing(self.view_change.take(), |ui| {
+                            ui.changing = false;
+                            ui.message = "Rearranging panes requires a newer Corvid daemon.".into();
+                        });
+                    return Ok(());
+                }
                 if cmd.expected_view_revision.is_none() {
                     cmd.expected_view_revision = Some(self.route.view_revision);
                 }
