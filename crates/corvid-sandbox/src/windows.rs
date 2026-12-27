@@ -283,42 +283,46 @@ impl Drop for JobAttributeList {
     }
 }
 
-unsafe fn create_win_process(
+struct WinSpawnArgs<'a> {
     token: Option<HANDLE>,
-    app_w: &[u16],
-    cmdline_w: &mut [u16],
-    env_block: &[u16],
+    app_w: &'a [u16],
+    cmdline_w: &'a mut [u16],
+    env_block: &'a [u16],
     cwd_ptr: *const u16,
+}
+
+unsafe fn create_win_process(
+    args: &mut WinSpawnArgs<'_>,
     flags: u32,
     startup_info: *const STARTUPINFOW,
     pi: &mut PROCESS_INFORMATION,
 ) -> std::io::Result<()> {
-    let ok = match token {
+    let ok = match args.token {
         Some(tok) => unsafe {
             CreateProcessAsUserW(
                 tok,
-                app_w.as_ptr(),
-                cmdline_w.as_mut_ptr(),
+                args.app_w.as_ptr(),
+                args.cmdline_w.as_mut_ptr(),
                 ptr::null(),
                 ptr::null(),
                 0,
                 flags,
-                env_block.as_ptr().cast(),
-                cwd_ptr,
+                args.env_block.as_ptr().cast(),
+                args.cwd_ptr,
                 startup_info,
                 pi,
             )
         },
         None => unsafe {
             CreateProcessW(
-                app_w.as_ptr(),
-                cmdline_w.as_mut_ptr(),
+                args.app_w.as_ptr(),
+                args.cmdline_w.as_mut_ptr(),
                 ptr::null(),
                 ptr::null(),
                 0,
                 flags,
-                env_block.as_ptr().cast(),
-                cwd_ptr,
+                args.env_block.as_ptr().cast(),
+                args.cwd_ptr,
                 startup_info,
                 pi,
             )
@@ -345,6 +349,13 @@ fn spawn_win_process(
         .filter(|d| !d.as_os_str().is_empty())
         .map(|d| to_wide_null(d.as_os_str()));
     let cwd_ptr = cwd_w.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+    let mut args = WinSpawnArgs {
+        token,
+        app_w: &app_w,
+        cmdline_w: &mut cmdline_w,
+        env_block: &env_block,
+        cwd_ptr,
+    };
 
     // Bind the child to the Job Object atomically at creation time so a sudden host exit
     // cannot orphan a suspended or unassigned plugin holding executable image locks.
@@ -359,18 +370,8 @@ fn spawn_win_process(
         si.lpAttributeList = attr_list.as_ptr();
         let mut pi = PROCESS_INFORMATION::default();
         let flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
-        let created = unsafe {
-            create_win_process(
-                token,
-                &app_w,
-                &mut cmdline_w,
-                &env_block,
-                cwd_ptr,
-                flags,
-                &raw const si.StartupInfo,
-                &mut pi,
-            )
-        };
+        let created =
+            unsafe { create_win_process(&mut args, flags, &raw const si.StartupInfo, &mut pi) };
         if created.is_ok() {
             unsafe {
                 CloseHandle(pi.hThread);
@@ -386,19 +387,8 @@ fn spawn_win_process(
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
-    unsafe {
-        create_win_process(
-            token,
-            &app_w,
-            &mut cmdline_w,
-            &env_block,
-            cwd_ptr,
-            flags,
-            &si,
-            &mut pi,
-        )
-    }
-    .with_context(|| format!("{api_name} failed"))?;
+    unsafe { create_win_process(&mut args, flags, &si, &mut pi) }
+        .with_context(|| format!("{api_name} failed"))?;
 
     let assigned = unsafe { AssignProcessToJobObject(job.0, pi.hProcess) };
     if assigned == 0 {
