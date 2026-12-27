@@ -12,7 +12,7 @@ for _path in (str(ROOT / "deploy"), str(ROOT / "tests/platform/common")):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from harness import fixture_directory, stop_process_tree
+from harness import fixture_directory, managed_process
 from native_package import build, unpack
 from package import digest, write_json
 
@@ -54,11 +54,12 @@ def check_payload(directory, owner):
 def run_lifecycle(old_executable, new_executable, fixture, install_next):
     runtime = fixture / "run"
     state = fixture / "state"
-    daemon = subprocess.Popen(
+    with managed_process(
         [old_executable, "--runtime-dir", runtime, "daemon", "--state-dir", state],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    try:
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        children=True,
+    ) as daemon:
         start = time.monotonic()
         while time.monotonic() - start < 10:
             probe = subprocess.run(
@@ -78,8 +79,6 @@ def run_lifecycle(old_executable, new_executable, fixture, install_next):
                         capture_output=True)
         assert after.stdout == probe.stdout
         assert daemon.poll() is None
-    finally:
-        stop_process_tree(daemon, timeout=10)
     return sentinel
 
 

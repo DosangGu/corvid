@@ -1,7 +1,9 @@
 """Shared environment, asset, and path helpers for Desktop and plugin UI tests."""
+from collections import defaultdict, deque
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -348,6 +350,210 @@ def stop_process_tree(process, *, timeout=15.0, drain=False, job=None):
         except OSError:
             pass
         return _finish_process(process, timeout=timeout, drain=drain)
+
+
+def _descendant_targets(root_pid):
+    self_pid = os.getpid()
+    self_pgid = os.getpgrp()
+    try:
+        output = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,pgid="],
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pids = {root_pid} - {0, self_pid}
+        pgids = {root_pid} - {0, self_pgid}
+        return pids, pgids
+
+    if output.returncode != 0:
+        pids = {root_pid} - {0, self_pid}
+        pgids = {root_pid} - {0, self_pgid}
+        return pids, pgids
+
+    children_by_ppid = defaultdict(list)
+    pgid_by_pid = {}
+    for line in output.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        try:
+            pid, ppid, pgid = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        children_by_ppid[ppid].append(pid)
+        pgid_by_pid[pid] = pgid
+
+    pids = set()
+    pgids = {root_pid}
+    queue = deque([root_pid])
+    while queue:
+        current = queue.popleft()
+        if current in pids:
+            continue
+        pids.add(current)
+        if (pgid := pgid_by_pid.get(current)) is not None:
+            pgids.add(pgid)
+        queue.extend(children_by_ppid.get(current, ()))
+
+    pids.discard(0)
+    pids.discard(self_pid)
+    pgids.discard(0)
+    pgids.discard(self_pgid)
+    return pids, pgids
+
+
+def _signal_targets(pids, pgids, sig):
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def _targets_alive(pids, pgids):
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            pass
+    for pid in pids:
+        try:
+            os.kill(pid, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            pass
+    return False
+
+
+def terminate_process_tree(root_pid, *, process=None, timeout=10.0, label=None):
+    if os.name == "nt":
+        return
+    pids, pgids = _descendant_targets(root_pid)
+    _signal_targets(pids, pgids, signal.SIGTERM)
+    deadline = time.monotonic() + timeout
+    escalated = False
+
+    def escalate_to_sigkill():
+        nonlocal escalated
+        more_pids, more_pgids = _descendant_targets(root_pid)
+        pids.update(more_pids)
+        pgids.update(more_pgids)
+        if not escalated:
+            escalated = True
+            target = label or f"pid {root_pid}"
+            print(
+                f"note: {target} did not exit after SIGTERM ({timeout:.1f}s); escalated to SIGKILL",
+                file=sys.stderr,
+                flush=True,
+            )
+        _signal_targets(pids, pgids, signal.SIGKILL)
+
+    if process is not None and process.poll() is None:
+        try:
+            process.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            escalate_to_sigkill()
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=10)
+    while _targets_alive(pids, pgids) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if _targets_alive(pids, pgids):
+        escalate_to_sigkill()
+        kill_deadline = time.monotonic() + 5.0
+        while _targets_alive(pids, pgids) and time.monotonic() < kill_deadline:
+            time.sleep(0.05)
+
+
+@contextmanager
+def managed_process(
+    command,
+    *,
+    env=None,
+    cwd=None,
+    stdout=None,
+    stderr=None,
+    stdin=None,
+    children=True,
+    drain=False,
+    creationflags=0,
+    grace_timeout=5.0,
+    kill_timeout=10.0,
+):
+    popen_kwargs = {
+        "env": env,
+        "cwd": cwd,
+        "stdout": stdout,
+        "stderr": stderr,
+        "stdin": stdin,
+    }
+    if children and os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    if os.name == "nt" and creationflags:
+        popen_kwargs["creationflags"] = creationflags
+
+    job = None
+    assigned = False
+    if children and os.name == "nt":
+        job = create_windows_process_job()
+    process = subprocess.Popen(command, **popen_kwargs)
+    if job is not None:
+        assigned = job.assign(process)
+    try:
+        yield process
+    finally:
+        try:
+            if os.name != "nt":
+                if children:
+                    terminate_process_tree(process.pid, process=process, timeout=kill_timeout)
+                    if drain:
+                        try:
+                            process.communicate(timeout=2)
+                        except (ValueError, subprocess.TimeoutExpired):
+                            pass
+                else:
+                    stop_process_tree(process, timeout=kill_timeout, drain=drain)
+            elif children and assigned:
+                if process.poll() is not None:
+                    if not job.wait_until_empty(timeout=grace_timeout):
+                        job.terminate_and_wait(timeout=kill_timeout)
+                    if drain:
+                        try:
+                            _finish_process(process, timeout=2, drain=True)
+                        except (ValueError, subprocess.TimeoutExpired):
+                            pass
+                else:
+                    job.terminate_and_wait(timeout=kill_timeout)
+                    if process.poll() is None:
+                        kill_windows_process_tree(process.pid, timeout=kill_timeout)
+                    if process.poll() is None:
+                        try:
+                            process.terminate()
+                        except OSError:
+                            pass
+                    try:
+                        _finish_process(process, timeout=kill_timeout, drain=drain)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            process.kill()
+                        except OSError:
+                            pass
+                        _finish_process(process, timeout=kill_timeout, drain=drain)
+            else:
+                stop_process_tree(process, timeout=kill_timeout, drain=drain)
+        finally:
+            if job is not None:
+                job.close()
 
 
 @contextmanager

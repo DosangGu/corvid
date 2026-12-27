@@ -25,6 +25,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 corvid-extension-host = { workspace = true, default-features = false, features = ["plugin-runtime"] }
 tempfile.workspace = true
