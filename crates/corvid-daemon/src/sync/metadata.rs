@@ -178,6 +178,10 @@ impl MetadataView {
         Arc::clone(&self.display.borrow().layout)
     }
 
+    pub(crate) fn display(&self) -> DisplayLayout {
+        self.display.borrow().clone()
+    }
+
     pub(crate) fn save_state(&self) -> SaveState {
         let current = self.updates.borrow();
         let saved = self.saved.borrow();

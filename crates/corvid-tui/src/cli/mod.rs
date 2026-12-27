@@ -1,5 +1,6 @@
 pub(crate) mod directory_picker;
 pub(crate) mod hub;
+pub(crate) mod mcp;
 pub(crate) mod plugin;
 pub(crate) mod snapshots;
 pub(crate) mod update;

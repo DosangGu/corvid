@@ -270,6 +270,40 @@ impl RemoteHost {
         Ok(output.stdout)
     }
 
+    pub async fn run_mcp_command(
+        &self,
+        platform: HostPlatform,
+        daemon: DaemonInstallation,
+        args: &[&str],
+    ) -> Result<Vec<u8>> {
+        validate_mcp_command_args(args)?;
+        let arguments = format!("mcp {}", args.join(" "));
+        let output = super::native::command_output(
+            self.remote_command(&daemon_command(platform, daemon, &arguments))?,
+            None,
+            MAX_PLUGIN_STDOUT + 1,
+            PLUGIN_COMMAND_TIMEOUT,
+            "remote mcp command timed out",
+        )
+        .await?;
+        if !output.status.success() {
+            if output.status.code() == Some(255) {
+                return Err(relay_failure(&output.diagnostic).into());
+            }
+            let detail = String::from_utf8_lossy(&output.diagnostic);
+            let message = detail.trim();
+            if message.is_empty() {
+                return Err(bootstrap_failure(output.status.code(), &output.diagnostic).into());
+            }
+            anyhow::bail!("{}", corvid_protocol::sanitize_fault_message(message));
+        }
+        ensure!(
+            output.stdout.len() <= MAX_PLUGIN_STDOUT,
+            "remote mcp response is too large"
+        );
+        Ok(output.stdout)
+    }
+
     async fn bootstrap(&self, command: &str, payload: Option<(&[u8], &[u8])>) -> Result<Vec<u8>> {
         let output = super::native::command_output(
             self.remote_command(command)?,
@@ -306,6 +340,19 @@ fn validate_plugin_command_args(args: &[&str]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn validate_mcp_command_args(args: &[&str]) -> Result<()> {
+    match args {
+        ["status"] => Ok(()),
+        ["install" | "uninstall", agent] if matches!(*agent, "claude" | "codex" | "agy") => Ok(()),
+        ["install" | "uninstall", agent, "--no-skill"]
+            if matches!(*agent, "claude" | "codex" | "agy") =>
+        {
+            Ok(())
+        }
+        _ => anyhow::bail!("unsupported remote mcp command arguments"),
+    }
 }
 
 fn validate_semver(version: &str) -> Result<()> {
@@ -1287,5 +1334,15 @@ if ($errors -and $errors.Count -gt 0) {
         assert!(mklink.status.success());
         let out = invoke(WINDOWS_PROBE, b"", Some(&cli_path));
         assert_eq!(out.status.code(), Some(71));
+    }
+
+    #[test]
+    fn validates_mcp_command_allowlist() {
+        assert!(validate_mcp_command_args(&["status"]).is_ok());
+        assert!(validate_mcp_command_args(&["install", "agy"]).is_ok());
+        assert!(validate_mcp_command_args(&["uninstall", "claude", "--no-skill"]).is_ok());
+        assert!(validate_mcp_command_args(&["install", "evil"]).is_err());
+        assert!(validate_mcp_command_args(&["serve"]).is_err());
+        assert!(validate_mcp_command_args(&[]).is_err());
     }
 }

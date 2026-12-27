@@ -76,15 +76,16 @@ fn respond_engine_err(client: &HostClient, call_id: &str, err: EngineError) -> R
     Ok(())
 }
 
-fn parse_arg<T: serde::de::DeserializeOwned>(
+fn parse_arg_bytes<T: serde::de::DeserializeOwned>(
     client: &HostClient,
-    call: &ServiceCall,
+    call_id: &str,
+    payload_json: &[u8],
 ) -> Result<Option<T>> {
-    match serde_json::from_slice::<T>(&call.payload_json) {
+    match serde_json::from_slice::<T>(payload_json) {
         Ok(val) => Ok(Some(val)),
         Err(err) => {
             client.respond_service_error(
-                &call.call_id,
+                call_id,
                 "InvalidArgument",
                 &format!("invalid payload: {err}"),
             )?;
@@ -93,15 +94,74 @@ fn parse_arg<T: serde::de::DeserializeOwned>(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct McpToolContext {
+    #[serde(default)]
+    workspace_id: Option<Uuid>,
+    #[serde(default)]
+    pane_id: Option<Uuid>,
+}
+
+#[derive(serde::Deserialize)]
+struct McpCallToolPayload {
+    name: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+    #[serde(default)]
+    context: Option<McpToolContext>,
+}
+
 pub fn handle_service_call(
     client: &HostClient,
     engine: &mut CodeGuideEngine,
     call: &ServiceCall,
 ) -> Result<()> {
-    let reader = SdkFileReader(client);
     match call.method.as_str() {
+        "mcp.list_tools" => {
+            let tools = crate::mcp::mcp_tools_list()
+                .get("tools")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            respond_json(
+                client,
+                &call.call_id,
+                &serde_json::json!({
+                    "instructions": crate::mcp::CODE_GUIDE_MCP_INSTRUCTIONS,
+                    "tools": tools,
+                }),
+            )
+        }
+        "mcp.call_tool" => {
+            let Some(req) =
+                parse_arg_bytes::<McpCallToolPayload>(client, &call.call_id, &call.payload_json)?
+            else {
+                return Ok(());
+            };
+            let (ws, pane) = req
+                .context
+                .map(|c| (c.workspace_id, c.pane_id))
+                .unwrap_or((None, None));
+            let injected = crate::mcp::inject_tool_context(&req.name, req.arguments, ws, pane);
+            let bytes = serde_json::to_vec(&injected)?;
+            dispatch_guide_method(client, engine, &call.call_id, &req.name, &bytes)
+        }
+        other => dispatch_guide_method(client, engine, &call.call_id, other, &call.payload_json),
+    }
+}
+
+fn dispatch_guide_method(
+    client: &HostClient,
+    engine: &mut CodeGuideEngine,
+    call_id: &str,
+    method: &str,
+    payload_json: &[u8],
+) -> Result<()> {
+    let reader = SdkFileReader(client);
+    match method {
         "set_reading_request" => {
-            let Some(payload) = parse_arg::<SetReadingRequestPayload>(client, call)? else {
+            let Some(payload) =
+                parse_arg_bytes::<SetReadingRequestPayload>(client, call_id, payload_json)?
+            else {
                 return Ok(());
             };
             match engine.set_reading_request(payload) {
@@ -111,20 +171,22 @@ pub fn handle_service_call(
                         TOPIC_REQUEST_UPDATED,
                         &req,
                     );
-                    respond_json(client, &call.call_id, &req)
+                    respond_json(client, call_id, &req)
                 }
-                Err(err) => respond_engine_err(client, &call.call_id, err),
+                Err(err) => respond_engine_err(client, call_id, err),
             }
         }
         "get_reading_request" => {
-            let Some(q) = parse_arg::<WorkspaceQuery>(client, call)? else {
+            let Some(q) = parse_arg_bytes::<WorkspaceQuery>(client, call_id, payload_json)? else {
                 return Ok(());
             };
             let req = engine.get_reading_request(q.workspace_id);
-            respond_json(client, &call.call_id, &req)
+            respond_json(client, call_id, &req)
         }
         "create_walkthrough" => {
-            let Some(payload) = parse_arg::<CreateWalkthroughPayload>(client, call)? else {
+            let Some(payload) =
+                parse_arg_bytes::<CreateWalkthroughPayload>(client, call_id, payload_json)?
+            else {
                 return Ok(());
             };
             match engine.create_walkthrough(payload, &reader) {
@@ -141,13 +203,15 @@ pub fn handle_service_call(
                             spot,
                         );
                     }
-                    respond_json(client, &call.call_id, &session)
+                    respond_json(client, call_id, &session)
                 }
-                Err(err) => respond_engine_err(client, &call.call_id, err),
+                Err(err) => respond_engine_err(client, call_id, err),
             }
         }
         "upsert_step" => {
-            let Some(payload) = parse_arg::<UpsertStepPayload>(client, call)? else {
+            let Some(payload) =
+                parse_arg_bytes::<UpsertStepPayload>(client, call_id, payload_json)?
+            else {
                 return Ok(());
             };
             match engine.upsert_step(payload, &reader) {
@@ -157,13 +221,14 @@ pub fn handle_service_call(
                         TOPIC_SESSION_UPDATED,
                         &session,
                     );
-                    respond_json(client, &call.call_id, &session)
+                    respond_json(client, call_id, &session)
                 }
-                Err(err) => respond_engine_err(client, &call.call_id, err),
+                Err(err) => respond_engine_err(client, call_id, err),
             }
         }
         "focus_code" => {
-            let Some(payload) = parse_arg::<FocusCodePayload>(client, call)? else {
+            let Some(payload) = parse_arg_bytes::<FocusCodePayload>(client, call_id, payload_json)?
+            else {
                 return Ok(());
             };
             match engine.focus_code(payload, &reader) {
@@ -180,48 +245,47 @@ pub fn handle_service_call(
                         TOPIC_SPOTLIGHT_CHANGED,
                         &outcome.spotlight,
                     );
-                    respond_json(client, &call.call_id, &outcome.spotlight)
+                    respond_json(client, call_id, &outcome.spotlight)
                 }
-                Err(err) => respond_engine_err(client, &call.call_id, err),
+                Err(err) => respond_engine_err(client, call_id, err),
             }
         }
         "get_session" => {
-            let Some(q) = parse_arg::<SessionQuery>(client, call)? else {
+            let Some(q) = parse_arg_bytes::<SessionQuery>(client, call_id, payload_json)? else {
                 return Ok(());
             };
-            respond_json(client, &call.call_id, &engine.get_session(q.session_id))
+            respond_json(client, call_id, &engine.get_session(q.session_id))
         }
         "list_sessions" => {
-            let Some(q) = parse_arg::<WorkspaceQuery>(client, call)? else {
+            let Some(q) = parse_arg_bytes::<WorkspaceQuery>(client, call_id, payload_json)? else {
                 return Ok(());
             };
             respond_json(
                 client,
-                &call.call_id,
+                call_id,
                 &SessionListResponse {
                     sessions: engine.list_sessions(q.workspace_id),
                 },
             )
         }
         "update_reader_context" => {
-            let Some(ctx) = parse_arg::<UserReadingContext>(client, call)? else {
+            let Some(ctx) = parse_arg_bytes::<UserReadingContext>(client, call_id, payload_json)?
+            else {
                 return Ok(());
             };
             let saved = engine.update_reader_context(ctx);
-            respond_json(client, &call.call_id, &saved)
+            respond_json(client, call_id, &saved)
         }
         "get_reader_context" => {
-            let Some(q) = parse_arg::<WorkspaceQuery>(client, call)? else {
+            let Some(q) = parse_arg_bytes::<WorkspaceQuery>(client, call_id, payload_json)? else {
                 return Ok(());
             };
-            respond_json(
-                client,
-                &call.call_id,
-                &engine.get_reader_context(q.workspace_id),
-            )
+            respond_json(client, call_id, &engine.get_reader_context(q.workspace_id))
         }
         "add_user_question" => {
-            let Some(payload) = parse_arg::<AddUserQuestionPayload>(client, call)? else {
+            let Some(payload) =
+                parse_arg_bytes::<AddUserQuestionPayload>(client, call_id, payload_json)?
+            else {
                 return Ok(());
             };
             match engine.add_user_question(payload) {
@@ -236,24 +300,24 @@ pub fn handle_service_call(
                             }),
                         );
                     }
-                    respond_json(client, &call.call_id, &pin)
+                    respond_json(client, call_id, &pin)
                 }
-                Err(err) => respond_engine_err(client, &call.call_id, err),
+                Err(err) => respond_engine_err(client, call_id, err),
             }
         }
         "list_user_questions" => {
-            let Some(q) = parse_arg::<SessionQuery>(client, call)? else {
+            let Some(q) = parse_arg_bytes::<SessionQuery>(client, call_id, payload_json)? else {
                 return Ok(());
             };
             match engine.list_user_questions(q.session_id) {
-                Ok(questions) => {
-                    respond_json(client, &call.call_id, &QuestionListResponse { questions })
-                }
-                Err(err) => respond_engine_err(client, &call.call_id, err),
+                Ok(questions) => respond_json(client, call_id, &QuestionListResponse { questions }),
+                Err(err) => respond_engine_err(client, call_id, err),
             }
         }
         "resolve_user_question" => {
-            let Some(payload) = parse_arg::<ResolveUserQuestionPayload>(client, call)? else {
+            let Some(payload) =
+                parse_arg_bytes::<ResolveUserQuestionPayload>(client, call_id, payload_json)?
+            else {
                 return Ok(());
             };
             match engine.resolve_user_question(payload) {
@@ -268,13 +332,15 @@ pub fn handle_service_call(
                             }),
                         );
                     }
-                    respond_json(client, &call.call_id, &pin)
+                    respond_json(client, call_id, &pin)
                 }
-                Err(err) => respond_engine_err(client, &call.call_id, err),
+                Err(err) => respond_engine_err(client, call_id, err),
             }
         }
         "set_step_completed" => {
-            let Some(payload) = parse_arg::<SetStepCompletedPayload>(client, call)? else {
+            let Some(payload) =
+                parse_arg_bytes::<SetStepCompletedPayload>(client, call_id, payload_json)?
+            else {
                 return Ok(());
             };
             match engine.set_step_completed(payload) {
@@ -284,14 +350,14 @@ pub fn handle_service_call(
                         TOPIC_SESSION_UPDATED,
                         &session,
                     );
-                    respond_json(client, &call.call_id, &session)
+                    respond_json(client, call_id, &session)
                 }
-                Err(err) => respond_engine_err(client, &call.call_id, err),
+                Err(err) => respond_engine_err(client, call_id, err),
             }
         }
         other => {
             client.respond_service_error(
-                &call.call_id,
+                call_id,
                 "MethodNotFound",
                 &format!("unknown method '{other}' on {CODE_GUIDE_SERVICE_ID}"),
             )?;

@@ -64,6 +64,11 @@ pub(in crate::workspace) enum Command {
     Quit,
     Settings,
     Plugins,
+    McpSetup {
+        agent: &'static str,
+        title: &'static str,
+        connect: bool,
+    },
     Plugin {
         plugin_id: String,
         plugin_name: String,
@@ -101,6 +106,7 @@ impl Command {
             | Self::Quit
             | Self::Settings
             | Self::Plugins => "App",
+            Self::McpSetup { .. } => "MCP",
             Self::Plugin { plugin_name, .. } => plugin_name.as_str(),
             Self::History(_) | Self::PreviousPrompt | Self::CopyLastOutput => "Terminal",
         }
@@ -118,6 +124,7 @@ impl Command {
             Self::Quit => "Quit Corvid Desktop",
             Self::Settings => "Settings",
             Self::Plugins => "Plugins",
+            Self::McpSetup { title, .. } => title,
             Self::Plugin { title, .. } => title.as_str(),
             Self::Reconnect => "Reconnect",
             Self::OpenTerminal => "Open terminal",
@@ -143,6 +150,10 @@ impl Command {
             Self::Quit => "core:quit".into(),
             Self::Settings => "core:settings".into(),
             Self::Plugins => "core:plugins".into(),
+            Self::McpSetup { agent, connect, .. } => {
+                let verb = if *connect { "connect" } else { "disconnect" };
+                format!("mcp:{verb}:{agent}")
+            }
             Self::Plugin {
                 plugin_id,
                 action_id,

@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 use crate::protocol::CODE_GUIDE_SERVICE_ID;
 
+pub const CODE_GUIDE_MCP_INSTRUCTIONS: &str = "Use Corvid Code Reader to visually highlight code you are explaining or reviewing to the user. Do NOT call focus_code during routine file exploration; call focus_code or create_walkthrough only when walking the user through code or pointing out specific review findings.";
+
 #[derive(Clone, Debug)]
 pub struct GuideContext {
     pub host_id: Option<Uuid>,
@@ -180,6 +182,31 @@ pub fn mcp_tools_list() -> Value {
     })
 }
 
+pub fn inject_tool_context(
+    tool: &str,
+    mut args: Value,
+    default_workspace: Option<Uuid>,
+    default_pane: Option<Uuid>,
+) -> Value {
+    if let Some(obj) = args.as_object_mut() {
+        if matches!(
+            tool,
+            "get_reading_request" | "create_walkthrough" | "focus_code" | "get_reader_context"
+        ) && !obj.contains_key("workspace_id")
+            && let Some(ws) = default_workspace
+        {
+            obj.insert("workspace_id".to_owned(), json!(ws.to_string()));
+        }
+        if matches!(tool, "create_walkthrough" | "focus_code")
+            && !obj.contains_key("source_pane_id")
+            && let Some(pane) = default_pane
+        {
+            obj.insert("source_pane_id".to_owned(), json!(pane.to_string()));
+        }
+    }
+    args
+}
+
 pub fn handle_mcp_message(
     msg: &Value,
     default_workspace: Option<Uuid>,
@@ -199,6 +226,7 @@ pub fn handle_mcp_message(
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
             "capabilities": { "tools": {} },
+            "instructions": CODE_GUIDE_MCP_INSTRUCTIONS,
             "serverInfo": {
                 "name": "corvid-guide",
                 "version": env!("CARGO_PKG_VERSION")
@@ -211,29 +239,11 @@ pub fn handle_mcp_message(
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let mut args = params
+            let raw_args = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            if let Some(obj) = args.as_object_mut() {
-                if matches!(
-                    tool,
-                    "get_reading_request"
-                        | "create_walkthrough"
-                        | "focus_code"
-                        | "get_reader_context"
-                ) && !obj.contains_key("workspace_id")
-                    && let Some(ws) = default_workspace
-                {
-                    obj.insert("workspace_id".to_owned(), json!(ws.to_string()));
-                }
-                if matches!(tool, "create_walkthrough" | "focus_code")
-                    && !obj.contains_key("source_pane_id")
-                    && let Some(pane) = default_pane
-                {
-                    obj.insert("source_pane_id".to_owned(), json!(pane.to_string()));
-                }
-            }
+            let args = inject_tool_context(tool, raw_args, default_workspace, default_pane);
             match tool {
                 "get_reading_request"
                 | "create_walkthrough"
