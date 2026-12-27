@@ -103,12 +103,13 @@ pub fn mcp_tools_list() -> Value {
             },
             {
                 "name": "create_walkthrough",
-                "description": "Create a guided walkthrough session containing pointer-only steps (never copy raw source code).",
+                "description": "Create a multi-step guided walkthrough session containing pointer-only steps (never copy raw source code). Auto-opens Corvid's side-by-side Code Reader pane; for single-location highlights call focus_code directly.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["title", "scope"],
                     "properties": {
                         "workspace_id": { "type": "string" },
+                        "source_pane_id": { "type": "string" },
                         "title": { "type": "string" },
                         "scope": { "type": "object" },
                         "summary": { "type": "string" },
@@ -130,12 +131,14 @@ pub fn mcp_tools_list() -> Value {
             },
             {
                 "name": "focus_code",
-                "description": "Move the live spotlight in Corvid Code Reader to a file and line range with optional anchor_text verification.",
+                "description": "Highlight a file and line range in Corvid Code Reader (with optional anchor_text verification). Can be called standalone without session_id to open or update the side-by-side Code Reader pane next to your terminal.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["session_id", "target"],
+                    "required": ["target"],
                     "properties": {
                         "session_id": { "type": "string" },
+                        "workspace_id": { "type": "string" },
+                        "source_pane_id": { "type": "string" },
                         "step_id": { "type": "string" },
                         "target": { "type": "object" },
                         "explanation": { "type": "string" },
@@ -180,6 +183,7 @@ pub fn mcp_tools_list() -> Value {
 pub fn handle_mcp_message(
     msg: &Value,
     default_workspace: Option<Uuid>,
+    default_pane: Option<Uuid>,
     transport: &dyn GuideTransport,
 ) -> Option<Value> {
     let id = msg.get("id").cloned();
@@ -211,14 +215,24 @@ pub fn handle_mcp_message(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            if matches!(
-                tool,
-                "get_reading_request" | "create_walkthrough" | "get_reader_context"
-            ) && let Some(ws) = default_workspace
-                && let Some(obj) = args.as_object_mut()
-                && !obj.contains_key("workspace_id")
-            {
-                obj.insert("workspace_id".to_owned(), json!(ws.to_string()));
+            if let Some(obj) = args.as_object_mut() {
+                if matches!(
+                    tool,
+                    "get_reading_request"
+                        | "create_walkthrough"
+                        | "focus_code"
+                        | "get_reader_context"
+                ) && !obj.contains_key("workspace_id")
+                    && let Some(ws) = default_workspace
+                {
+                    obj.insert("workspace_id".to_owned(), json!(ws.to_string()));
+                }
+                if matches!(tool, "create_walkthrough" | "focus_code")
+                    && !obj.contains_key("source_pane_id")
+                    && let Some(pane) = default_pane
+                {
+                    obj.insert("source_pane_id".to_owned(), json!(pane.to_string()));
+                }
             }
             match tool {
                 "get_reading_request"
@@ -255,6 +269,7 @@ pub fn serve_mcp_stdio(
     reader: impl BufRead,
     mut writer: impl Write,
     default_workspace: Option<Uuid>,
+    default_pane: Option<Uuid>,
     transport: &dyn GuideTransport,
 ) -> Result<()> {
     for line in reader.lines() {
@@ -277,7 +292,8 @@ pub fn serve_mcp_stdio(
                 continue;
             }
         };
-        if let Some(resp) = handle_mcp_message(&parsed, default_workspace, transport) {
+        if let Some(resp) = handle_mcp_message(&parsed, default_workspace, default_pane, transport)
+        {
             serde_json::to_writer(&mut writer, &resp)?;
             writeln!(writer)?;
             writer.flush()?;
@@ -302,29 +318,35 @@ mod tests {
     #[test]
     fn mcp_stdio_serves_initialize_tools_list_and_tools_call_with_env_workspace() {
         let ws = Uuid::new_v4();
+        let pane = Uuid::new_v4();
         let transport = MockTransport(RefCell::new(Vec::new()));
         let input = format!(
-            "{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n",
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_reading_request","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"focus_code","arguments":{"target":{"relative_path":"src/lib.rs","start_line":10,"end_line":20},"explanation":"Entry"}}}),
         );
         let mut out = Vec::new();
-        serve_mcp_stdio(input.as_bytes(), &mut out, Some(ws), &transport).unwrap();
+        serve_mcp_stdio(input.as_bytes(), &mut out, Some(ws), Some(pane), &transport).unwrap();
         let lines: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
         assert_eq!(lines[0]["id"], 1);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "corvid-guide");
         assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 7);
         assert_eq!(lines[2]["id"], 3);
+        assert_eq!(lines[3]["id"], 4);
         let calls = transport.0.borrow();
-        assert_eq!(calls.len(), 1);
+        assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].0, "get_reading_request");
         assert_eq!(calls[0].1["workspace_id"], ws.to_string());
+        assert_eq!(calls[1].0, "focus_code");
+        assert_eq!(calls[1].1["workspace_id"], ws.to_string());
+        assert_eq!(calls[1].1["source_pane_id"], pane.to_string());
     }
 }

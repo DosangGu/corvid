@@ -348,6 +348,9 @@ pub(super) fn open_plugin_pane(ctx: &RpcContext<'_>, req: OpenPluginPane) -> Opt
     if let Err(body) = parse_optional_uuid(req.workspace_id.as_deref(), "workspace_id") {
         return Some(*body);
     }
+    if let Err(body) = parse_optional_uuid(req.source_pane_id.as_deref(), "source_pane_id") {
+        return Some(*body);
+    }
 
     let pid = ctx.plugin_id.to_owned();
     let view_kind = req.view_kind.clone();

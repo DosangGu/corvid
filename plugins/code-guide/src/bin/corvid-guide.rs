@@ -45,7 +45,7 @@ enum GuideCommand {
     /// Move the live spotlight in Code Reader.
     FocusCode {
         #[arg(long)]
-        session_id: Uuid,
+        session_id: Option<Uuid>,
         #[arg(long)]
         path: String,
         #[arg(long)]
@@ -83,13 +83,14 @@ fn main() -> Result<()> {
         options.runtime_dir,
     )?;
     let default_ws = ctx.workspace_id;
+    let default_pane = ctx.pane_id;
     let transport = ControlGuideTransport::new(ctx);
 
     match options.command {
         GuideCommand::Mcp => {
             let stdin = io::stdin().lock();
             let stdout = io::stdout().lock();
-            serve_mcp_stdio(stdin, stdout, default_ws, &transport)
+            serve_mcp_stdio(stdin, stdout, default_ws, default_pane, &transport)
         }
         GuideCommand::GetReadingRequest => {
             let ws = default_ws.ok_or_else(|| anyhow::anyhow!("CORVID_WORKSPACE_ID not set"))?;
@@ -110,20 +111,27 @@ fn main() -> Result<()> {
             end_line,
             anchor_text,
             explanation,
-        } => print_json(transport.call(
-            "focus_code",
-            json!({
-                "session_id": session_id,
-                "target": {
-                    "relative_path": path,
-                    "start_line": start_line,
-                    "end_line": end_line.unwrap_or(start_line),
-                    "anchor_text": anchor_text,
-                },
-                "explanation": explanation,
-                "dim_surrounding": true,
-            }),
-        )?),
+        } => {
+            if session_id.is_none() && default_ws.is_none() {
+                anyhow::bail!("--session-id or CORVID_WORKSPACE_ID is required");
+            }
+            print_json(transport.call(
+                "focus_code",
+                json!({
+                    "session_id": session_id,
+                    "workspace_id": default_ws,
+                    "source_pane_id": default_pane,
+                    "target": {
+                        "relative_path": path,
+                        "start_line": start_line,
+                        "end_line": end_line.unwrap_or(start_line),
+                        "anchor_text": anchor_text,
+                    },
+                    "explanation": explanation,
+                    "dim_surrounding": true,
+                }),
+            )?)
+        }
         GuideCommand::GetReaderContext => {
             let ws = default_ws.ok_or_else(|| anyhow::anyhow!("CORVID_WORKSPACE_ID not set"))?;
             print_json(transport.call("get_reader_context", json!({ "workspace_id": ws }))?)

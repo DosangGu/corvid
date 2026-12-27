@@ -169,6 +169,7 @@ mod tests {
                 "create_walkthrough",
                 &CreateWalkthroughPayload {
                     workspace_id: ws_id,
+                    source_pane_id: None,
                     title: "Target Tour".into(),
                     scope: ReadingScope::Topic {
                         query: "target".into(),
