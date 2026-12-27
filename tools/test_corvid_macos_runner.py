@@ -563,7 +563,10 @@ done
                 idle = self.run_cli(runner_dir, "set-idle", "15m", extra_env=env)
                 self.assertEqual(idle.returncode, 0, idle.stderr)
                 wait_for(
-                    lambda: "Idle timeout updated:" in log_path.read_text(encoding="utf-8"),
+                    lambda: (
+                        "Idle timeout updated: 15m 00s" in log_path.read_text(encoding="utf-8")
+                        and read_state(state_file).get("IDLE_TIMEOUT") == "900"
+                    ),
                     message="Live runner did not process set-idle USR1",
                 )
 
@@ -595,6 +598,106 @@ done
             output = log_path.read_text(encoding="utf-8")
             self.assertNotIn("integer expression expected", output)
             self.assertNotIn("syntax error", output)
+
+    def test_rapid_back_to_back_usr1_updates_do_not_clobber_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner_dir, _gh_log, state_file, env = self.make_harness(root)
+            lock_dir = runner_dir / ".session.state.lock"
+            proc, log_path = self.start_runner(root, env, "--ttl", "30s", "--idle-timeout", "30s")
+            try:
+                wait_for(
+                    lambda: (
+                        state_file.exists()
+                        and read_state(state_file).get("CAFFEINATE_PID", "").isdigit()
+                        and "Preparing ephemeral runner slot #1" in log_path.read_text(encoding="utf-8")
+                    ),
+                    message="Runner did not start caffeinate and slot #1",
+                )
+                initial = read_state(state_file)
+                initial_deadline = int(initial["DEADLINE"])
+
+                # Issue back-to-back updates without waiting for logs, including concurrent CLI writers.
+                commands = [
+                    ("extend", "10m"),
+                    ("set-idle", "15m"),
+                    ("caffeinate", "off"),
+                ]
+                for args in commands:
+                    res = self.run_cli(runner_dir, *args, extra_env=env)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+
+                concurrent = [
+                    subprocess.Popen(
+                        ["bash", str(SCRIPT), *args],
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    for args in (("extend", "5m"), ("set-idle", "20m"))
+                ]
+                for child in concurrent:
+                    _out, err = child.communicate(timeout=10)
+                    self.assertEqual(child.returncode, 0, err)
+
+                res = self.run_cli(runner_dir, "caffeinate", "on", extra_env=env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+
+                wait_for(
+                    lambda: (
+                        read_state(state_file).get("DEADLINE") == str(initial_deadline + 900)
+                        and read_state(state_file).get("IDLE_TIMEOUT") == "1200"
+                        and read_state(state_file).get("CAFFEINATE") == "1"
+                        and read_state(state_file).get("CAFFEINATE_PID", "").isdigit()
+                    ),
+                    message="Live runner did not converge to final state after rapid USR1 updates",
+                )
+                self.assertFalse(lock_dir.exists())
+                self.assertIsNone(proc.poll())
+
+                stop_res = self.run_cli(runner_dir, "stop", "--now", extra_env=env)
+                self.assertEqual(stop_res.returncode, 0, stop_res.stderr)
+                proc.wait(timeout=15)
+                self.assertFalse(state_file.exists())
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+            output = log_path.read_text(encoding="utf-8")
+            self.assertNotIn("integer expression expected", output)
+            self.assertNotIn("syntax error", output)
+
+    def test_stale_state_lock_is_recovered(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner_dir = Path(tmp)
+            state_file = runner_dir / ".session.state"
+            lock_dir = runner_dir / ".session.state.lock"
+            dummy = subprocess.Popen(["sleep", "30"])
+            dead = subprocess.Popen(["true"])
+            dead.wait(timeout=5)
+            try:
+                now = int(time.time())
+                initial_deadline = now + 600
+                write_state(
+                    state_file,
+                    pid=dummy.pid,
+                    started_at=now - 60,
+                    deadline=initial_deadline,
+                    caffeinate="0",
+                    idle_timeout="0",
+                    idle_since=str(now - 60),
+                )
+                lock_dir.mkdir()
+                (lock_dir / "owner").write_text(f"{dead.pid}\n", encoding="utf-8")
+
+                res = self.run_cli(runner_dir, "extend", "10m")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(int(read_state(state_file)["DEADLINE"]), initial_deadline + 600)
+                self.assertFalse(lock_dir.exists())
+            finally:
+                dummy.terminate()
+                dummy.wait(timeout=5)
 
 
 if __name__ == "__main__":
