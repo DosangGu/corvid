@@ -700,8 +700,15 @@ mod tests {
         let mut child = spawn_win_process(None, &policy, &job).expect("spawn_win_process(None)");
         assert!(matches!(child, WinChild::Raw(_)));
         assert!(child.try_wait().expect("try_wait while running").is_none());
+        let dropped_at = std::time::Instant::now();
         drop(job);
-        let status = child.wait().expect("wait after job drop");
-        assert!(!status.success());
+        let _status = child.wait().expect("wait after job drop");
+        // Windows terminates processes via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE with exit code 0,
+        // so verify prompt termination instead of relying on a non-zero exit code.
+        let elapsed = dropped_at.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "child was not terminated promptly on job drop (elapsed={elapsed:?})"
+        );
     }
 }
