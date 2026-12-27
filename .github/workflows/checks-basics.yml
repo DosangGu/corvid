@@ -45,6 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t py_files < <(git ls-files '*.py')
+          py_files+=(tools/corvid-macos-runner)
           python3 -m py_compile "${py_files[@]}"
           if pyflakes3 "${py_files[@]}" 2>&1 | tee "$RUNNER_TEMP/pyflakes.log" | grep -E 'undefined name|syntax error|invalid syntax'; then
             echo "Found Python undefined names or syntax errors" >&2
@@ -65,6 +66,6 @@ jobs:
           python3 tools/test_corvid_macos_runner.py
       - name: Check installer shell syntax
         run: |
-          for script in deploy/install.sh deploy/linux/*.sh deploy/macos/*.sh tools/corvid-macos-runner; do
+          for script in deploy/install.sh deploy/linux/*.sh deploy/macos/*.sh; do
             bash -n "$script"
           done

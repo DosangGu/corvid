@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/corvid-macos-runner session state and caffeinate controls."""
+"""Unit tests for tools/corvid-macos-runner single-writer control socket daemon."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -19,31 +20,6 @@ def read_state(state_file: Path) -> dict[str, str]:
         key, value = line.split("=", 1)
         data[key] = value
     return data
-
-
-def write_state(
-    state_file: Path,
-    *,
-    pid: int,
-    started_at: int,
-    deadline: int,
-    caffeinate: str = "1",
-    caffeinate_pid: str = "",
-    idle_timeout: str | None = None,
-    idle_since: str | None = None,
-) -> None:
-    lines = [
-        f"PID={pid}",
-        f"STARTED_AT={started_at}",
-        f"DEADLINE={deadline}",
-        f"CAFFEINATE={caffeinate}",
-        f"CAFFEINATE_PID={caffeinate_pid}",
-    ]
-    if idle_timeout is not None:
-        lines.append(f"IDLE_TIMEOUT={idle_timeout}")
-    if idle_since is not None:
-        lines.append(f"IDLE_SINCE={idle_since}")
-    state_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def write_executable(path: Path, body: str) -> None:
@@ -71,7 +47,7 @@ class CorvidMacosRunnerTests(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            ["bash", str(SCRIPT), *args],
+            [sys.executable, str(SCRIPT), *args],
             env=env,
             capture_output=True,
             text=True,
@@ -83,12 +59,13 @@ class CorvidMacosRunnerTests(unittest.TestCase):
         self,
         root: Path,
         *,
+        runner_dir: Path | None = None,
         run_sh_body: str = "while :; do sleep 0.2; done\n",
     ) -> tuple[Path, Path, Path, dict[str, str]]:
-        runner_dir = root / "runner"
+        target_runner_dir = runner_dir if runner_dir is not None else root / "runner"
         bin_dir = root / "bin"
-        runner_dir.mkdir()
-        bin_dir.mkdir()
+        target_runner_dir.mkdir(parents=True, exist_ok=True)
+        bin_dir.mkdir(exist_ok=True)
         gh_log = root / "gh.log"
 
         write_executable(
@@ -98,6 +75,8 @@ set -euo pipefail
 printf '%s\\n' "$*" >> "{gh_log}"
 if [[ "${{1:-}}" == "api" ]]; then
   printf 'fake-token\\n'
+elif [[ "${{1:-}}" == "variable" && "${{2:-}}" == "get" ]]; then
+  printf 'true\\n'
 fi
 exit 0
 """,
@@ -112,7 +91,7 @@ done
 """,
         )
         write_executable(
-            runner_dir / "config.sh",
+            target_runner_dir / "config.sh",
             """#!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "remove" ]]; then
@@ -124,19 +103,19 @@ exit 0
 """,
         )
         write_executable(
-            runner_dir / "run.sh",
+            target_runner_dir / "run.sh",
             "#!/usr/bin/env bash\n" + run_sh_body,
         )
 
         env = dict(
             os.environ,
             PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
-            CORVID_RUNNER_DIR=str(runner_dir),
+            CORVID_RUNNER_DIR=str(target_runner_dir),
             CORVID_RUNNER_SKIP_PREREQS="1",
             CORVID_RUNNER_POLL_INTERVAL="0.1",
             CORVID_CAFFEINATE_BIN=str(bin_dir / "caffeinate-stub"),
         )
-        return runner_dir, gh_log, runner_dir / ".session.state", env
+        return target_runner_dir, gh_log, target_runner_dir / ".session.state", env
 
     def start_runner(
         self,
@@ -147,25 +126,58 @@ exit 0
         log_path = root / f"runner-{time.monotonic_ns()}.log"
         log_file = log_path.open("w", encoding="utf-8")
         proc = subprocess.Popen(
-            ["bash", str(SCRIPT), *args],
+            [sys.executable, str(SCRIPT), *args],
             env=env,
             stdout=log_file,
             stderr=subprocess.STDOUT,
             text=True,
         )
-        # Child inherits the duplicated FD, so close our copy cleanly.
         log_file.close()
         return proc, log_path
 
-    def test_bash_syntax(self) -> None:
-        result = subprocess.run(
-            ["bash", "-n", str(SCRIPT)],
+    def wait_ready(self, state_file: Path, log_path: Path) -> dict[str, str]:
+        wait_for(
+            lambda: (
+                state_file.exists()
+                and read_state(state_file).get("SOCKET", "") != ""
+                and Path(read_state(state_file)["SOCKET"]).exists()
+                and "Preparing ephemeral runner slot #1" in log_path.read_text(encoding="utf-8")
+            ),
+            message="Runner did not initialize control socket and slot #1",
+        )
+        return read_state(state_file)
+
+    def stop_runner_cleanly(
+        self,
+        runner_dir: Path,
+        env: dict[str, str],
+        proc: subprocess.Popen[str],
+        state_file: Path,
+    ) -> None:
+        stop_res = self.run_cli(runner_dir, "stop", "--now", extra_env=env)
+        self.assertEqual(stop_res.returncode, 0, stop_res.stderr)
+        proc.wait(timeout=15)
+        self.assertFalse(state_file.exists())
+
+    def test_python_syntax_and_executable(self) -> None:
+        compile_res = subprocess.run(
+            [sys.executable, "-m", "py_compile", str(SCRIPT)],
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(compile_res.returncode, 0, compile_res.stderr)
+        self.assertTrue(os.access(SCRIPT, os.X_OK), "corvid-macos-runner must be executable")
+        direct_res = subprocess.run(
+            [str(SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(direct_res.returncode, 0, direct_res.stderr)
+        self.assertIn("default max TTL: 60m", direct_res.stdout)
 
     def test_help_documents_caffeinate_and_idle_controls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -184,240 +196,23 @@ exit 0
         ):
             self.assertIn(token, result.stdout)
 
-    def test_extend_and_set_ttl_preserve_and_override_caffeinate(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            runner_dir = Path(tmp)
-            state_file = runner_dir / ".session.state"
-            dummy = subprocess.Popen(["sleep", "30"])
-            caff = subprocess.Popen(["sleep", "30"])
-            try:
-                now = int(time.time())
-                initial_deadline = now + 600
-                write_state(
-                    state_file,
-                    pid=dummy.pid,
-                    started_at=now - 60,
-                    deadline=initial_deadline,
-                    caffeinate="1",
-                    caffeinate_pid=str(caff.pid),
-                    idle_timeout="1800",
-                    idle_since=str(now - 60),
-                )
-
-                extended = self.run_cli(runner_dir, "extend", "30m")
-                self.assertEqual(extended.returncode, 0, extended.stderr)
-                state = read_state(state_file)
-                self.assertEqual(int(state["DEADLINE"]), initial_deadline + 1800)
-                self.assertEqual(state["CAFFEINATE"], "1")
-                self.assertEqual(state["CAFFEINATE_PID"], str(caff.pid))
-                self.assertEqual(state["IDLE_TIMEOUT"], "1800")
-                self.assertGreaterEqual(int(state["IDLE_SINCE"]), now)
-
-                disabled = self.run_cli(runner_dir, "extend", "--no-caffeinate", "15m")
-                self.assertEqual(disabled.returncode, 0, disabled.stderr)
-                state = read_state(state_file)
-                self.assertEqual(int(state["DEADLINE"]), initial_deadline + 2700)
-                self.assertEqual(state["CAFFEINATE"], "0")
-                self.assertEqual(state["IDLE_TIMEOUT"], "1800")
-
-                reset = self.run_cli(runner_dir, "set-ttl", "45m", "--caffeinate")
-                self.assertEqual(reset.returncode, 0, reset.stderr)
-                state = read_state(state_file)
-                self.assertEqual(state["CAFFEINATE"], "1")
-                self.assertGreaterEqual(int(state["DEADLINE"]), now + 2690)
-                self.assertLessEqual(int(state["DEADLINE"]), now + 2720)
-                self.assertEqual(state["IDLE_TIMEOUT"], "1800")
-                self.assertGreaterEqual(int(state["IDLE_SINCE"]), now)
-            finally:
-                for proc in (dummy, caff):
-                    proc.terminate()
-                    proc.wait(timeout=5)
-
-    def test_caffeinate_subcommand_toggles_and_signals(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            runner_dir = Path(tmp)
-            state_file = runner_dir / ".session.state"
-            sig_log = runner_dir / "usr1.log"
-            ready_file = runner_dir / "ready"
-            dummy = subprocess.Popen(
-                [
-                    "bash",
-                    "-c",
-                    f"trap 'echo USR1 >> {sig_log}' USR1; touch {ready_file}; while :; do sleep 0.2; done",
-                ]
-            )
-            caff = subprocess.Popen(["sleep", "30"])
-            try:
-                ready_deadline = time.monotonic() + 2.0
-                while time.monotonic() < ready_deadline and not ready_file.exists():
-                    time.sleep(0.02)
-                self.assertTrue(ready_file.exists(), "Dummy session did not install USR1 trap")
-
-                now = int(time.time())
-                write_state(
-                    state_file,
-                    pid=dummy.pid,
-                    started_at=now - 30,
-                    deadline=now + 600,
-                    caffeinate="1",
-                    caffeinate_pid=str(caff.pid),
-                )
-
-                def wait_for_signals(count: int) -> None:
-                    deadline = time.monotonic() + 2.0
-                    while time.monotonic() < deadline:
-                        if sig_log.exists() and len(sig_log.read_text(encoding="utf-8").splitlines()) >= count:
-                            return
-                        time.sleep(0.05)
-                    observed = 0
-                    if sig_log.exists():
-                        observed = len(sig_log.read_text(encoding="utf-8").splitlines())
-                    self.fail(f"Expected >= {count} USR1 signal(s), saw {observed}")
-
-                status = self.run_cli(runner_dir, "caffeinate", "status")
-                self.assertEqual(status.returncode, 0, status.stderr)
-                self.assertIn(f"Caffeinate: active (PID {caff.pid}, -d -i)", status.stdout)
-
-                off = self.run_cli(runner_dir, "caffeinate", "off")
-                self.assertEqual(off.returncode, 0, off.stderr)
-                self.assertEqual(read_state(state_file)["CAFFEINATE"], "0")
-                wait_for_signals(1)
-
-                on = self.run_cli(runner_dir, "caffeinate", "on")
-                self.assertEqual(on.returncode, 0, on.stderr)
-                self.assertEqual(read_state(state_file)["CAFFEINATE"], "1")
-                wait_for_signals(2)
-            finally:
-                for proc in (dummy, caff):
-                    proc.terminate()
-                    proc.wait(timeout=5)
-
-    def test_shorten_and_graceful_stop_preserve_caffeinate(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            runner_dir = Path(tmp)
-            state_file = runner_dir / ".session.state"
-            dummy = subprocess.Popen(["sleep", "30"])
-            caff = subprocess.Popen(["sleep", "30"])
-            try:
-                now = int(time.time())
-                initial_deadline = now + 3600
-                initial_idle_since = now - 30
-                write_state(
-                    state_file,
-                    pid=dummy.pid,
-                    started_at=now - 30,
-                    deadline=initial_deadline,
-                    caffeinate="1",
-                    caffeinate_pid=str(caff.pid),
-                    idle_timeout="900",
-                    idle_since=str(initial_idle_since),
-                )
-
-                shortened = self.run_cli(runner_dir, "shorten", "15m")
-                self.assertEqual(shortened.returncode, 0, shortened.stderr)
-                state = read_state(state_file)
-                self.assertEqual(int(state["DEADLINE"]), initial_deadline - 900)
-                self.assertEqual(state["CAFFEINATE"], "1")
-                self.assertEqual(state["CAFFEINATE_PID"], str(caff.pid))
-                self.assertEqual(state["IDLE_TIMEOUT"], "900")
-                self.assertEqual(int(state["IDLE_SINCE"]), initial_idle_since)
-
-                stopped = self.run_cli(runner_dir, "stop")
-                self.assertEqual(stopped.returncode, 0, stopped.stderr)
-                state = read_state(state_file)
-                self.assertLessEqual(int(state["DEADLINE"]), int(time.time()) + 2)
-                self.assertEqual(state["CAFFEINATE"], "1")
-                self.assertEqual(state["CAFFEINATE_PID"], str(caff.pid))
-                self.assertEqual(state["IDLE_TIMEOUT"], "900")
-                self.assertEqual(int(state["IDLE_SINCE"]), initial_idle_since)
-            finally:
-                for proc in (dummy, caff):
-                    proc.terminate()
-                    proc.wait(timeout=5)
-
-    def test_set_idle_updates_state_and_signals(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            runner_dir = Path(tmp)
-            state_file = runner_dir / ".session.state"
-            sig_log = runner_dir / "usr1.log"
-            ready_file = runner_dir / "ready"
-            dummy = subprocess.Popen(
-                [
-                    "bash",
-                    "-c",
-                    f"trap 'echo USR1 >> {sig_log}' USR1; touch {ready_file}; while :; do sleep 0.2; done",
-                ]
-            )
-            caff = subprocess.Popen(["sleep", "30"])
-            try:
-                wait_for(ready_file.exists, timeout=2.0, message="Dummy session did not install USR1 trap")
-                now = int(time.time())
-                deadline = now + 3600
-                write_state(
-                    state_file,
-                    pid=dummy.pid,
-                    started_at=now - 120,
-                    deadline=deadline,
-                    caffeinate="1",
-                    caffeinate_pid=str(caff.pid),
-                    idle_timeout="0",
-                    idle_since=str(now - 120),
-                )
-
-                enabled = self.run_cli(runner_dir, "set-idle", "30m")
-                self.assertEqual(enabled.returncode, 0, enabled.stderr)
-                state = read_state(state_file)
-                self.assertEqual(state["IDLE_TIMEOUT"], "1800")
-                self.assertGreaterEqual(int(state["IDLE_SINCE"]), now)
-                self.assertEqual(int(state["DEADLINE"]), deadline)
-                self.assertEqual(state["CAFFEINATE"], "1")
-                wait_for(
-                    lambda: sig_log.exists() and len(sig_log.read_text(encoding="utf-8").splitlines()) >= 1,
-                    timeout=2.0,
-                    message="Expected USR1 after set-idle 30m",
-                )
-
-                disabled = self.run_cli(runner_dir, "set-idle", "0")
-                self.assertEqual(disabled.returncode, 0, disabled.stderr)
-                state = read_state(state_file)
-                self.assertEqual(state["IDLE_TIMEOUT"], "0")
-                self.assertEqual(int(state["DEADLINE"]), deadline)
-                self.assertEqual(state["CAFFEINATE"], "1")
-                wait_for(
-                    lambda: sig_log.exists() and len(sig_log.read_text(encoding="utf-8").splitlines()) >= 2,
-                    timeout=2.0,
-                    message="Expected USR1 after set-idle 0",
-                )
-            finally:
-                for proc in (dummy, caff):
-                    proc.terminate()
-                    proc.wait(timeout=5)
-
     def test_start_defaults_to_60m_ttl_and_no_idle_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runner_dir, gh_log, state_file, env = self.make_harness(root)
             proc, log_path = self.start_runner(root, env, "start")
             try:
-                wait_for(
-                    lambda: state_file.exists() and "CAFFEINATE_PID=" in state_file.read_text(encoding="utf-8"),
-                    message="Runner did not initialize session state",
-                )
-                wait_for(
-                    lambda: gh_log.exists() and "variable set MACOS_SELF_HOSTED_ENABLED" in gh_log.read_text(encoding="utf-8"),
-                    message="Runner did not enable repository variable",
-                )
-                state = read_state(state_file)
+                state = self.wait_ready(state_file, log_path)
                 started_at = int(state["STARTED_AT"])
                 self.assertEqual(int(state["DEADLINE"]), started_at + 3600)
                 self.assertEqual(state["IDLE_TIMEOUT"], "0")
                 self.assertEqual(state["CAFFEINATE"], "1")
                 self.assertTrue(state["CAFFEINATE_PID"].isdigit())
+                sock_path = Path(state["SOCKET"])
+                self.assertTrue(sock_path.exists())
 
-                stop_res = self.run_cli(runner_dir, "stop", "--now", extra_env=env)
-                self.assertEqual(stop_res.returncode, 0, stop_res.stderr)
-                proc.wait(timeout=15)
-                self.assertFalse(state_file.exists())
+                self.stop_runner_cleanly(runner_dir, env, proc, state_file)
+                self.assertFalse(sock_path.exists())
                 gh_calls = gh_log.read_text(encoding="utf-8")
                 self.assertIn("--body true", gh_calls)
                 self.assertIn("--body false", gh_calls)
@@ -441,26 +236,135 @@ exit 0
                 root = Path(tmp)
                 runner_dir, _gh_log, state_file, env = self.make_harness(root)
                 env.update(extra_env)
-                proc, _log_path = self.start_runner(root, env, *args)
+                proc, log_path = self.start_runner(root, env, *args)
                 try:
-                    wait_for(
-                        lambda: state_file.exists() and "IDLE_TIMEOUT=" in state_file.read_text(encoding="utf-8"),
-                        message=f"Runner did not write state for {name}",
-                    )
-                    state = read_state(state_file)
+                    state = self.wait_ready(state_file, log_path)
                     started_at = int(state["STARTED_AT"])
                     if expected_ttl == 0:
                         self.assertEqual(int(state["DEADLINE"]), 0)
                     else:
                         self.assertEqual(int(state["DEADLINE"]), started_at + expected_ttl)
                     self.assertEqual(int(state["IDLE_TIMEOUT"]), expected_idle)
-                    stop_res = self.run_cli(runner_dir, "stop", "--now", extra_env=env)
-                    self.assertEqual(stop_res.returncode, 0, stop_res.stderr)
-                    proc.wait(timeout=15)
+                    self.stop_runner_cleanly(runner_dir, env, proc, state_file)
                 finally:
                     if proc.poll() is None:
                         proc.terminate()
                         proc.wait(timeout=10)
+
+    def test_live_control_commands_are_synchronous(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner_dir, _gh_log, state_file, env = self.make_harness(root)
+            proc, log_path = self.start_runner(root, env, "--ttl", "30m", "--idle-timeout", "30s")
+            try:
+                initial = self.wait_ready(state_file, log_path)
+                initial_deadline = int(initial["DEADLINE"])
+                caff_pid = initial["CAFFEINATE_PID"]
+                self.assertTrue(caff_pid.isdigit())
+
+                status = self.run_cli(runner_dir, "caffeinate", "status", extra_env=env)
+                self.assertEqual(status.returncode, 0, status.stderr)
+                self.assertIn(f"Caffeinate: active (PID {caff_pid}, -d -i)", status.stdout)
+
+                ext = self.run_cli(runner_dir, "extend", "30m", extra_env=env)
+                self.assertEqual(ext.returncode, 0, ext.stderr)
+                state = read_state(state_file)
+                self.assertEqual(int(state["DEADLINE"]), initial_deadline + 1800)
+                self.assertEqual(state["CAFFEINATE"], "1")
+                self.assertEqual(state["CAFFEINATE_PID"], caff_pid)
+
+                shortened = self.run_cli(runner_dir, "shorten", "10m", extra_env=env)
+                self.assertEqual(shortened.returncode, 0, shortened.stderr)
+                state = read_state(state_file)
+                self.assertEqual(int(state["DEADLINE"]), initial_deadline + 1200)
+
+                idle = self.run_cli(runner_dir, "set-idle", "15m", extra_env=env)
+                self.assertEqual(idle.returncode, 0, idle.stderr)
+                self.assertEqual(read_state(state_file)["IDLE_TIMEOUT"], "900")
+
+                caff_off = self.run_cli(runner_dir, "caffeinate", "off", extra_env=env)
+                self.assertEqual(caff_off.returncode, 0, caff_off.stderr)
+                state = read_state(state_file)
+                self.assertEqual(state["CAFFEINATE"], "0")
+                self.assertEqual(state["CAFFEINATE_PID"], "")
+
+                caff_on = self.run_cli(runner_dir, "caffeinate", "on", extra_env=env)
+                self.assertEqual(caff_on.returncode, 0, caff_on.stderr)
+                state = read_state(state_file)
+                self.assertEqual(state["CAFFEINATE"], "1")
+                self.assertTrue(state["CAFFEINATE_PID"].isdigit())
+
+                reset = self.run_cli(runner_dir, "set-ttl", "45m", "--no-caffeinate", extra_env=env)
+                self.assertEqual(reset.returncode, 0, reset.stderr)
+                now = int(time.time())
+                state = read_state(state_file)
+                self.assertEqual(state["CAFFEINATE"], "0")
+                self.assertEqual(state["CAFFEINATE_PID"], "")
+                self.assertGreaterEqual(int(state["DEADLINE"]), now + 2690)
+                self.assertLessEqual(int(state["DEADLINE"]), now + 2710)
+
+                idle_off = self.run_cli(runner_dir, "set-idle", "0", extra_env=env)
+                self.assertEqual(idle_off.returncode, 0, idle_off.stderr)
+                self.assertEqual(read_state(state_file)["IDLE_TIMEOUT"], "0")
+
+                self.assertIsNone(proc.poll())
+                graceful_stop = self.run_cli(runner_dir, "stop", extra_env=env)
+                self.assertEqual(graceful_stop.returncode, 0, graceful_stop.stderr)
+                exit_code = proc.wait(timeout=15)
+                self.assertEqual(exit_code, 0, log_path.read_text(encoding="utf-8"))
+                self.assertFalse(state_file.exists())
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+            output = log_path.read_text(encoding="utf-8")
+            self.assertIn("Max deadline updated:", output)
+            self.assertIn("Idle timeout updated: 15m 00s", output)
+            self.assertIn("Stopping caffeinate", output)
+
+    def test_concurrent_control_updates_never_clobber_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner_dir, _gh_log, state_file, env = self.make_harness(root)
+            proc, log_path = self.start_runner(root, env, "--ttl", "30m", "--idle-timeout", "30s")
+            try:
+                initial = self.wait_ready(state_file, log_path)
+                initial_deadline = int(initial["DEADLINE"])
+
+                concurrent_cmds = [
+                    ("extend", "10m"),
+                    ("extend", "5m"),
+                    ("set-idle", "20m"),
+                    ("caffeinate", "off"),
+                ]
+                children = [
+                    subprocess.Popen(
+                        [sys.executable, str(SCRIPT), *args],
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    for args in concurrent_cmds
+                ]
+                for child in children:
+                    _out, err = child.communicate(timeout=10)
+                    self.assertEqual(child.returncode, 0, err)
+
+                caff_on = self.run_cli(runner_dir, "caffeinate", "on", extra_env=env)
+                self.assertEqual(caff_on.returncode, 0, caff_on.stderr)
+
+                state = read_state(state_file)
+                self.assertEqual(int(state["DEADLINE"]), initial_deadline + 900)
+                self.assertEqual(state["IDLE_TIMEOUT"], "1200")
+                self.assertEqual(state["CAFFEINATE"], "1")
+                self.assertTrue(state["CAFFEINATE_PID"].isdigit())
+
+                self.stop_runner_cleanly(runner_dir, env, proc, state_file)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=10)
 
     def test_idle_timeout_expires_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -536,168 +440,67 @@ done
             self.assertFalse(state_file.exists())
             self.assertIn("--body false", gh_log.read_text(encoding="utf-8"))
 
-    def test_live_usr1_updates_on_running_session(self) -> None:
+    def test_stale_state_and_socket_pruned_on_status_and_start(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runner_dir, _gh_log, state_file, env = self.make_harness(root)
-            proc, log_path = self.start_runner(root, env, "--ttl", "30s", "--idle-timeout", "30s")
-            try:
-                wait_for(
-                    lambda: (
-                        state_file.exists()
-                        and read_state(state_file).get("CAFFEINATE_PID", "").isdigit()
-                        and "Preparing ephemeral runner slot #1" in log_path.read_text(encoding="utf-8")
-                    ),
-                    message="Runner did not start caffeinate and slot #1",
-                )
-                initial = read_state(state_file)
-                initial_deadline = int(initial["DEADLINE"])
-
-                ext = self.run_cli(runner_dir, "extend", "10m", extra_env=env)
-                self.assertEqual(ext.returncode, 0, ext.stderr)
-                wait_for(
-                    lambda: "Max deadline updated:" in log_path.read_text(encoding="utf-8"),
-                    message="Live runner did not process extend USR1",
-                )
-
-                idle = self.run_cli(runner_dir, "set-idle", "15m", extra_env=env)
-                self.assertEqual(idle.returncode, 0, idle.stderr)
-                wait_for(
-                    lambda: (
-                        "Idle timeout updated: 15m 00s" in log_path.read_text(encoding="utf-8")
-                        and read_state(state_file).get("IDLE_TIMEOUT") == "900"
-                    ),
-                    message="Live runner did not process set-idle USR1",
-                )
-
-                caff_off = self.run_cli(runner_dir, "caffeinate", "off", extra_env=env)
-                self.assertEqual(caff_off.returncode, 0, caff_off.stderr)
-                wait_for(
-                    lambda: (
-                        "Stopping caffeinate" in log_path.read_text(encoding="utf-8")
-                        and read_state(state_file).get("CAFFEINATE_PID") == ""
-                    ),
-                    message="Live runner did not stop caffeinate and clear CAFFEINATE_PID on USR1",
-                )
-
-                state = read_state(state_file)
-                self.assertEqual(int(state["DEADLINE"]), initial_deadline + 600)
-                self.assertEqual(state["IDLE_TIMEOUT"], "900")
-                self.assertEqual(state["CAFFEINATE"], "0")
-                self.assertEqual(state["CAFFEINATE_PID"], "")
-                self.assertIsNone(proc.poll())
-
-                stop_res = self.run_cli(runner_dir, "stop", "--now", extra_env=env)
-                self.assertEqual(stop_res.returncode, 0, stop_res.stderr)
-                proc.wait(timeout=15)
-                self.assertFalse(state_file.exists())
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.wait(timeout=10)
-            output = log_path.read_text(encoding="utf-8")
-            self.assertNotIn("integer expression expected", output)
-            self.assertNotIn("syntax error", output)
-
-    def test_rapid_back_to_back_usr1_updates_do_not_clobber_state(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            runner_dir, _gh_log, state_file, env = self.make_harness(root)
-            lock_dir = runner_dir / ".session.state.lock"
-            proc, log_path = self.start_runner(root, env, "--ttl", "30s", "--idle-timeout", "30s")
-            try:
-                wait_for(
-                    lambda: (
-                        state_file.exists()
-                        and read_state(state_file).get("CAFFEINATE_PID", "").isdigit()
-                        and "Preparing ephemeral runner slot #1" in log_path.read_text(encoding="utf-8")
-                    ),
-                    message="Runner did not start caffeinate and slot #1",
-                )
-                initial = read_state(state_file)
-                initial_deadline = int(initial["DEADLINE"])
-
-                # Issue back-to-back updates without waiting for logs, including concurrent CLI writers.
-                commands = [
-                    ("extend", "10m"),
-                    ("set-idle", "15m"),
-                    ("caffeinate", "off"),
-                ]
-                for args in commands:
-                    res = self.run_cli(runner_dir, *args, extra_env=env)
-                    self.assertEqual(res.returncode, 0, res.stderr)
-
-                concurrent = [
-                    subprocess.Popen(
-                        ["bash", str(SCRIPT), *args],
-                        env=env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                    )
-                    for args in (("extend", "5m"), ("set-idle", "20m"))
-                ]
-                for child in concurrent:
-                    _out, err = child.communicate(timeout=10)
-                    self.assertEqual(child.returncode, 0, err)
-
-                res = self.run_cli(runner_dir, "caffeinate", "on", extra_env=env)
-                self.assertEqual(res.returncode, 0, res.stderr)
-
-                wait_for(
-                    lambda: (
-                        read_state(state_file).get("DEADLINE") == str(initial_deadline + 900)
-                        and read_state(state_file).get("IDLE_TIMEOUT") == "1200"
-                        and read_state(state_file).get("CAFFEINATE") == "1"
-                        and read_state(state_file).get("CAFFEINATE_PID", "").isdigit()
-                    ),
-                    message="Live runner did not converge to final state after rapid USR1 updates",
-                )
-                self.assertFalse(lock_dir.exists())
-                self.assertIsNone(proc.poll())
-
-                stop_res = self.run_cli(runner_dir, "stop", "--now", extra_env=env)
-                self.assertEqual(stop_res.returncode, 0, stop_res.stderr)
-                proc.wait(timeout=15)
-                self.assertFalse(state_file.exists())
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.wait(timeout=10)
-            output = log_path.read_text(encoding="utf-8")
-            self.assertNotIn("integer expression expected", output)
-            self.assertNotIn("syntax error", output)
-
-    def test_stale_state_lock_is_recovered(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            runner_dir = Path(tmp)
-            state_file = runner_dir / ".session.state"
-            lock_dir = runner_dir / ".session.state.lock"
-            dummy = subprocess.Popen(["sleep", "30"])
-            dead = subprocess.Popen(["true"])
+            dead = subprocess.Popen([sys.executable, "-c", "pass"])
             dead.wait(timeout=5)
-            try:
-                now = int(time.time())
-                initial_deadline = now + 600
-                write_state(
-                    state_file,
-                    pid=dummy.pid,
-                    started_at=now - 60,
-                    deadline=initial_deadline,
-                    caffeinate="0",
-                    idle_timeout="0",
-                    idle_since=str(now - 60),
+            stale_sock = runner_dir / ".control.sock"
+            stale_sock.write_text("", encoding="utf-8")
+            now = int(time.time())
+            state_file.write_text(
+                "\n".join(
+                    [
+                        f"PID={dead.pid}",
+                        f"STARTED_AT={now - 30}",
+                        f"DEADLINE={now + 600}",
+                        "CAFFEINATE=0",
+                        "CAFFEINATE_PID=",
+                        "IDLE_TIMEOUT=0",
+                        f"IDLE_SINCE={now - 30}",
+                        f"SOCKET={stale_sock}",
+                    ]
                 )
-                lock_dir.mkdir()
-                (lock_dir / "owner").write_text(f"{dead.pid}\n", encoding="utf-8")
+                + "\n",
+                encoding="utf-8",
+            )
 
-                res = self.run_cli(runner_dir, "extend", "10m")
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(int(read_state(state_file)["DEADLINE"]), initial_deadline + 600)
-                self.assertFalse(lock_dir.exists())
+            status = self.run_cli(runner_dir, "status", extra_env=env)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertIn("pruned stale session state", status.stdout)
+            self.assertFalse(state_file.exists())
+            self.assertFalse(stale_sock.exists())
+
+            # Starting after stale cleanup succeeds cleanly.
+            proc, log_path = self.start_runner(root, env, "--ttl", "10m")
+            try:
+                self.wait_ready(state_file, log_path)
+                self.stop_runner_cleanly(runner_dir, env, proc, state_file)
             finally:
-                dummy.terminate()
-                dummy.wait(timeout=5)
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+
+    def test_long_runner_dir_uses_fallback_socket_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            long_dir = root / ("a" * 55) / ("b" * 55)
+            runner_dir, _gh_log, state_file, env = self.make_harness(root, runner_dir=long_dir)
+            proc, log_path = self.start_runner(root, env, "--ttl", "10m")
+            try:
+                state = self.wait_ready(state_file, log_path)
+                sock_path = Path(state["SOCKET"])
+                self.assertNotEqual(sock_path.parent, runner_dir)
+                self.assertLess(len(str(sock_path).encode("utf-8")), 100)
+                ext = self.run_cli(runner_dir, "extend", "5m", extra_env=env)
+                self.assertEqual(ext.returncode, 0, ext.stderr)
+                self.stop_runner_cleanly(runner_dir, env, proc, state_file)
+                self.assertFalse(sock_path.exists())
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=10)
 
 
 if __name__ == "__main__":
