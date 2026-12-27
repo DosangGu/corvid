@@ -1466,6 +1466,7 @@ message OpenPluginPane {
   optional string host_id = 5;
   optional string workspace_id = 6;
   bool focus = 7;
+  optional string source_pane_id = 8;
 }
 
 message PluginPaneOpened {

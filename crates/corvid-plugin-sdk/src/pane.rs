@@ -39,7 +39,7 @@ pub enum PaneOpenTarget {
     ReuseOrSplit,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenPluginPaneRequest {
     pub view_kind: String,
     pub title: Option<String>,
@@ -48,6 +48,8 @@ pub struct OpenPluginPaneRequest {
     pub host_id: Option<Uuid>,
     pub workspace_id: Option<Uuid>,
     pub focus: bool,
+    #[serde(default)]
+    pub source_pane_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,6 +451,7 @@ impl HostClient {
             host_id: request.host_id.map(|id| id.to_string()),
             workspace_id: request.workspace_id.map(|id| id.to_string()),
             focus: request.focus,
+            source_pane_id: request.source_pane_id.map(|id| id.to_string()),
         })
     }
 

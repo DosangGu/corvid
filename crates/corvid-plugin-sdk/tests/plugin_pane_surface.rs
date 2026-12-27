@@ -215,6 +215,7 @@ async fn offscreen_plugin_pane_surface_e2e_double_buffer_dirty_rects_and_ime() {
             host_id: Some(host_id),
             workspace_id: Some(expected_ws_id),
             focus: true,
+            source_pane_id: None,
         })
         .await
         .expect("open_plugin_pane succeeds");
@@ -231,6 +232,7 @@ async fn offscreen_plugin_pane_surface_e2e_double_buffer_dirty_rects_and_ime() {
             host_id: None,
             workspace_id: None,
             focus: false,
+            source_pane_id: None,
         })
         .await
         .unwrap_err();

@@ -167,13 +167,20 @@ pub fn handle_service_call(
                 return Ok(());
             };
             match engine.focus_code(payload, &reader) {
-                Ok(spot) => {
+                Ok(outcome) => {
+                    if let Some(session) = &outcome.updated_session {
+                        let _ = client.publish_service_event_json(
+                            CODE_GUIDE_SERVICE_ID,
+                            TOPIC_SESSION_UPDATED,
+                            session,
+                        );
+                    }
                     let _ = client.publish_service_event_json(
                         CODE_GUIDE_SERVICE_ID,
                         TOPIC_SPOTLIGHT_CHANGED,
-                        &spot,
+                        &outcome.spotlight,
                     );
-                    respond_json(client, &call.call_id, &spot)
+                    respond_json(client, &call.call_id, &outcome.spotlight)
                 }
                 Err(err) => respond_engine_err(client, &call.call_id, err),
             }

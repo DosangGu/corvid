@@ -662,9 +662,9 @@ mod tests {
             }
             let (viewer, pane) = registry
                 .file_viewer_pane()
-                .expect("corvid.code-reader should register file_viewer_pane");
+                .expect("corvid.code-reader should register file-link handler pane");
             assert_eq!(viewer.manifest.id, "corvid.code-reader");
-            assert_eq!(pane.view_kind, crate::FILE_VIEWER_VIEW_KIND);
+            assert_eq!(pane.view_kind, "code_reader");
             assert!(pane.handles_file_links);
         }
     }

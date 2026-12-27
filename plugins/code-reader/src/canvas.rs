@@ -58,12 +58,28 @@ pub struct OffscreenCanvas<'a> {
     height: i32,
     stride: usize,
     clip: PixelClip,
+    scale: f32,
 }
 
 impl<'a> OffscreenCanvas<'a> {
     pub fn new(buf: &'a mut [u8], width: u32, height: u32, stride_bytes: u32) -> Self {
+        Self::new_scaled(buf, width, height, stride_bytes, 1.0)
+    }
+
+    pub fn new_scaled(
+        buf: &'a mut [u8],
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+        scale_factor: f32,
+    ) -> Self {
         let w = i32::try_from(width).unwrap_or(i32::MAX);
         let h = i32::try_from(height).unwrap_or(i32::MAX);
+        let scale = if scale_factor.is_finite() {
+            scale_factor.max(1.0)
+        } else {
+            1.0
+        };
         Self {
             buf,
             width: w,
@@ -75,7 +91,12 @@ impl<'a> OffscreenCanvas<'a> {
                 x1: w,
                 y1: h,
             },
+            scale,
         }
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
     }
 
     pub fn width(&self) -> u32 {
@@ -86,17 +107,30 @@ impl<'a> OffscreenCanvas<'a> {
         self.height.max(0) as u32
     }
 
+    pub fn logical_width(&self) -> u32 {
+        ((self.width.max(0) as f32) / self.scale).round().max(1.0) as u32
+    }
+
+    pub fn logical_height(&self) -> u32 {
+        ((self.height.max(0) as f32) / self.scale).round().max(1.0) as u32
+    }
+
     pub fn clip(&self) -> PixelClip {
         self.clip
     }
 
     pub fn with_clip(&mut self, x: i32, y: i32, w: i32, h: i32, draw: impl FnOnce(&mut Self)) {
         let prev = self.clip;
+        let s = self.scale;
+        let px0 = (x as f32 * s).floor() as i32;
+        let py0 = (y as f32 * s).floor() as i32;
+        let px1 = (x.saturating_add(w) as f32 * s).ceil() as i32;
+        let py1 = (y.saturating_add(h) as f32 * s).ceil() as i32;
         self.clip = PixelClip {
-            x0: prev.x0.max(x),
-            y0: prev.y0.max(y),
-            x1: prev.x1.min(x.saturating_add(w)),
-            y1: prev.y1.min(y.saturating_add(h)),
+            x0: prev.x0.max(px0),
+            y0: prev.y0.max(py0),
+            x1: prev.x1.min(px1),
+            y1: prev.y1.min(py1),
         };
         draw(self);
         self.clip = prev;
@@ -293,6 +327,11 @@ impl<'a> OffscreenCanvas<'a> {
         rgb: u32,
         center_alpha: u8,
     ) {
+        let s = self.scale;
+        let cx = cx * s;
+        let cy = cy * s;
+        let rx = rx * s;
+        let ry = ry * s;
         if center_alpha == 0 || rx <= 1.0 || ry <= 1.0 {
             return;
         }
@@ -344,19 +383,19 @@ impl<'a> OffscreenCanvas<'a> {
         if w <= 0 || h <= 0 || (start_alpha == 0 && end_alpha == 0) {
             return;
         }
-        let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, r as f32) else {
+        let s = self.scale;
+        let sx = (x as f32 * s).round();
+        let sy = (y as f32 * s).round();
+        let sw = (w as f32 * s).round().max(1.0);
+        let sh = (h as f32 * s).round().max(1.0);
+        let sr = (r.max(0) as f32) * s;
+        let Some(path) = rounded_rect_path(sx, sy, sw, sh, sr) else {
             return;
         };
         let (p0, p1) = if horizontal {
-            (
-                Point::from_xy(x as f32, y as f32),
-                Point::from_xy((x + w) as f32, y as f32),
-            )
+            (Point::from_xy(sx, sy), Point::from_xy(sx + sw, sy))
         } else {
-            (
-                Point::from_xy(x as f32, y as f32),
-                Point::from_xy(x as f32, (y + h) as f32),
-            )
+            (Point::from_xy(sx, sy), Point::from_xy(sx, sy + sh))
         };
         let stops = vec![
             GradientStop::new(0.0, bgra_skia_color(start_rgb, start_alpha)),
@@ -368,10 +407,10 @@ impl<'a> OffscreenCanvas<'a> {
             return;
         };
         let bounds = PixelClip {
-            x0: x.saturating_sub(1),
-            y0: y.saturating_sub(1),
-            x1: x.saturating_add(w).saturating_add(1),
-            y1: y.saturating_add(h).saturating_add(1),
+            x0: sx.floor() as i32 - 1,
+            y0: sy.floor() as i32 - 1,
+            x1: (sx + sw).ceil() as i32 + 1,
+            y1: (sy + sh).ceil() as i32 + 1,
         };
         self.paint_shader_path(&path, bounds, shader);
     }
@@ -414,16 +453,19 @@ impl<'a> OffscreenCanvas<'a> {
         }
     }
 
-    /// Paints a delicate 1px horizontal specular highlight fading from 0 -> alpha -> 0.
+    /// Paints a subtle horizontal specular highlight fading from 0 -> alpha -> 0.
     pub fn draw_top_specular_edge(&mut self, x: i32, y: i32, w: i32, r: i32, rgb: u32, alpha: u8) {
         let inset = r.max(2);
         let ew = w - inset * 2;
         if ew <= 4 || alpha == 0 {
             return;
         }
-        let sx = x + inset;
-        let sy = y + 1;
-        let Some(rect) = Rect::from_xywh(sx as f32, sy as f32, ew as f32, 1.0) else {
+        let s = self.scale;
+        let sx = (x + inset) as f32 * s;
+        let sy = (y + 1) as f32 * s;
+        let sew = ew as f32 * s;
+        let seh = s.max(1.0);
+        let Some(rect) = Rect::from_xywh(sx, sy, sew, seh) else {
             return;
         };
         let path = PathBuilder::from_rect(rect);
@@ -433,8 +475,8 @@ impl<'a> OffscreenCanvas<'a> {
             GradientStop::new(1.0, bgra_skia_color(rgb, 0)),
         ];
         let Some(shader) = LinearGradient::new(
-            Point::from_xy(sx as f32, sy as f32),
-            Point::from_xy((sx + ew) as f32, sy as f32),
+            Point::from_xy(sx, sy),
+            Point::from_xy(sx + sew, sy),
             stops,
             SpreadMode::Pad,
             Transform::identity(),
@@ -442,10 +484,10 @@ impl<'a> OffscreenCanvas<'a> {
             return;
         };
         let bounds = PixelClip {
-            x0: sx.saturating_sub(1),
-            y0: sy.saturating_sub(1),
-            x1: sx.saturating_add(ew).saturating_add(1),
-            y1: sy.saturating_add(2),
+            x0: sx.floor() as i32 - 1,
+            y0: sy.floor() as i32 - 1,
+            x1: (sx + sew).ceil() as i32 + 1,
+            y1: (sy + seh).ceil() as i32 + 1,
         };
         self.paint_shader_path(&path, bounds, shader);
     }
@@ -454,10 +496,15 @@ impl<'a> OffscreenCanvas<'a> {
         if alpha == 0 || w <= 0 || h <= 0 {
             return;
         }
-        let x0 = x.max(self.clip.x0);
-        let y0 = y.max(self.clip.y0);
-        let x1 = x.saturating_add(w).min(self.clip.x1);
-        let y1 = y.saturating_add(h).min(self.clip.y1);
+        let s = self.scale;
+        let px = (x as f32 * s).round() as i32;
+        let py = (y as f32 * s).round() as i32;
+        let pw = (w as f32 * s).round().max(1.0) as i32;
+        let ph = (h as f32 * s).round().max(1.0) as i32;
+        let x0 = px.max(self.clip.x0);
+        let y0 = py.max(self.clip.y0);
+        let x1 = px.saturating_add(pw).min(self.clip.x1);
+        let y1 = py.saturating_add(ph).min(self.clip.y1);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -526,14 +573,20 @@ impl<'a> OffscreenCanvas<'a> {
             self.fill_rect(x, y, w, h, rgb, alpha);
             return;
         }
-        let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, r as f32) else {
+        let s = self.scale;
+        let sx = (x as f32 * s).round();
+        let sy = (y as f32 * s).round();
+        let sw = (w as f32 * s).round().max(1.0);
+        let sh = (h as f32 * s).round().max(1.0);
+        let sr = (r as f32) * s;
+        let Some(path) = rounded_rect_path(sx, sy, sw, sh, sr) else {
             return;
         };
         let bounds = PixelClip {
-            x0: x.saturating_sub(1),
-            y0: y.saturating_sub(1),
-            x1: x.saturating_add(w).saturating_add(1),
-            y1: y.saturating_add(h).saturating_add(1),
+            x0: sx.floor() as i32 - 1,
+            y0: sy.floor() as i32 - 1,
+            x1: (sx + sw).ceil() as i32 + 1,
+            y1: (sy + sh).ceil() as i32 + 1,
         };
         self.paint_path(&path, bounds, None, rgb, alpha);
     }
@@ -553,37 +606,43 @@ impl<'a> OffscreenCanvas<'a> {
         if alpha == 0 || w <= 0 || h <= 0 || stroke_width <= 0.0 {
             return;
         }
-        let inset = stroke_width * 0.5;
-        let sw = (w as f32 - stroke_width).max(0.0);
-        let sh = (h as f32 - stroke_width).max(0.0);
+        let s = self.scale;
+        let sx = (x as f32 * s).round();
+        let sy = (y as f32 * s).round();
+        let pw = (w as f32 * s).round().max(1.0);
+        let ph = (h as f32 * s).round().max(1.0);
+        let pr = r * s;
+        let pstroke = (stroke_width * s).max(1.0);
+        let inset = pstroke * 0.5;
+        let sw = (pw - pstroke).max(0.0);
+        let sh = (ph - pstroke).max(0.0);
         if sw <= 0.0 || sh <= 0.0 {
             self.fill_rounded_rect(x, y, w, h, r.round() as i32, rgb, alpha);
             return;
         }
-        let Some(path) = rounded_rect_path(
-            x as f32 + inset,
-            y as f32 + inset,
-            sw,
-            sh,
-            (r - inset).max(0.0),
-        ) else {
+        let Some(path) = rounded_rect_path(sx + inset, sy + inset, sw, sh, (pr - inset).max(0.0))
+        else {
             return;
         };
         let stroke = Stroke {
-            width: stroke_width,
+            width: pstroke,
             ..Stroke::default()
         };
-        let pad = stroke_width.ceil() as i32 + 1;
+        let pad = pstroke.ceil() as i32 + 1;
         let bounds = PixelClip {
-            x0: x.saturating_sub(pad),
-            y0: y.saturating_sub(pad),
-            x1: x.saturating_add(w).saturating_add(pad),
-            y1: y.saturating_add(h).saturating_add(pad),
+            x0: (sx.floor() as i32).saturating_sub(pad),
+            y0: (sy.floor() as i32).saturating_sub(pad),
+            x1: (sx + pw).ceil() as i32 + pad,
+            y1: (sy + ph).ceil() as i32 + pad,
         };
         self.paint_path(&path, bounds, Some(&stroke), rgb, alpha);
     }
 
     pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, rgb: u32, alpha: u8) {
+        let s = self.scale;
+        let cx = cx * s;
+        let cy = cy * s;
+        let r = r * s;
         if alpha == 0 || r <= 0.0 {
             return;
         }
@@ -610,29 +669,35 @@ impl<'a> OffscreenCanvas<'a> {
         if alpha == 0 || points.len() < 2 || stroke_width <= 0.0 {
             return;
         }
+        let s = self.scale;
+        let pstroke = (stroke_width * s).max(1.0);
         let mut pb = PathBuilder::new();
-        pb.move_to(points[0].0, points[0].1);
-        let mut min_x = points[0].0;
-        let mut min_y = points[0].1;
-        let mut max_x = points[0].0;
-        let mut max_y = points[0].1;
+        let x0 = points[0].0 * s;
+        let y0 = points[0].1 * s;
+        pb.move_to(x0, y0);
+        let mut min_x = x0;
+        let mut min_y = y0;
+        let mut max_x = x0;
+        let mut max_y = y0;
         for &(px, py) in &points[1..] {
-            pb.line_to(px, py);
-            min_x = min_x.min(px);
-            min_y = min_y.min(py);
-            max_x = max_x.max(px);
-            max_y = max_y.max(py);
+            let spx = px * s;
+            let spy = py * s;
+            pb.line_to(spx, spy);
+            min_x = min_x.min(spx);
+            min_y = min_y.min(spy);
+            max_x = max_x.max(spx);
+            max_y = max_y.max(spy);
         }
         let Some(path) = pb.finish() else {
             return;
         };
         let stroke = Stroke {
-            width: stroke_width,
+            width: pstroke,
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
-        let pad = stroke_width.ceil() as i32 + 2;
+        let pad = pstroke.ceil() as i32 + 2;
         let bounds = PixelClip {
             x0: (min_x.floor() as i32).saturating_sub(pad),
             y0: (min_y.floor() as i32).saturating_sub(pad),
@@ -726,15 +791,18 @@ impl TextRenderer {
         if text.is_empty() {
             return 0;
         }
+        let s = canvas.scale();
+        let phys_x = (x as f32 * s).round() as i32;
+        let phys_y = (y as f32 * s).round() as i32;
         if !self.has_fonts {
-            return draw_bitmap_fallback(canvas, x, y, text, rgb);
+            let phys_w = draw_bitmap_fallback(canvas, phys_x, phys_y, text, rgb);
+            return (phys_w as f32 / s).ceil() as i32;
         }
-        let metrics = Metrics::new(
-            font_size_px.max(8.0),
-            line_height_px.max(font_size_px + 2.0),
-        );
+        let scaled_size = (font_size_px * s).max(8.0);
+        let scaled_lh = (line_height_px * s).max(scaled_size + 2.0 * s);
+        let metrics = Metrics::new(scaled_size, scaled_lh);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        buffer.set_size(Some(4096.0), Some(line_height_px * 2.0));
+        buffer.set_size(Some(4096.0 * s), Some(scaled_lh * 2.0));
         let family = if monospace {
             Family::Monospace
         } else {
@@ -759,13 +827,18 @@ impl TextRenderer {
             color,
             |px, py, _w, _h, c| {
                 let c_rgb = (u32::from(c.r()) << 16) | (u32::from(c.g()) << 8) | u32::from(c.b());
-                canvas.blend_pixel(x.saturating_add(px), y.saturating_add(py), c_rgb, c.a());
+                canvas.blend_pixel(
+                    phys_x.saturating_add(px),
+                    phys_y.saturating_add(py),
+                    c_rgb,
+                    c.a(),
+                );
             },
         );
-        max_w.ceil() as i32
+        (max_w / s).ceil() as i32
     }
 
-    /// Draws word-wrapped text bounded by `(max_w, max_h)` and returns the rendered height in pixels.
+    /// Draws word-wrapped text bounded by logical `(max_w, max_h)` and returns logical height.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_wrapped(
         &mut self,
@@ -784,6 +857,9 @@ impl TextRenderer {
         if text.is_empty() || max_w <= 4.0 || max_h <= 4.0 {
             return 0;
         }
+        let s = canvas.scale();
+        let phys_x = (x as f32 * s).round() as i32;
+        let phys_y = (y as f32 * s).round() as i32;
         let lh = line_height_px.max(font_size_px + 2.0);
         if !self.has_fonts {
             let mut cy = y;
@@ -794,7 +870,8 @@ impl TextRenderer {
                     if cy + lh as i32 > y + max_h as i32 {
                         break;
                     }
-                    draw_bitmap_fallback(canvas, x, cy, &line, rgb);
+                    let line_py = (cy as f32 * s).round() as i32;
+                    draw_bitmap_fallback(canvas, phys_x, line_py, &line, rgb);
                     cy += lh as i32;
                     line.clear();
                 }
@@ -804,16 +881,19 @@ impl TextRenderer {
                 line.push_str(word);
             }
             if !line.is_empty() && cy < y + max_h as i32 {
-                draw_bitmap_fallback(canvas, x, cy, &line, rgb);
+                let line_py = (cy as f32 * s).round() as i32;
+                draw_bitmap_fallback(canvas, phys_x, line_py, &line, rgb);
                 cy += lh as i32;
             }
             return (cy - y).max(0);
         }
 
-        let metrics = Metrics::new(font_size_px.max(8.0), lh);
+        let scaled_size = (font_size_px * s).max(8.0);
+        let scaled_lh = lh * s;
+        let metrics = Metrics::new(scaled_size, scaled_lh);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_wrap(Wrap::Word);
-        buffer.set_size(Some(max_w), Some(max_h));
+        buffer.set_size(Some(max_w * s), Some(max_h * s));
         let family = if monospace {
             Family::Monospace
         } else {
@@ -839,7 +919,12 @@ impl TextRenderer {
                 |px, py, _w, _h, col| {
                     let c_rgb =
                         (u32::from(col.r()) << 16) | (u32::from(col.g()) << 8) | u32::from(col.b());
-                    c.blend_pixel(x.saturating_add(px), y.saturating_add(py), c_rgb, col.a());
+                    c.blend_pixel(
+                        phys_x.saturating_add(px),
+                        phys_y.saturating_add(py),
+                        c_rgb,
+                        col.a(),
+                    );
                 },
             );
         });
@@ -1039,5 +1124,27 @@ mod tests {
         assert!(buf[center_px + 1] > 100, "center green channel should glow");
         assert_eq!(buf[center_px], 0);
         assert_eq!(buf[center_px + 2], 0);
+    }
+
+    #[test]
+    fn scaled_canvas_maps_logical_coords_to_physical_pixels() {
+        let width = 160;
+        let height = 80;
+        let stride = width * 4;
+        let mut buf = vec![0u8; (stride * height) as usize];
+        let mut canvas = OffscreenCanvas::new_scaled(&mut buf, width, height, stride, 2.0);
+        assert_eq!(canvas.logical_width(), 80);
+        assert_eq!(canvas.logical_height(), 40);
+        canvas.clear(0x101010);
+        canvas.fill_rect(10, 10, 20, 10, 0x336699, 255);
+
+        // Logical (6, 6) -> physical (12, 12) stays background.
+        let outside = ((12 * width + 12) * 4) as usize;
+        assert_eq!(&buf[outside..outside + 4], &[0x10, 0x10, 0x10, 0xff]);
+        // Logical (15, 15) -> physical (30, 30) and (58, 38) receive fill color.
+        let inside_a = ((30 * width + 30) * 4) as usize;
+        let inside_b = ((38 * width + 58) * 4) as usize;
+        assert_eq!(&buf[inside_a..inside_a + 4], &[0x99, 0x66, 0x33, 0xff]);
+        assert_eq!(&buf[inside_b..inside_b + 4], &[0x99, 0x66, 0x33, 0xff]);
     }
 }

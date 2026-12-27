@@ -216,9 +216,19 @@ impl FileViewerModel {
         self.clamp_scroll();
     }
 
+    pub fn logical_width(&self) -> u32 {
+        let scale = self.scale_factor.max(1.0);
+        ((self.width_px as f32 / scale).round() as u32).max(1)
+    }
+
+    pub fn logical_height(&self) -> u32 {
+        let scale = self.scale_factor.max(1.0);
+        ((self.height_px as f32 / scale).round() as u32).max(1)
+    }
+
     fn visible_rows(&self) -> usize {
-        let body_h =
-            (self.height_px as i32 - HEADER_HEIGHT_PX - STATUS_BAR_HEIGHT_PX).max(LINE_HEIGHT_PX);
+        let body_h = (self.logical_height() as i32 - HEADER_HEIGHT_PX - STATUS_BAR_HEIGHT_PX)
+            .max(LINE_HEIGHT_PX);
         (body_h / LINE_HEIGHT_PX).max(1) as usize
     }
 
@@ -324,15 +334,24 @@ impl FileViewerModel {
                 self.clamp_scroll();
                 ViewerAction::Redraw
             }
-            PaneInput::Scroll { delta_y, .. } => {
-                let step = if delta_y.abs() >= 1.0 {
-                    (delta_y.abs() / 16.0).ceil().max(1.0) as usize
+            PaneInput::Scroll {
+                delta_y,
+                pixel_delta,
+                ..
+            } => {
+                let logical_dy = if pixel_delta {
+                    delta_y / self.scale_factor.max(1.0)
+                } else {
+                    delta_y
+                };
+                let step = if logical_dy.abs() >= 1.0 {
+                    (logical_dy.abs() / 16.0).ceil().max(1.0) as usize
                 } else {
                     1
                 };
-                if delta_y > 0.0 {
+                if logical_dy > 0.0 {
                     self.scroll_line = self.scroll_line.saturating_sub(step);
-                } else if delta_y < 0.0 {
+                } else if logical_dy < 0.0 {
                     self.scroll_line = self.scroll_line.saturating_add(step);
                 }
                 self.clamp_scroll();
@@ -344,7 +363,10 @@ impl FileViewerModel {
                 x,
                 y,
                 ..
-            } => self.handle_click(x, y),
+            } => {
+                let scale = self.scale_factor.max(1.0);
+                self.handle_click(x / scale, y / scale)
+            }
             PaneInput::Key {
                 pressed: true,
                 key,
@@ -380,7 +402,7 @@ impl FileViewerModel {
         }
         let iy = y as i32;
         if iy >= HEADER_HEIGHT_PX
-            && iy < self.height_px as i32 - STATUS_BAR_HEIGHT_PX
+            && iy < self.logical_height() as i32 - STATUS_BAR_HEIGHT_PX
             && (x as i32) < self.gutter_width_px
         {
             let clicked_row =
@@ -513,8 +535,10 @@ impl FileViewerModel {
         text_renderer: &mut TextRenderer,
         grammars: &GrammarPackRegistry,
     ) -> PresentOptions {
-        let shell = compute_viewer_shell(self.width_px, self.height_px);
-        let w = self.width_px as i32;
+        let logical_w = self.logical_width();
+        let logical_h = self.logical_height();
+        let shell = compute_viewer_shell(logical_w, logical_h);
+        let w = logical_w as i32;
         let bg = self.theme.background_rgb;
         let surface = self.theme.surface_rgb;
         let fg = self.theme.foreground_rgb;
@@ -523,7 +547,13 @@ impl FileViewerModel {
         let border = self.theme.border_rgb;
         let dark = self.theme.dark;
 
-        let mut canvas = OffscreenCanvas::new(buf, self.width_px, self.height_px, stride_bytes);
+        let mut canvas = OffscreenCanvas::new_scaled(
+            buf,
+            self.width_px,
+            self.height_px,
+            stride_bytes,
+            self.scale_factor,
+        );
         canvas.clear(bg);
 
         // Header bar

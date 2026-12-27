@@ -1,16 +1,10 @@
 use corvid_code_guide::protocol::{
-    AddUserQuestionPayload, CODE_GUIDE_SERVICE_ID, CodeSpotlight, ReadingScope, ReadingSession,
-    SetReadingRequestPayload, SetStepCompletedPayload, UserQuestionPin, UserReadingContext,
-    WalkthroughStep,
-};
-use corvid_code_guide::scm::{
-    CiRollupStatus, PrCheckItem, PrChecksResponse, PrDiffResponse, PrListQuery, PrListResponse,
-    PrNumberQuery, PullRequestSummary, SCM_PR_SERVICE_ID, ScmCapabilitiesResponse,
+    AddUserQuestionPayload, CODE_GUIDE_SERVICE_ID, CodeSpotlight, ReadingSession,
+    SetStepCompletedPayload, UserQuestionPin, UserReadingContext, WalkthroughStep,
 };
 use corvid_plugin_sdk::{
-    FileViewerState, HostClient, PaneCursorShape, PaneInput, PaneLaunchRequest, PaneLaunchTarget,
-    PaneModifiers, PanePixelRect, PanePointerButton, PanePointerKind, PaneThemePalette,
-    PresentOptions, WorkspaceGitQueryRequest,
+    FileViewerState, HostClient, PaneCursorShape, PaneInput, PaneModifiers, PanePixelRect,
+    PanePointerButton, PanePointerKind, PaneThemePalette, PresentOptions, WorkspaceGitQueryRequest,
 };
 use cosmic_text::Weight;
 use serde::{Deserialize, Serialize};
@@ -18,86 +12,27 @@ use uuid::Uuid;
 
 use crate::canvas::{OffscreenCanvas, TextRenderer, mix_rgb};
 use crate::markdown::{MarkdownBlock, parse_safe_markdown};
-use crate::prompts::{PRESET_PROMPTS, build_guided_reading_prompt};
 use crate::syntax::{GrammarPackRegistry, token_color};
 use crate::ui::{
-    ButtonVariant, ReaderShellLayout, UiRect, compute_reader_shell, compute_starter_hero,
-    draw_arrow_right, draw_badge_pill, draw_button, draw_checkmark, draw_chevron_down,
-    draw_chevron_left, draw_chevron_right, draw_chevron_up, draw_close_x, draw_copy_icon,
-    draw_pr_icon, draw_scrollbar, draw_sparkle_icon, draw_split_flip_icon, draw_swap_icon,
+    ButtonVariant, ReaderShellLayout, UiRect, compute_reader_shell, draw_badge_pill, draw_button,
+    draw_checkmark, draw_chevron_down, draw_chevron_left, draw_chevron_right, draw_chevron_up,
+    draw_scrollbar, draw_split_flip_icon, draw_swap_icon,
 };
 use crate::viewer::{FileViewerModel, ViewerContent};
 
 pub const CODE_READER_VIEW_KIND: &str = "code_reader";
-const AI_AGENTS_SERVICE_ID: &str = "ai.agents.v1";
 const FOLD_BAR_H: i32 = 30;
 const CODE_LINE_H: i32 = 22;
 const DEFAULT_CONTEXT_LINES: usize = 3;
 const EXPAND_STEP_LINES: usize = 20;
 
-const SUGGESTIONS: &[(&str, &str, bool)] = &[
-    (
-        "Architecture overview",
-        "Map the entry point, core state machine, key invariants, and tests in logical reading order.",
-        false,
-    ),
-    (
-        "Review git diff",
-        "Walk through the current git diff in comprehension order, highlighting behavioral changes, risks, and missing tests.",
-        true,
-    ),
-    (
-        "Trace data flow",
-        "Trace the end-to-end data flow step by step, pointing to exact lines and edge cases.",
-        false,
-    ),
-    (
-        "Audit edge cases",
-        "Walk through error handling, boundary checks, and concurrency paths worth double-checking.",
-        false,
-    ),
-];
-
-fn default_agents() -> Vec<(String, String)> {
-    vec![
-        ("claude".to_owned(), "Claude Code".to_owned()),
-        ("codex".to_owned(), "Codex".to_owned()),
-        ("antigravity".to_owned(), "Antigravity".to_owned()),
-    ]
-}
-
-fn short_agent_label(display_name: &str) -> &str {
-    match display_name {
-        "Claude Code" => "Claude",
-        "Antigravity" => "Agy",
-        other => other,
-    }
-}
-
-fn clean_pr_error_text(raw: &str) -> String {
-    let normalized = raw
-        .replace("loginAlternatively", "login. Alternatively")
-        .replace('\n', " ");
-    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReaderMode {
     #[default]
-    Starter,
     Walkthrough,
     Diff,
     Questions,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum StarterScopeKind {
-    Files,
-    #[default]
-    Topic,
-    GitDiff,
-    PullRequest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,26 +56,13 @@ pub struct HistoryEntry {
 
 #[derive(Clone, Debug, Default)]
 struct HitMap {
-    // Stage 1: Hero Composer
-    prompt_box: UiRect,
-    pr_toggle: UiRect,
-    pr_chip_detach: Option<UiRect>,
-    pr_picker: Option<UiRect>,
-    pr_picker_close: Option<UiRect>,
-    pr_rows: Vec<(UiRect, u64)>,
-    agent_pills: Vec<(UiRect, String)>,
-    presets: Vec<(UiRect, usize)>,
-    launch_agent: UiRect,
-    copy_prompt: UiRect,
-    setup_back: Option<UiRect>,
-    // Stage 2: Companion header & overlays
+    // Companion header & overlays
     follow_toggle: UiRect,
     banner_follow: Option<UiRect>,
     history_back: UiRect,
     history_fwd: UiRect,
     layout_flip: UiRect,
     layout_swap: UiRect,
-    setup_toggle: UiRect,
     fold_toggle: UiRect,
     diff_toggle: UiRect,
     steps_toggle: UiRect,
@@ -164,13 +86,7 @@ pub enum ReaderAction {
     None,
     Redraw,
     CopyText(String),
-    LaunchPairedAgent,
-    CopyStarterPrompt,
-    FocusAgent,
     LoadDiff,
-    LoadPrList,
-    LoadPrChecks(u64),
-    LoadPrDiff(u64),
     SubmitQuestion,
     SyncContext,
     FlipSplitAxis,
@@ -186,24 +102,11 @@ pub struct CodeReaderModel {
     pub mode: ReaderMode,
     pub session: Option<ReadingSession>,
     pub active_step_id: Option<String>,
+    pub active_spotlight: Option<CodeSpotlight>,
     pub following_agent: bool,
     pub pending_spotlight: Option<CodeSpotlight>,
     pub dim_surrounding: bool,
-    pub starter_scope: StarterScopeKind,
-    pub starter_files: String,
-    pub starter_instruction: String,
-    pub starter_provider: String,
-    pub available_agents: Vec<(String, String)>,
-    pub paired_agent_title: Option<String>,
-    pub last_tab_auto_title: Option<String>,
-    pub session_launched: bool,
-    pub pr_picker_open: bool,
-    pub pr_list: Vec<PullRequestSummary>,
-    pub selected_pr: Option<u64>,
-    pub pr_checks: Vec<PrCheckItem>,
-    pub pr_ci_rollup: CiRollupStatus,
-    pub pr_error: Option<String>,
-    pub can_post_pr_comment: bool,
+    pub last_pane_title: Option<String>,
     pub focus_context_folded: bool,
     pub context_before: usize,
     pub context_after: usize,
@@ -241,27 +144,14 @@ impl CodeReaderModel {
             workspace_id,
             tab_id: Uuid::nil(),
             pane_id: Uuid::nil(),
-            mode: ReaderMode::Starter,
+            mode: ReaderMode::Walkthrough,
             session: None,
             active_step_id: None,
+            active_spotlight: None,
             following_agent: true,
             pending_spotlight: None,
             dim_surrounding: true,
-            starter_scope: StarterScopeKind::Topic,
-            starter_files: String::new(),
-            starter_instruction: String::new(),
-            starter_provider: "claude".to_owned(),
-            available_agents: default_agents(),
-            paired_agent_title: None,
-            last_tab_auto_title: None,
-            session_launched: false,
-            pr_picker_open: false,
-            pr_list: Vec::new(),
-            selected_pr: None,
-            pr_checks: Vec::new(),
-            pr_ci_rollup: CiRollupStatus::Unknown,
-            pr_error: None,
-            can_post_pr_comment: false,
+            last_pane_title: None,
             focus_context_folded: true,
             context_before: DEFAULT_CONTEXT_LINES,
             context_after: DEFAULT_CONTEXT_LINES,
@@ -286,131 +176,49 @@ impl CodeReaderModel {
         }
     }
 
-    pub fn load_available_agents(&mut self, host: &HostClient) {
-        #[derive(Deserialize)]
-        struct ProviderSummary {
-            id: String,
-            display_name: String,
-        }
-        let resp: Result<Vec<ProviderSummary>, _> =
-            host.call_service_json(AI_AGENTS_SERVICE_ID, "list_launchable_providers", &());
-        if let Ok(list) = resp
-            && !list.is_empty()
-        {
-            self.available_agents = list.into_iter().map(|p| (p.id, p.display_name)).collect();
-            if !self
-                .available_agents
-                .iter()
-                .any(|(id, _)| id == &self.starter_provider)
-            {
-                self.starter_provider = self.available_agents[0].0.clone();
-            }
-        }
+    pub fn logical_width(&self) -> u32 {
+        let scale = self.scale_factor.max(1.0);
+        ((self.width_px as f32 / scale).round() as u32).max(1)
     }
 
-    pub fn choose_launch_target(
-        width_px: u32,
-        height_px: u32,
-        scale_factor: f32,
-    ) -> PaneLaunchTarget {
-        let scale = scale_factor.max(1.0);
-        let logical_w = width_px as f32 / scale;
-        let logical_h = height_px as f32 / scale;
-        if logical_w >= 900.0 && logical_w >= logical_h * 1.15 {
-            // Wide viewport: [ AI CLI (left) | Code Reader (right) ]
-            PaneLaunchTarget::SplitHorizontalBefore
-        } else {
-            // Narrow/portrait viewport (A안): [ Code Reader (top) / AI CLI (bottom) ]
-            PaneLaunchTarget::SplitVertical
-        }
+    pub fn logical_height(&self) -> u32 {
+        let scale = self.scale_factor.max(1.0);
+        ((self.height_px as f32 / scale).round() as u32).max(1)
     }
 
-    pub fn compute_tab_auto_title(&self) -> Option<String> {
-        if self.mode == ReaderMode::Starter && !self.session_launched && self.session.is_none() {
-            return None;
-        }
-        let raw = if let Some(num) = self.selected_pr {
-            let desc = self
-                .pr_list
-                .iter()
-                .find(|pr| pr.number == num)
-                .map(|pr| pr.title.trim())
-                .filter(|t| !t.is_empty());
-            match desc {
-                Some(title) => format!("Read: PR #{num} · {title}"),
-                None => format!("Read: PR #{num}"),
-            }
-        } else if let Some(title) = self
-            .paired_agent_title
-            .as_deref()
-            .filter(|t| is_meaningful_session_title(t))
-        {
-            format!("Read: {}", title.trim())
+    pub fn pane_title(&self) -> String {
+        let raw = if let Some(path) = self.viewer.state.as_ref().map(|s| s.path.as_str()) {
+            let file = path.rsplit('/').next().unwrap_or(path);
+            format!("Code Reader · {file}")
         } else if let Some(title) = self
             .session
             .as_ref()
             .map(|s| s.title.trim())
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("Quick Spotlight"))
         {
-            format!("Read: {title}")
-        } else if let Some(snippet) = self
-            .starter_instruction
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-        {
-            format!("Read: {snippet}")
+            format!("Code Reader · {title}")
         } else {
-            let agent = self
-                .available_agents
-                .iter()
-                .find(|(id, _)| id == &self.starter_provider)
-                .map(|(_, name)| name.as_str())
-                .unwrap_or("Claude");
-            format!("Read: {agent}")
+            "Code Reader".to_owned()
         };
-        let cleaned = sanitize_tab_title(&raw);
+        let cleaned = sanitize_title(&raw);
         let trimmed = cleaned.trim();
         if trimmed.is_empty() {
-            return None;
+            "Code Reader".to_owned()
+        } else {
+            truncate_chars_with_ellipsis(trimmed, 42)
         }
-        Some(truncate_chars_with_ellipsis(trimmed, 42))
     }
 
-    pub fn sync_tab_auto_title(&mut self, instance_id: Uuid, host: &HostClient) {
-        let next = self.compute_tab_auto_title();
-        if next == self.last_tab_auto_title {
+    pub fn sync_pane_title(&mut self, instance_id: Uuid, host: &HostClient) {
+        let next = self.pane_title();
+        if self.last_pane_title.as_deref() == Some(next.as_str()) {
             return;
         }
-        if let Some(title) = next.clone()
-            && host
-                .set_pane_tab_auto_title(instance_id, Some(title))
-                .is_ok()
+        if host
+            .update_pane_meta(instance_id, Some(Some(next.clone())), None, None)
+            .is_ok()
         {
-            self.last_tab_auto_title = next;
-        }
-    }
-
-    pub fn transition_after_launch(&mut self, host: &HostClient) {
-        self.session_launched = true;
-        self.pr_picker_open = false;
-        self.steps_drawer_open = false;
-        self.questions_drawer_open = false;
-        self.question_composer_open = false;
-        match self.starter_scope {
-            StarterScopeKind::PullRequest => {
-                self.mode = ReaderMode::Diff;
-                if let Some(num) = self.selected_pr {
-                    self.load_pr_diff(host, num);
-                }
-            }
-            StarterScopeKind::GitDiff => {
-                self.mode = ReaderMode::Diff;
-                self.load_git_diff(host);
-            }
-            StarterScopeKind::Files | StarterScopeKind::Topic => {
-                self.mode = ReaderMode::Walkthrough;
-            }
+            self.last_pane_title = Some(next);
         }
     }
 
@@ -443,13 +251,12 @@ impl CodeReaderModel {
     pub fn apply_session(&mut self, session: ReadingSession, host: Option<&HostClient>) {
         let should_follow = self.following_agent || self.session.is_none();
         self.session = Some(session.clone());
-        if self.mode == ReaderMode::Starter && !session.steps.is_empty() {
-            self.mode = ReaderMode::Walkthrough;
-        }
         if let Some(spot) = session.spotlight {
             self.apply_spotlight(spot, host);
         } else if should_follow && let Some(first) = session.steps.first() {
+            self.active_spotlight = None;
             self.active_step_id = Some(first.id.clone());
+            self.mode = ReaderMode::Walkthrough;
             self.open_pointer(
                 &first.primary_target.relative_path,
                 first.primary_target.start_line,
@@ -463,6 +270,7 @@ impl CodeReaderModel {
     pub fn apply_spotlight(&mut self, spotlight: CodeSpotlight, host: Option<&HostClient>) {
         if self.following_agent {
             self.pending_spotlight = None;
+            self.active_spotlight = Some(spotlight.clone());
             self.active_step_id = spotlight.step_id.clone();
             self.dim_surrounding = spotlight.dim_surrounding;
             self.mode = ReaderMode::Walkthrough;
@@ -470,11 +278,28 @@ impl CodeReaderModel {
                 &spotlight.target.relative_path,
                 spotlight.target.start_line,
                 spotlight.target.end_line,
-                spotlight.step_id.clone(),
+                spotlight.step_id,
                 host,
             );
         } else {
             self.pending_spotlight = Some(spotlight);
+        }
+    }
+
+    pub fn apply_file_state(&mut self, state: FileViewerState, host: Option<&HostClient>) {
+        self.active_spotlight = None;
+        self.active_step_id = None;
+        self.mode = ReaderMode::Walkthrough;
+        if let Some(start) = state.start_line {
+            let end = state.end_line.unwrap_or(start).max(start);
+            self.open_pointer(&state.path, start, end, None, host);
+            return;
+        }
+        self.focus_context_folded = false;
+        self.folded_scroll = 0;
+        self.viewer.apply_state(state);
+        if let Some(host) = host {
+            self.viewer.load_file(host, false);
         }
     }
 
@@ -563,59 +388,6 @@ impl CodeReaderModel {
         }
     }
 
-    pub fn build_reading_request_payload(&self) -> SetReadingRequestPayload {
-        let scope = match self.starter_scope {
-            StarterScopeKind::Files => ReadingScope::Files {
-                paths: self
-                    .starter_files
-                    .split([',', '\n'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-            },
-            StarterScopeKind::Topic => ReadingScope::Topic {
-                query: if self.starter_instruction.trim().is_empty() {
-                    "architecture overview".to_owned()
-                } else {
-                    self.starter_instruction.trim().to_owned()
-                },
-            },
-            StarterScopeKind::GitDiff => ReadingScope::GitDiff {
-                base_ref: None,
-                head_ref: None,
-            },
-            StarterScopeKind::PullRequest => {
-                let selected = self
-                    .selected_pr
-                    .and_then(|num| self.pr_list.iter().find(|pr| pr.number == num))
-                    .or_else(|| self.pr_list.first());
-                match selected {
-                    Some(pr) => ReadingScope::PullRequest {
-                        number: pr.number,
-                        title: Some(pr.title.clone()),
-                    },
-                    None => ReadingScope::PullRequest {
-                        number: self.selected_pr.unwrap_or(0),
-                        title: None,
-                    },
-                }
-            }
-        };
-        let instruction = if self.starter_instruction.trim().is_empty() {
-            PRESET_PROMPTS[0].1.to_owned()
-        } else {
-            self.starter_instruction.trim().to_owned()
-        };
-        SetReadingRequestPayload {
-            workspace_id: self.workspace_id,
-            scope,
-            instruction,
-            provider_id: Some(self.starter_provider.clone()),
-            agent_pane_id: None,
-        }
-    }
-
     pub fn current_context(&self) -> UserReadingContext {
         UserReadingContext {
             workspace_id: self.workspace_id,
@@ -631,21 +403,7 @@ impl CodeReaderModel {
 
     pub fn status_summary(&self) -> String {
         match self.mode {
-            ReaderMode::Starter => match self.selected_pr {
-                Some(num) if self.starter_scope == StarterScopeKind::PullRequest => {
-                    format!("Code Reader · Starter (PR #{num})")
-                }
-                _ => "Code Reader · Starter".to_owned(),
-            },
-            ReaderMode::Diff => match self.selected_pr {
-                Some(num) if self.starter_scope == StarterScopeKind::PullRequest => {
-                    format!(
-                        "Code Reader · Diff PR #{num} [{}]",
-                        ci_badge_label(self.pr_ci_rollup)
-                    )
-                }
-                _ => "Code Reader · Diff".to_owned(),
-            },
+            ReaderMode::Diff => "Code Reader · Diff".to_owned(),
             ReaderMode::Questions => {
                 let open = self
                     .session
@@ -660,67 +418,21 @@ impl CodeReaderModel {
                 } else {
                     "detour"
                 };
-                if let Some(session) = &self.session {
+                if let Some(session) = &self.session
+                    && !session.steps.is_empty()
+                {
                     let done = session.steps.iter().filter(|s| s.completed).count();
                     format!(
                         "{} ({done}/{}, {follow})",
                         session.title,
                         session.steps.len()
                     )
+                } else if self.viewer.state.is_some() {
+                    self.viewer.status_summary()
                 } else {
                     format!("Code Reader · {follow}")
                 }
             }
-        }
-    }
-
-    pub fn launch_paired_agent(&mut self, host: &HostClient) -> Result<Option<String>, String> {
-        let req_payload = self.build_reading_request_payload();
-        let req_resp = call_guide_json::<_, corvid_code_guide::ReadingRequest>(
-            host,
-            self.host_id,
-            "set_reading_request",
-            &req_payload,
-        )
-        .map_err(|e| format!("code.guide.v1 unavailable: {e}"))?;
-        let prompt = build_guided_reading_prompt(&req_resp);
-        // `valid_launcher_argv` rejects control characters (including newlines).
-        let argv_prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-
-        #[derive(Deserialize)]
-        struct GuidedSpec {
-            display_name: String,
-            argv: Vec<String>,
-            prompt_passed_via_argv: bool,
-        }
-        let spec: GuidedSpec = host
-            .call_service_json(
-                AI_AGENTS_SERVICE_ID,
-                "resolve_guided_launch_spec",
-                &serde_json::json!({
-                    "provider_id": self.starter_provider,
-                    "prompt": argv_prompt,
-                }),
-            )
-            .map_err(|e| format!("ai.agents.v1 unavailable: {e}"))?;
-
-        let target = Self::choose_launch_target(self.width_px, self.height_px, self.scale_factor);
-        host.launch_pane(PaneLaunchRequest {
-            label: spec.display_name,
-            argv: spec.argv,
-            target,
-            host_id: self.host_id,
-            workspace_id: Some(self.workspace_id),
-        })
-        .map_err(|e| format!("failed to launch agent pane: {e}"))?;
-        self.session_launched = true;
-
-        if spec.prompt_passed_via_argv {
-            self.notice = Some("Launched paired agent".to_owned());
-            Ok(None)
-        } else {
-            self.notice = Some("Launched agent — prompt copied to clipboard".to_owned());
-            Ok(Some(prompt))
         }
     }
 
@@ -758,92 +470,11 @@ impl CodeReaderModel {
         }
     }
 
-    pub fn load_pr_list(&mut self, host: &HostClient) {
-        self.pr_error = None;
-        self.can_post_pr_comment = call_scm_json::<_, ScmCapabilitiesResponse>(
-            host,
-            self.host_id,
-            "get_capabilities",
-            &serde_json::json!({}),
-        )
-        .map(|caps| caps.can_post_pr_comment)
-        .unwrap_or(false);
-        let query = PrListQuery {
-            workspace_id: self.workspace_id,
-            state: Some("open".to_owned()),
-            limit: None,
-        };
-        match call_scm_json::<_, PrListResponse>(host, self.host_id, "list_prs", &query) {
-            Ok(resp) => {
-                self.pr_list = resp.pull_requests;
-                if self.selected_pr.is_none()
-                    && let Some(first) = self.pr_list.first()
-                {
-                    self.selected_pr = Some(first.number);
-                    self.pr_ci_rollup = first.ci_status;
-                }
-                if let Some(num) = self.selected_pr {
-                    self.load_pr_checks(host, num);
-                }
-            }
-            Err(err) => {
-                self.pr_error = Some(clean_pr_error_text(&err));
-                self.notice = Some("GitHub CLI not authenticated for PRs".to_owned());
-            }
-        }
-    }
-
-    pub fn load_pr_checks(&mut self, host: &HostClient, number: u64) {
-        let query = PrNumberQuery {
-            workspace_id: self.workspace_id,
-            number,
-        };
-        match call_scm_json::<_, PrChecksResponse>(host, self.host_id, "get_pr_checks", &query) {
-            Ok(resp) => {
-                self.pr_ci_rollup = resp.rollup;
-                self.pr_checks = resp.checks;
-                if let Some(pr) = self.pr_list.iter_mut().find(|p| p.number == number) {
-                    pr.ci_status = resp.rollup;
-                }
-            }
-            Err(err) => {
-                self.notice = Some(format!("PR checks unavailable: {err}"));
-            }
-        }
-    }
-
-    pub fn load_pr_diff(&mut self, host: &HostClient, number: u64) {
-        let query = PrNumberQuery {
-            workspace_id: self.workspace_id,
-            number,
-        };
-        match call_scm_json::<_, PrDiffResponse>(host, self.host_id, "get_pr_diff", &query) {
-            Ok(resp) => {
-                let len = resp.diff.len() as u64;
-                self.diff_text = Some(resp.diff.clone());
-                self.viewer.apply_state(FileViewerState {
-                    host_id: self.host_id,
-                    workspace_id: self.workspace_id,
-                    path: format!("PR #{number}.diff"),
-                    start_line: Some(1),
-                    end_line: Some(1),
-                    source_uri: None,
-                });
-                self.viewer.content = ViewerContent::Text {
-                    lines: resp.diff.lines().map(str::to_owned).collect(),
-                    loaded_bytes: len,
-                    total_bytes: len,
-                    truncated: resp.truncated,
-                };
-                self.viewer.invalidate_highlights();
-            }
-            Err(err) => {
-                self.notice = Some(format!("PR diff unavailable: {err}"));
-            }
-        }
-    }
-
     pub fn submit_question(&mut self, host: &HostClient) {
+        if !self.ime_preedit.is_empty() {
+            self.question_draft
+                .push_str(&std::mem::take(&mut self.ime_preedit));
+        }
         let Some(session_id) = self.session.as_ref().map(|s| s.session_id) else {
             self.notice = Some("No active walkthrough session".to_owned());
             return;
@@ -897,6 +528,10 @@ impl CodeReaderModel {
     }
 
     pub fn toggle_step_completed(&mut self, host: &HostClient, step_id: &str, completed: bool) {
+        if !self.ime_preedit.is_empty() {
+            self.question_draft
+                .push_str(&std::mem::take(&mut self.ime_preedit));
+        }
         let Some(session_id) = self.session.as_ref().map(|s| s.session_id) else {
             return;
         };
@@ -929,6 +564,9 @@ impl CodeReaderModel {
                 self.width_px = width_px;
                 self.height_px = height_px;
                 self.scale_factor = scale_factor.max(1.0);
+                self.viewer.width_px = width_px;
+                self.viewer.height_px = height_px;
+                self.viewer.scale_factor = self.scale_factor;
                 ReaderAction::Redraw
             }
             PaneInput::Scroll {
@@ -939,8 +577,14 @@ impl CodeReaderModel {
                 pixel_delta,
                 modifiers,
             } => {
-                let step = if delta_y.abs() >= 1.0 {
-                    (delta_y.abs() / 16.0).ceil().max(1.0) as usize
+                let scale = self.scale_factor.max(1.0);
+                let logical_dy = if pixel_delta {
+                    delta_y / scale
+                } else {
+                    delta_y
+                };
+                let step = if logical_dy.abs() >= 1.0 {
+                    (logical_dy.abs() / 16.0).ceil().max(1.0) as usize
                 } else {
                     1
                 };
@@ -948,9 +592,9 @@ impl CodeReaderModel {
                     && self.focus_context_folded
                     && self.viewer.anchor_start.is_some()
                 {
-                    if delta_y > 0.0 {
+                    if logical_dy > 0.0 {
                         self.folded_scroll = self.folded_scroll.saturating_sub(step);
-                    } else if delta_y < 0.0 {
+                    } else if logical_dy < 0.0 {
                         self.folded_scroll = self.folded_scroll.saturating_add(step);
                     }
                     return ReaderAction::Redraw;
@@ -971,10 +615,6 @@ impl CodeReaderModel {
             }
             PaneInput::ImeCommit { text } => {
                 self.ime_preedit.clear();
-                if self.mode == ReaderMode::Starter {
-                    self.starter_instruction.push_str(&text);
-                    return ReaderAction::Redraw;
-                }
                 if self.question_composer_open || self.questions_drawer_open {
                     self.question_draft.push_str(&text);
                     return ReaderAction::Redraw;
@@ -991,7 +631,10 @@ impl CodeReaderModel {
                 x,
                 y,
                 ..
-            } => self.handle_click(x, y, host),
+            } => {
+                let scale = self.scale_factor.max(1.0);
+                self.handle_click(x / scale, y / scale, host)
+            }
             PaneInput::Key {
                 pressed: true,
                 key,
@@ -1007,10 +650,6 @@ impl CodeReaderModel {
     }
 
     fn handle_click(&mut self, x: f32, y: f32, host: Option<&HostClient>) -> ReaderAction {
-        if self.mode == ReaderMode::Starter {
-            return self.handle_starter_click(x, y);
-        }
-
         // Steps popover intercepts clicks when open.
         if self.steps_drawer_open {
             for (rect, step_id) in self.hits.steps.clone() {
@@ -1073,11 +712,6 @@ impl CodeReaderModel {
                 return ReaderAction::Redraw;
             }
             self.mode = ReaderMode::Diff;
-            if self.starter_scope == StarterScopeKind::PullRequest
-                && let Some(num) = self.selected_pr
-            {
-                return ReaderAction::LoadPrDiff(num);
-            }
             return ReaderAction::LoadDiff;
         }
         if self.hits.fold_toggle.contains(x, y) {
@@ -1129,13 +763,6 @@ impl CodeReaderModel {
             }
             return ReaderAction::Redraw;
         }
-        if self.hits.setup_toggle.contains(x, y) {
-            self.steps_drawer_open = false;
-            self.questions_drawer_open = false;
-            self.question_composer_open = false;
-            self.mode = ReaderMode::Starter;
-            return ReaderAction::Redraw;
-        }
 
         // Fold expansion bars
         if let Some(all_btn) = self.hits.fold_above_all
@@ -1180,92 +807,16 @@ impl CodeReaderModel {
         if (self.questions_drawer_open || self.question_composer_open)
             && self.hits.submit_question.contains(x, y)
         {
+            if !self.ime_preedit.is_empty() {
+                self.question_draft
+                    .push_str(&std::mem::take(&mut self.ime_preedit));
+            }
             return ReaderAction::SubmitQuestion;
         }
         if let Some(input_r) = self.hits.question_input
             && input_r.contains(x, y)
         {
             self.question_composer_open = true;
-            return ReaderAction::Redraw;
-        }
-        ReaderAction::None
-    }
-
-    fn handle_starter_click(&mut self, x: f32, y: f32) -> ReaderAction {
-        if let Some(detach) = self.hits.pr_chip_detach
-            && detach.contains(x, y)
-        {
-            self.selected_pr = None;
-            self.pr_checks.clear();
-            self.pr_ci_rollup = CiRollupStatus::Unknown;
-            self.starter_scope = StarterScopeKind::Topic;
-            return ReaderAction::Redraw;
-        }
-        if let Some(close) = self.hits.pr_picker_close
-            && close.contains(x, y)
-        {
-            self.pr_picker_open = false;
-            return ReaderAction::Redraw;
-        }
-        if self.hits.pr_toggle.contains(x, y) {
-            self.pr_picker_open = !self.pr_picker_open;
-            if self.pr_picker_open {
-                return ReaderAction::LoadPrList;
-            }
-            return ReaderAction::Redraw;
-        }
-        if self.pr_picker_open {
-            for (rect, num) in self.hits.pr_rows.clone() {
-                if rect.contains(x, y) {
-                    self.selected_pr = Some(num);
-                    self.starter_scope = StarterScopeKind::PullRequest;
-                    self.pr_picker_open = false;
-                    if let Some(pr) = self.pr_list.iter().find(|p| p.number == num) {
-                        self.pr_ci_rollup = pr.ci_status;
-                    }
-                    return ReaderAction::LoadPrChecks(num);
-                }
-            }
-        }
-        for (rect, id) in self.hits.agent_pills.clone() {
-            if rect.contains(x, y) {
-                self.starter_provider = id;
-                return ReaderAction::Redraw;
-            }
-        }
-        if self.hits.launch_agent.contains(x, y) {
-            return ReaderAction::LaunchPairedAgent;
-        }
-        if self.hits.copy_prompt.contains(x, y) {
-            return ReaderAction::CopyStarterPrompt;
-        }
-        if let Some(back) = self.hits.setup_back
-            && back.contains(x, y)
-        {
-            self.pr_picker_open = false;
-            self.mode = ReaderMode::Walkthrough;
-            return ReaderAction::Redraw;
-        }
-        for (rect, idx) in &self.hits.presets {
-            if rect.contains(x, y) {
-                let (_, prompt, is_git_diff) = SUGGESTIONS[*idx];
-                self.starter_instruction = prompt.to_owned();
-                if self.selected_pr.is_none() {
-                    self.starter_scope = if is_git_diff {
-                        StarterScopeKind::GitDiff
-                    } else {
-                        StarterScopeKind::Topic
-                    };
-                }
-                return ReaderAction::Redraw;
-            }
-        }
-        if self.pr_picker_open
-            && let Some(picker) = self.hits.pr_picker
-            && !picker.contains(x, y)
-            && !self.hits.prompt_box.contains(x, y)
-        {
-            self.pr_picker_open = false;
             return ReaderAction::Redraw;
         }
         ReaderAction::None
@@ -1287,40 +838,6 @@ impl CodeReaderModel {
             return ReaderAction::SyncContext;
         }
 
-        if self.mode == ReaderMode::Starter {
-            match key {
-                "escape" if self.pr_picker_open => {
-                    self.pr_picker_open = false;
-                    return ReaderAction::Redraw;
-                }
-                "escape" if self.session.is_some() => {
-                    self.mode = ReaderMode::Walkthrough;
-                    return ReaderAction::Redraw;
-                }
-                "backspace" => {
-                    self.starter_instruction.pop();
-                    return ReaderAction::Redraw;
-                }
-                "enter" if !modifiers.shift => {
-                    return ReaderAction::LaunchPairedAgent;
-                }
-                "enter" => {
-                    self.starter_instruction.push('\n');
-                    return ReaderAction::Redraw;
-                }
-                _ => {
-                    if let Some(t) = text
-                        && !modifiers.ctrl
-                        && !modifiers.meta
-                    {
-                        self.starter_instruction.push_str(t);
-                        return ReaderAction::Redraw;
-                    }
-                    return ReaderAction::None;
-                }
-            }
-        }
-
         if self.question_composer_open || self.questions_drawer_open {
             match key {
                 "escape" => {
@@ -1336,6 +853,10 @@ impl CodeReaderModel {
                     return ReaderAction::Redraw;
                 }
                 "enter" => {
+                    if !self.ime_preedit.is_empty() {
+                        self.question_draft
+                            .push_str(&std::mem::take(&mut self.ime_preedit));
+                    }
                     return ReaderAction::SubmitQuestion;
                 }
                 _ => {
@@ -1421,41 +942,34 @@ impl CodeReaderModel {
     }
 
     pub fn ime_cursor_rect(&self) -> Option<PanePixelRect> {
-        if self.mode == ReaderMode::Starter {
-            if let Some(rect) = self.last_ime_rect {
-                return Some(rect);
-            }
-            let shell = compute_reader_shell(self.width_px, self.height_px, false, false, false);
-            let hero =
-                compute_starter_hero(shell.body, self.selected_pr.is_some(), self.pr_picker_open);
-            return Some(PanePixelRect {
-                x: (hero.prompt_area.x + 18).max(0) as u32,
-                y: (hero.prompt_area.y + 14).max(0) as u32,
-                width: 2,
-                height: 20,
-            });
+        if !(self.question_composer_open || self.questions_drawer_open) {
+            return None;
         }
-        if self.question_composer_open || self.questions_drawer_open {
-            if let Some(rect) = self.last_ime_rect {
-                return Some(rect);
-            }
+        let scale = self.scale_factor.max(1.0);
+        let logical = if let Some(rect) = self.last_ime_rect {
+            rect
+        } else {
             let shell = compute_reader_shell(
-                self.width_px,
-                self.height_px,
+                self.logical_width(),
+                self.logical_height(),
                 true,
                 self.pending_spotlight.is_some(),
                 true,
             );
-            if let Some(drw) = shell.questions_drawer {
-                return Some(PanePixelRect {
-                    x: (drw.x + 24).max(0) as u32,
-                    y: (drw.y + drw.h - 36).max(0) as u32,
-                    width: 2,
-                    height: 18,
-                });
+            let drw = shell.questions_drawer?;
+            PanePixelRect {
+                x: (drw.x + 24).max(0) as u32,
+                y: (drw.y + drw.h - 36).max(0) as u32,
+                width: 2,
+                height: 18,
             }
-        }
-        None
+        };
+        Some(PanePixelRect {
+            x: ((logical.x as f32) * scale).round() as u32,
+            y: ((logical.y as f32) * scale).round() as u32,
+            width: ((logical.width as f32) * scale).round().max(1.0) as u32,
+            height: ((logical.height as f32) * scale).round().max(1.0) as u32,
+        })
     }
 
     pub fn render(
@@ -1465,16 +979,16 @@ impl CodeReaderModel {
         text_renderer: &mut TextRenderer,
         grammars: &GrammarPackRegistry,
     ) -> PresentOptions {
-        let is_starter = self.mode == ReaderMode::Starter;
-        let show_q_drawer = !is_starter
-            && (self.questions_drawer_open
-                || self.question_composer_open
-                || self.mode == ReaderMode::Questions);
+        let logical_w = self.logical_width();
+        let logical_h = self.logical_height();
+        let show_q_drawer = self.questions_drawer_open
+            || self.question_composer_open
+            || self.mode == ReaderMode::Questions;
         let shell = compute_reader_shell(
-            self.width_px,
-            self.height_px,
-            !is_starter,
-            !is_starter && self.pending_spotlight.is_some(),
+            logical_w,
+            logical_h,
+            true,
+            self.pending_spotlight.is_some(),
             show_q_drawer,
         );
 
@@ -1483,63 +997,65 @@ impl CodeReaderModel {
         let muted = self.theme.muted_rgb;
         let border = self.theme.border_rgb;
 
-        let mut canvas = OffscreenCanvas::new(buf, self.width_px, self.height_px, stride_bytes);
+        let mut canvas = OffscreenCanvas::new_scaled(
+            buf,
+            self.width_px,
+            self.height_px,
+            stride_bytes,
+            self.scale_factor,
+        );
         canvas.clear(bg);
         self.hits = HitMap::default();
         self.last_ime_rect = None;
 
-        if is_starter {
-            self.render_starter(&mut canvas, text_renderer, shell.body);
-        } else {
-            if let Some(top_bar) = shell.top_bar {
-                self.render_companion_header(&mut canvas, text_renderer, grammars, top_bar);
+        if let Some(top_bar) = shell.top_bar {
+            self.render_companion_header(&mut canvas, text_renderer, grammars, top_bar);
+        }
+        if let (Some(banner), Some(spot)) = (shell.banner, self.pending_spotlight.clone()) {
+            self.render_spotlight_banner(&mut canvas, text_renderer, banner, &spot);
+        }
+        match self.mode {
+            ReaderMode::Diff => {
+                self.render_diff(&mut canvas, text_renderer, grammars, shell.code_area);
             }
-            if let (Some(banner), Some(spot)) = (shell.banner, self.pending_spotlight.clone()) {
-                self.render_spotlight_banner(&mut canvas, text_renderer, banner, &spot);
+            _ => {
+                self.render_code_companion(&mut canvas, text_renderer, grammars, shell.code_area);
             }
-            match self.mode {
-                ReaderMode::Diff => {
-                    self.render_diff(&mut canvas, text_renderer, grammars, shell.code_area);
-                }
-                _ => {
-                    self.render_code_companion(
-                        &mut canvas,
-                        text_renderer,
-                        grammars,
-                        shell.code_area,
-                    );
-                }
-            }
-            if self.steps_drawer_open && self.session.is_some() {
-                self.render_steps_popover(&mut canvas, text_renderer, shell);
-            }
-            if let Some(drawer) = shell.questions_drawer {
-                self.render_questions_drawer(&mut canvas, text_renderer, drawer);
-            }
-            if let Some(status) = shell.status_bar {
-                canvas.fill_rect(status.x, status.y, status.w, status.h, surface, 255);
-                canvas.draw_hline(status.x, status.y, status.w, border, 255);
-                let status_text = if let Some(notice) = &self.notice {
-                    format!("{notice} · {}", self.status_summary())
-                } else {
-                    format!(
-                        "{} · e full/focus · o steps · q ask · f follow · d dim",
-                        self.status_summary()
-                    )
-                };
-                canvas.with_clip(12, status.y, (status.w - 24).max(0), status.h, |c| {
-                    text_renderer.draw_text(
-                        c,
-                        12,
-                        status.y + 4,
-                        &status_text,
-                        10.5,
-                        16.0,
-                        muted,
-                        false,
-                    );
-                });
-            }
+        }
+        if self.steps_drawer_open && self.session.as_ref().is_some_and(|s| !s.steps.is_empty()) {
+            self.render_steps_popover(&mut canvas, text_renderer, shell);
+        }
+        if let Some(drawer) = shell.questions_drawer {
+            self.render_questions_drawer(&mut canvas, text_renderer, drawer);
+        }
+        if let Some(status) = shell.status_bar {
+            canvas.fill_rect(status.x, status.y, status.w, status.h, surface, 255);
+            canvas.draw_hline(status.x, status.y, status.w, border, 255);
+            let status_text = if let Some(notice) = &self.notice {
+                format!("{notice} · {}", self.status_summary())
+            } else if self.session.as_ref().is_some_and(|s| !s.steps.is_empty()) {
+                format!(
+                    "{} · e full/focus · o steps · q ask · f follow · d dim",
+                    self.status_summary()
+                )
+            } else {
+                format!(
+                    "{} · e full/focus · f follow · d dim",
+                    self.status_summary()
+                )
+            };
+            canvas.with_clip(12, status.y, (status.w - 24).max(0), status.h, |c| {
+                text_renderer.draw_text(
+                    c,
+                    12,
+                    status.y + 4,
+                    &status_text,
+                    10.5,
+                    16.0,
+                    muted,
+                    false,
+                );
+            });
         }
 
         PresentOptions {
@@ -1547,776 +1063,6 @@ impl CodeReaderModel {
             cursor_shape: PaneCursorShape::Default,
             ime_cursor_rect: self.ime_cursor_rect(),
             status_summary: Some(self.status_summary()),
-        }
-    }
-
-    fn render_starter(
-        &mut self,
-        canvas: &mut OffscreenCanvas<'_>,
-        text: &mut TextRenderer,
-        body: UiRect,
-    ) {
-        let fg = self.theme.foreground_rgb;
-        let muted = self.theme.muted_rgb;
-        let surface = self.theme.surface_rgb;
-        let bg = self.theme.background_rgb;
-        let accent = self.theme.accent_rgb;
-        let border = self.theme.border_rgb;
-        let dark = self.theme.dark;
-
-        let has_pr = self.selected_pr.is_some();
-        let show_picker = self.pr_picker_open;
-        let hero = compute_starter_hero(body, has_pr, show_picker);
-
-        // Atmospheric aurora radial blooms behind the hero & composer
-        let glow_cx = body.x as f32 + body.w as f32 * 0.5;
-        let glow_cy = hero.composer.y as f32 + 12.0;
-        let primary_alpha = if dark { 42 } else { 24 };
-        let secondary_alpha = if dark { 28 } else { 14 };
-        canvas.fill_radial_glow(
-            glow_cx - (body.w as f32 * 0.08),
-            glow_cy - 34.0,
-            (body.w as f32 * 0.44).clamp(180.0, 520.0),
-            (body.h as f32 * 0.34).clamp(120.0, 320.0),
-            accent,
-            primary_alpha,
-        );
-        canvas.fill_radial_glow(
-            glow_cx + (body.w as f32 * 0.14),
-            glow_cy + 38.0,
-            (body.w as f32 * 0.34).clamp(140.0, 420.0),
-            (body.h as f32 * 0.28).clamp(100.0, 260.0),
-            0x6366f1,
-            secondary_alpha,
-        );
-
-        // Optional subtle back link when returning to Setup during an active session
-        if self.session.is_some() {
-            let back_r = UiRect::new(body.x + 16, body.y + 14, 72, 26);
-            canvas.fill_rounded_rect(back_r.x, back_r.y, back_r.w, back_r.h, 7, surface, 180);
-            canvas.stroke_rounded_rect(
-                back_r.x, back_r.y, back_r.w, back_r.h, 7.0, 1.0, border, 200,
-            );
-            draw_chevron_left(
-                canvas,
-                UiRect::new(back_r.x + 8, back_r.y + 6, 14, 14),
-                muted,
-            );
-            text.draw_text_weight(
-                canvas,
-                back_r.x + 26,
-                back_r.y + 6,
-                "Back",
-                11.5,
-                15.0,
-                fg,
-                false,
-                Weight::MEDIUM,
-            );
-            self.hits.setup_back = Some(back_r);
-        }
-
-        // Luminous centered icon badge
-        let b = hero.hero_badge;
-        canvas.draw_soft_shadow(
-            b.x,
-            b.y,
-            b.w,
-            b.h,
-            11,
-            10,
-            4,
-            accent,
-            if dark { 42 } else { 20 },
-        );
-        canvas.fill_linear_gradient_rounded_rect(
-            b.x,
-            b.y,
-            b.w,
-            b.h,
-            11,
-            false,
-            mix_rgb(surface, accent, 72),
-            255,
-            mix_rgb(surface, bg, 40),
-            255,
-        );
-        canvas.stroke_rounded_rect(
-            b.x,
-            b.y,
-            b.w,
-            b.h,
-            11.0,
-            1.0,
-            mix_rgb(border, accent, 145),
-            255,
-        );
-        canvas.draw_top_specular_edge(b.x, b.y, b.w, 10, 0xffffff, if dark { 75 } else { 150 });
-        draw_sparkle_icon(canvas, b.inset(8), accent);
-
-        // Hero headline & subtle 1-line subtitle
-        let headline = "What would you like to read?";
-        let h_size = if body.w < 460 { 19.0 } else { 23.0 };
-        let hw = text.measure_text_weight(headline, h_size, false, Weight::SEMIBOLD);
-        let hx = hero.hero_title.x + ((hero.hero_title.w - hw) / 2).max(0);
-        canvas.with_clip(
-            hero.hero_title.x,
-            hero.hero_title.y,
-            hero.hero_title.w,
-            hero.hero_title.h,
-            |c| {
-                text.draw_text_weight(
-                    c,
-                    hx,
-                    hero.hero_title.y + 2,
-                    headline,
-                    h_size,
-                    28.0,
-                    fg,
-                    false,
-                    Weight::SEMIBOLD,
-                );
-            },
-        );
-
-        let subtitle = "Your AI CLI opens on the left beside a live code view.";
-        let sw = text.measure_text(subtitle, 12.5, false);
-        if sw <= hero.hero_subtitle.w {
-            let sx = hero.hero_subtitle.x + (hero.hero_subtitle.w - sw) / 2;
-            text.draw_text(
-                canvas,
-                sx,
-                hero.hero_subtitle.y + 2,
-                subtitle,
-                12.5,
-                18.0,
-                mix_rgb(muted, bg, 30),
-                false,
-            );
-        } else {
-            text.draw_text_wrapped(
-                canvas,
-                hero.hero_subtitle.x,
-                hero.hero_subtitle.y,
-                hero.hero_subtitle.w as f32,
-                28.0,
-                subtitle,
-                11.5,
-                15.0,
-                mix_rgb(muted, bg, 30),
-                false,
-                Weight::NORMAL,
-            );
-        }
-
-        // Elevated Hero Composer card
-        let c = hero.composer;
-        let c_radius = 16;
-        let c_top = mix_rgb(surface, fg, if dark { 12 } else { 6 });
-        let c_bot = mix_rgb(bg, surface, if dark { 215 } else { 245 });
-        let has_prompt = !self.starter_instruction.is_empty() || !self.ime_preedit.is_empty();
-        let c_border = if has_prompt {
-            mix_rgb(border, accent, 125)
-        } else {
-            mix_rgb(border, fg, if dark { 22 } else { 10 })
-        };
-        canvas.draw_soft_shadow(
-            c.x,
-            c.y,
-            c.w,
-            c.h,
-            c_radius,
-            18,
-            10,
-            0x000000,
-            if dark { 88 } else { 26 },
-        );
-        canvas.fill_linear_gradient_rounded_rect(
-            c.x, c.y, c.w, c.h, c_radius, false, c_top, 255, c_bot, 255,
-        );
-        canvas.stroke_rounded_rect(c.x, c.y, c.w, c.h, c_radius as f32, 1.0, c_border, 255);
-        canvas.draw_top_specular_edge(
-            c.x,
-            c.y,
-            c.w,
-            c_radius,
-            0xffffff,
-            if dark { 42 } else { 120 },
-        );
-
-        // Optional attached PR chip row inside composer
-        if let (Some(chip_row), Some(num)) = (hero.pr_chip_row, self.selected_pr) {
-            let pr_title = self
-                .pr_list
-                .iter()
-                .find(|p| p.number == num)
-                .map(|p| p.title.as_str())
-                .unwrap_or("Pull Request");
-            let dot_col = ci_badge_color(self.pr_ci_rollup, accent, fg, muted);
-            let label = format!("#{num}  {pr_title}");
-            let max_chip_w = (chip_row.w - 4).max(80);
-            let est_w = (text.measure_text_weight(&label, 11.5, false, Weight::MEDIUM) + 58)
-                .min(max_chip_w);
-            let chip = UiRect::new(chip_row.x, chip_row.y + 2, est_w, 24);
-            let chip_bg = mix_rgb(surface, accent, 38);
-            let chip_border = mix_rgb(border, accent, 120);
-            canvas.fill_rounded_rect(chip.x, chip.y, chip.w, chip.h, 12, chip_bg, 255);
-            canvas.stroke_rounded_rect(chip.x, chip.y, chip.w, chip.h, 12.0, 1.0, chip_border, 255);
-            draw_pr_icon(canvas, UiRect::new(chip.x + 7, chip.y + 5, 14, 14), accent);
-            canvas.fill_circle(
-                chip.x as f32 + 27.0,
-                chip.y as f32 + 12.0,
-                2.8,
-                dot_col,
-                255,
-            );
-            let close_r = UiRect::new(chip.x + chip.w - 22, chip.y + 3, 18, 18);
-            canvas.with_clip(
-                chip.x + 34,
-                chip.y,
-                (close_r.x - (chip.x + 36)).max(0),
-                chip.h,
-                |cv| {
-                    text.draw_text_weight(
-                        cv,
-                        chip.x + 34,
-                        chip.y + 5,
-                        &label,
-                        11.5,
-                        15.0,
-                        fg,
-                        false,
-                        Weight::MEDIUM,
-                    );
-                },
-            );
-            draw_close_x(canvas, close_r, muted);
-            self.hits.pr_chip_detach = Some(close_r);
-        }
-
-        // Spacious prompt input area
-        let pa = hero.prompt_area;
-        let inner_x = pa.x + 18;
-        let inner_y = pa.y + 14;
-        let inner_w = (pa.w - 36).max(40);
-        let inner_h = (pa.h - 24).max(20);
-        self.hits.prompt_box = pa;
-
-        let is_placeholder = !has_prompt;
-        let displayed = if is_placeholder {
-            "Describe a feature, file, or diff to explore...".to_owned()
-        } else {
-            format!("{}{}", self.starter_instruction, self.ime_preedit)
-        };
-        let prompt_col = if is_placeholder {
-            mix_rgb(muted, bg, 50)
-        } else {
-            fg
-        };
-        // Thin glowing caret accent indicator
-        if is_placeholder {
-            canvas.fill_rounded_rect(inner_x, inner_y + 2, 2, 18, 1, accent, 210);
-        }
-        let text_x = if is_placeholder { inner_x + 8 } else { inner_x };
-        let text_w = if is_placeholder {
-            (inner_w - 8).max(20)
-        } else {
-            inner_w
-        };
-        text.draw_text_wrapped(
-            canvas,
-            text_x,
-            inner_y,
-            text_w as f32,
-            inner_h as f32,
-            &displayed,
-            13.5,
-            20.0,
-            prompt_col,
-            false,
-            Weight::NORMAL,
-        );
-        self.last_ime_rect = Some(PanePixelRect {
-            x: text_x.max(0) as u32,
-            y: inner_y.max(0) as u32,
-            width: 2,
-            height: 20,
-        });
-
-        // Subtle inner hairline above integrated bottom toolbar
-        let tb = hero.toolbar;
-        canvas.draw_hline(
-            c.x + 14,
-            tb.y,
-            (c.w - 28).max(0),
-            mix_rgb(border, bg, 80),
-            255,
-        );
-
-        // Right toolbar actions: Copy + luminous gradient Start ->
-        let start_w = 88;
-        let start_r = UiRect::new(tb.x + tb.w - 12 - start_w, tb.y + 9, start_w, 30);
-        canvas.draw_soft_shadow(
-            start_r.x,
-            start_r.y,
-            start_r.w,
-            start_r.h,
-            9,
-            8,
-            2,
-            accent,
-            if dark { 52 } else { 28 },
-        );
-        let start_top = mix_rgb(accent, 0xffffff, if dark { 42 } else { 24 });
-        let start_bot = mix_rgb(accent, 0x3b82f6, if dark { 60 } else { 40 });
-        canvas.fill_linear_gradient_rounded_rect(
-            start_r.x, start_r.y, start_r.w, start_r.h, 9, false, start_top, 255, start_bot, 255,
-        );
-        canvas.draw_top_specular_edge(start_r.x, start_r.y, start_r.w, 9, 0xffffff, 110);
-        let start_fg = if dark { bg } else { 0xffffff };
-        text.draw_text_weight(
-            canvas,
-            start_r.x + 18,
-            start_r.y + 7,
-            "Start",
-            12.0,
-            16.0,
-            start_fg,
-            false,
-            Weight::SEMIBOLD,
-        );
-        draw_arrow_right(
-            canvas,
-            UiRect::new(start_r.x + start_r.w - 26, start_r.y + 7, 16, 16),
-            start_fg,
-        );
-        self.hits.launch_agent = start_r;
-
-        let show_copy_text = tb.w >= 430;
-        let copy_w = if show_copy_text { 68 } else { 30 };
-        let copy_r = UiRect::new(start_r.x - 8 - copy_w, tb.y + 9, copy_w, 30);
-        canvas.fill_rounded_rect(
-            copy_r.x,
-            copy_r.y,
-            copy_r.w,
-            copy_r.h,
-            8,
-            mix_rgb(surface, fg, 8),
-            180,
-        );
-        if show_copy_text {
-            draw_copy_icon(
-                canvas,
-                UiRect::new(copy_r.x + 9, copy_r.y + 7, 16, 16),
-                muted,
-            );
-            text.draw_text_weight(
-                canvas,
-                copy_r.x + 29,
-                copy_r.y + 8,
-                "Copy",
-                11.5,
-                15.0,
-                muted,
-                false,
-                Weight::MEDIUM,
-            );
-        } else {
-            draw_copy_icon(canvas, copy_r.inset(7), muted);
-        }
-        self.hits.copy_prompt = copy_r;
-
-        // Left toolbar: inline Agent capsule + optional PR attachment button
-        let left_limit = copy_r.x - 8;
-        let mut tx = tb.x + 12;
-        let ty = tb.y + 11;
-        let pill_h = 26;
-
-        let agents = self.available_agents.clone();
-        for (id, display) in agents {
-            let label = short_agent_label(&display);
-            let selected = self.starter_provider == id;
-            let dot_w = if selected { 11 } else { 0 };
-            let tw = text.measure_text_weight(
-                label,
-                11.5,
-                false,
-                if selected {
-                    Weight::SEMIBOLD
-                } else {
-                    Weight::MEDIUM
-                },
-            );
-            let pw = tw + dot_w + 18;
-            if tx + pw > left_limit - 54 {
-                break;
-            }
-            let r = UiRect::new(tx, ty, pw, pill_h);
-            if selected {
-                let active_bg = mix_rgb(surface, accent, 38);
-                let active_border = mix_rgb(border, accent, 110);
-                canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 13, active_bg, 255);
-                canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 13.0, 1.0, active_border, 255);
-                canvas.fill_circle(r.x as f32 + 11.0, r.y as f32 + 13.0, 3.0, accent, 255);
-            }
-            text.draw_text_weight(
-                canvas,
-                r.x + 9 + dot_w,
-                r.y + 6,
-                label,
-                11.5,
-                15.0,
-                if selected { fg } else { muted },
-                false,
-                if selected {
-                    Weight::SEMIBOLD
-                } else {
-                    Weight::MEDIUM
-                },
-            );
-            self.hits.agent_pills.push((r, id));
-            tx += pw + 2;
-        }
-
-        // Subtle vertical separator before PR pill
-        if tx + 56 <= left_limit {
-            canvas.draw_vline(tx + 4, ty + 6, 14, border, 180);
-            tx += 12;
-            let pr_active = self.pr_picker_open || self.selected_pr.is_some();
-            let pr_label = if let Some(num) = self.selected_pr {
-                format!("#{num}")
-            } else {
-                "PR".to_owned()
-            };
-            let pr_tw = text.measure_text_weight(&pr_label, 11.5, false, Weight::MEDIUM);
-            let pr_w = pr_tw + 30;
-            if tx + pr_w <= left_limit {
-                let pr_r = UiRect::new(tx, ty, pr_w, pill_h);
-                if pr_active {
-                    canvas.fill_rounded_rect(
-                        pr_r.x,
-                        pr_r.y,
-                        pr_r.w,
-                        pr_r.h,
-                        13,
-                        mix_rgb(surface, accent, 38),
-                        255,
-                    );
-                    canvas.stroke_rounded_rect(
-                        pr_r.x,
-                        pr_r.y,
-                        pr_r.w,
-                        pr_r.h,
-                        13.0,
-                        1.0,
-                        mix_rgb(border, accent, 115),
-                        255,
-                    );
-                } else {
-                    canvas.fill_rounded_rect(
-                        pr_r.x,
-                        pr_r.y,
-                        pr_r.w,
-                        pr_r.h,
-                        13,
-                        mix_rgb(surface, fg, 6),
-                        160,
-                    );
-                }
-                draw_pr_icon(
-                    canvas,
-                    UiRect::new(pr_r.x + 8, pr_r.y + 6, 14, 14),
-                    if pr_active { accent } else { muted },
-                );
-                text.draw_text_weight(
-                    canvas,
-                    pr_r.x + 24,
-                    pr_r.y + 6,
-                    &pr_label,
-                    11.5,
-                    15.0,
-                    if pr_active { accent } else { muted },
-                    false,
-                    Weight::MEDIUM,
-                );
-                self.hits.pr_toggle = pr_r;
-            }
-        }
-
-        // Centered airy floating suggestion pills beneath composer
-        let sr = hero.suggestions_row;
-        let mut chip_widths = Vec::with_capacity(SUGGESTIONS.len());
-        let mut total_w = 0;
-        let gap = 8;
-        for (label, _, _) in SUGGESTIONS {
-            let w = text.measure_text_weight(label, 11.0, false, Weight::MEDIUM) + 28;
-            if total_w + w > sr.w && !chip_widths.is_empty() {
-                break;
-            }
-            chip_widths.push(w);
-            total_w += w + gap;
-        }
-        total_w = (total_w - gap).max(0);
-        let mut sx = sr.x + ((sr.w - total_w) / 2).max(0);
-        for (idx, pw) in chip_widths.into_iter().enumerate() {
-            let (label, _, is_diff) = SUGGESTIONS[idx];
-            let r = UiRect::new(sx, sr.y + 2, pw, 26);
-            let pill_bg = mix_rgb(bg, surface, if dark { 150 } else { 220 });
-            let pill_border = mix_rgb(border, bg, if dark { 95 } else { 50 });
-            canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 13, pill_bg, 220);
-            canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 13.0, 1.0, pill_border, 210);
-            let dot_col = if is_diff {
-                accent
-            } else {
-                mix_rgb(muted, accent, 90)
-            };
-            canvas.fill_circle(r.x as f32 + 11.0, r.y as f32 + 13.0, 2.3, dot_col, 220);
-            text.draw_text_weight(
-                canvas,
-                r.x + 19,
-                r.y + 6,
-                label,
-                11.0,
-                15.0,
-                mix_rgb(muted, fg, 60),
-                false,
-                Weight::MEDIUM,
-            );
-            self.hits.presets.push((r, idx));
-            sx += pw + gap;
-        }
-
-        // Optional floating PR Picker drawer directly below suggestions
-        if let Some(picker) = hero.pr_picker {
-            self.hits.pr_picker = Some(picker);
-            canvas.draw_soft_shadow(
-                picker.x,
-                picker.y,
-                picker.w,
-                picker.h,
-                12,
-                14,
-                8,
-                0x000000,
-                if dark { 92 } else { 28 },
-            );
-            canvas.fill_linear_gradient_rounded_rect(
-                picker.x,
-                picker.y,
-                picker.w,
-                picker.h,
-                12,
-                false,
-                mix_rgb(surface, fg, 8),
-                255,
-                mix_rgb(bg, surface, 220),
-                255,
-            );
-            canvas.stroke_rounded_rect(
-                picker.x,
-                picker.y,
-                picker.w,
-                picker.h,
-                12.0,
-                1.0,
-                mix_rgb(border, accent, 70),
-                255,
-            );
-            canvas.draw_top_specular_edge(
-                picker.x,
-                picker.y,
-                picker.w,
-                12,
-                0xffffff,
-                if dark { 38 } else { 110 },
-            );
-
-            // Picker header
-            draw_pr_icon(
-                canvas,
-                UiRect::new(picker.x + 14, picker.y + 11, 14, 14),
-                accent,
-            );
-            let h_w = text.draw_text_weight(
-                canvas,
-                picker.x + 34,
-                picker.y + 10,
-                "Pull Requests",
-                12.0,
-                16.0,
-                fg,
-                false,
-                Weight::SEMIBOLD,
-            );
-            if !self.can_post_pr_comment {
-                draw_badge_pill(
-                    canvas,
-                    text,
-                    picker.x + 42 + h_w,
-                    picker.y + 8,
-                    19,
-                    "Read-only",
-                    None,
-                    muted,
-                    mix_rgb(surface, bg, 80),
-                    Some(border),
-                    false,
-                );
-            }
-            let close_r = UiRect::new(picker.x + picker.w - 30, picker.y + 7, 22, 22);
-            draw_close_x(canvas, close_r, muted);
-            self.hits.pr_picker_close = Some(close_r);
-            canvas.draw_hline(
-                picker.x + 12,
-                picker.y + 35,
-                picker.w - 24,
-                mix_rgb(border, bg, 80),
-                255,
-            );
-
-            // Picker body
-            let content = UiRect::new(
-                picker.x + 12,
-                picker.y + 44,
-                (picker.w - 24).max(40),
-                (picker.h - 54).max(20),
-            );
-            if let Some(err) = &self.pr_error {
-                let err_tint = if dark { 0x3b1d24 } else { 0xfee2e2 };
-                let err_col = if dark { 0xfca5a5 } else { 0xb91c1c };
-                let err_border = if dark { 0x7f1d1d } else { 0xfca5a5 };
-                canvas.fill_rounded_rect(
-                    content.x,
-                    content.y,
-                    content.w,
-                    content.h.min(78),
-                    8,
-                    err_tint,
-                    210,
-                );
-                canvas.stroke_rounded_rect(
-                    content.x,
-                    content.y,
-                    content.w,
-                    content.h.min(78),
-                    8.0,
-                    1.0,
-                    err_border,
-                    180,
-                );
-                let cleaned = clean_pr_error_text(err);
-                text.draw_text_wrapped(
-                    canvas,
-                    content.x + 12,
-                    content.y + 10,
-                    (content.w - 24).max(20) as f32,
-                    (content.h.min(78) - 20).max(16) as f32,
-                    &cleaned,
-                    11.0,
-                    16.0,
-                    err_col,
-                    false,
-                    Weight::NORMAL,
-                );
-            } else if self.pr_list.is_empty() {
-                text.draw_text(
-                    canvas,
-                    content.x + 4,
-                    content.y + 12,
-                    "No open pull requests found for this workspace.",
-                    12.0,
-                    16.0,
-                    muted,
-                    false,
-                );
-            } else {
-                let mut ry = content.y;
-                for pr in self.pr_list.iter().take(3) {
-                    let row = UiRect::new(content.x, ry, content.w, 30);
-                    let selected = self.selected_pr == Some(pr.number);
-                    if selected {
-                        canvas.fill_rounded_rect(
-                            row.x,
-                            row.y,
-                            row.w,
-                            row.h,
-                            7,
-                            mix_rgb(surface, accent, 42),
-                            255,
-                        );
-                    }
-                    let dot_col = ci_badge_color(pr.ci_status, accent, fg, muted);
-                    canvas.fill_circle(row.x as f32 + 12.0, row.y as f32 + 15.0, 3.3, dot_col, 255);
-                    let num_s = format!("#{}", pr.number);
-                    let nw = text.draw_text_weight(
-                        canvas,
-                        row.x + 24,
-                        row.y + 7,
-                        &num_s,
-                        11.5,
-                        16.0,
-                        if selected { accent } else { muted },
-                        true,
-                        Weight::MEDIUM,
-                    );
-                    let ref_s = format!("{} → {}", pr.head_ref, pr.base_ref);
-                    let ref_w = text.measure_text(&ref_s, 10.5, true);
-                    let show_ref = row.w > nw + ref_w + 180;
-                    let title_right = if show_ref {
-                        text.draw_text(
-                            canvas,
-                            row.x + row.w - ref_w - 10,
-                            row.y + 8,
-                            &ref_s,
-                            10.5,
-                            14.0,
-                            muted,
-                            true,
-                        );
-                        row.x + row.w - ref_w - 20
-                    } else {
-                        row.x + row.w - 10
-                    };
-                    let title_x = row.x + 32 + nw;
-                    canvas.with_clip(
-                        title_x,
-                        row.y,
-                        (title_right - title_x).max(0),
-                        row.h,
-                        |cv| {
-                            text.draw_text_weight(
-                                cv,
-                                title_x,
-                                row.y + 7,
-                                &pr.title,
-                                12.0,
-                                16.0,
-                                fg,
-                                false,
-                                Weight::MEDIUM,
-                            );
-                        },
-                    );
-                    self.hits.pr_rows.push((row, pr.number));
-                    ry += 32;
-                }
-            }
-        }
-
-        // Minimal floating footer hint directly on canvas (no heavy status bar box)
-        let footer_text = self.notice.clone().unwrap_or_else(|| {
-            "Enter to start  ·  Shift+Enter newline  ·  PR to attach a pull request".to_owned()
-        });
-        let fw = text.measure_text(&footer_text, 11.0, false);
-        let fy = body.y + body.h - 28;
-        if fw <= body.w - 32 && fy > hero.suggestions_row.y + 30 && !show_picker {
-            let fx = body.x + (body.w - fw) / 2;
-            let f_col = if self.notice.is_some() {
-                accent
-            } else {
-                mix_rgb(muted, bg, if dark { 95 } else { 50 })
-            };
-            text.draw_text(canvas, fx, fy, &footer_text, 11.0, 15.0, f_col, false);
         }
     }
 
@@ -2353,21 +1099,6 @@ impl CodeReaderModel {
         let mut rx = top_bar.x + top_bar.w - 54;
         let btn_y = top_bar.y + 10;
         let btn_h = 24;
-
-        if top_bar.w >= 580 {
-            let setup_r = UiRect::new(rx - 44, btn_y, 44, btn_h);
-            draw_button(
-                canvas,
-                text,
-                setup_r,
-                "New",
-                11.0,
-                ButtonVariant::Ghost,
-                &self.theme,
-            );
-            self.hits.setup_toggle = setup_r;
-            rx = setup_r.x - 6;
-        }
 
         let open_q = self
             .session
@@ -2511,11 +1242,8 @@ impl CodeReaderModel {
         }
 
         let show_diff_btn = self.diff_text.is_some()
-            || matches!(
-                self.starter_scope,
-                StarterScopeKind::GitDiff | StarterScopeKind::PullRequest
-            )
-            || self.mode == ReaderMode::Diff;
+            || self.mode == ReaderMode::Diff
+            || self.viewer.state.is_some();
         if show_diff_btn && rx > 180 {
             let diff_label = if self.mode == ReaderMode::Diff {
                 "Code"
@@ -2551,6 +1279,7 @@ impl CodeReaderModel {
         }
 
         if let Some(session) = &self.session
+            && !session.steps.is_empty()
             && rx > 160
         {
             let done = session.steps.iter().filter(|s| s.completed).count();
@@ -2845,6 +1574,26 @@ impl CodeReaderModel {
         }
     }
 
+    fn active_explanation(&self) -> Option<&str> {
+        if let Some(text) = self
+            .active_spotlight
+            .as_ref()
+            .and_then(|s| s.explanation.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(text);
+        }
+        let step_id = self.active_step_id.as_deref()?;
+        self.session
+            .as_ref()?
+            .steps
+            .iter()
+            .find(|s| s.id == step_id)
+            .map(|s| s.title.trim())
+            .filter(|t| !t.is_empty())
+    }
+
     fn render_code_companion(
         &mut self,
         canvas: &mut OffscreenCanvas<'_>,
@@ -2868,8 +1617,69 @@ impl CodeReaderModel {
             .map(|s| s.path.clone())
             .unwrap_or_default();
 
+        let mut area = area;
+        if matches!(self.viewer.content, ViewerContent::Text { .. })
+            && area.h > 110
+            && let Some(expl) = self.active_explanation().map(str::to_owned)
+        {
+            let single_line = text.measure_text(&expl, 12.0, false) <= (area.w - 40).max(40);
+            let callout_h = if single_line { 34 } else { 50 };
+            canvas.fill_rect(
+                area.x,
+                area.y,
+                area.w,
+                callout_h,
+                mix_rgb(surface, accent, if dark { 20 } else { 14 }),
+                255,
+            );
+            canvas.fill_rect(area.x, area.y, 3, callout_h, accent, 255);
+            canvas.draw_hline(area.x, area.y + callout_h - 1, area.w, border, 255);
+            if single_line {
+                canvas.with_clip(area.x + 14, area.y, (area.w - 28).max(0), callout_h, |c| {
+                    text.draw_text(c, area.x + 14, area.y + 9, &expl, 12.0, 16.0, fg, false);
+                });
+            } else {
+                text.draw_text_wrapped(
+                    canvas,
+                    area.x + 14,
+                    area.y + 7,
+                    (area.w - 28).max(24) as f32,
+                    (callout_h - 14).max(16) as f32,
+                    &expl,
+                    12.0,
+                    17.0,
+                    fg,
+                    false,
+                    Weight::NORMAL,
+                );
+            }
+            area = UiRect::new(
+                area.x,
+                area.y + callout_h,
+                area.w,
+                (area.h - callout_h).max(CODE_LINE_H),
+            );
+        }
+
         let ViewerContent::Text { lines, .. } = &self.viewer.content else {
-            let card_w = (area.w - 40).clamp(160, 420);
+            let (card_title, card_msg, title_col) = match &self.viewer.content {
+                ViewerContent::Binary { total_bytes } => (
+                    "Binary File",
+                    format!("Binary file ({total_bytes} bytes) — text preview is disabled."),
+                    fg,
+                ),
+                ViewerContent::Error(err) => (
+                    "Read Error",
+                    format!("Unable to read file: {err}"),
+                    if dark { 0xf87171 } else { 0xb91c1c },
+                ),
+                ViewerContent::Empty | ViewerContent::Text { .. } => (
+                    "Code Reader",
+                    "Focused code appears here when an agent highlights a file, or click a file link in a terminal.".to_owned(),
+                    fg,
+                ),
+            };
+            let card_w = (area.w - 40).clamp(160, 440);
             let card_h = 108;
             let card_x = area.x + ((area.w - card_w) / 2).max(16);
             let card_y = area.y + ((area.h - card_h) / 2).max(16);
@@ -2909,10 +1719,10 @@ impl CodeReaderModel {
                 canvas,
                 card_x + 20,
                 card_y + 22,
-                "Waiting for agent",
+                card_title,
                 14.5,
                 20.0,
-                fg,
+                title_col,
                 false,
                 Weight::SEMIBOLD,
             );
@@ -2922,7 +1732,7 @@ impl CodeReaderModel {
                 card_y + 48,
                 (card_w - 40) as f32,
                 40.0,
-                "Focused code appears here automatically when your AI CLI calls focus-code.",
+                &card_msg,
                 12.0,
                 17.0,
                 muted,
@@ -3418,57 +2228,7 @@ impl CodeReaderModel {
         let muted = self.theme.muted_rgb;
         let surface = self.theme.surface_rgb;
         let accent = self.theme.accent_rgb;
-        let border = self.theme.border_rgb;
-
-        let mut dy = area.y;
-        if let Some(num) = self.selected_pr
-            && self.starter_scope == StarterScopeKind::PullRequest
-        {
-            let strip_h = 34;
-            canvas.fill_rect(area.x, dy, area.w, strip_h, surface, 255);
-            canvas.draw_hline(area.x, dy + strip_h - 1, area.w, border, 255);
-            let mut cx = area.x + 12;
-            let rollup_col = ci_badge_color(self.pr_ci_rollup, accent, fg, muted);
-            let header = format!("PR #{num} {}", ci_badge_label(self.pr_ci_rollup));
-            let hw = draw_badge_pill(
-                canvas,
-                text,
-                cx,
-                dy + 6,
-                22,
-                &header,
-                Some(rollup_col),
-                fg,
-                mix_rgb(surface, rollup_col, 32),
-                Some(mix_rgb(border, rollup_col, 110)),
-                true,
-            );
-            cx += hw + 8;
-            for check in self.pr_checks.iter().take(6) {
-                let status_enum =
-                    corvid_code_guide::scm::rollup_ci_status(std::slice::from_ref(check));
-                let dot_col = ci_badge_color(status_enum, accent, fg, muted);
-                let est_w = text.measure_text_weight(&check.name, 11.0, true, Weight::MEDIUM) + 28;
-                if cx + est_w > area.x + area.w - 12 {
-                    break;
-                }
-                let pw = draw_badge_pill(
-                    canvas,
-                    text,
-                    cx,
-                    dy + 6,
-                    22,
-                    &check.name,
-                    Some(dot_col),
-                    fg,
-                    mix_rgb(surface, border, 45),
-                    Some(border),
-                    true,
-                );
-                cx += pw + 6;
-            }
-            dy += strip_h;
-        }
+        let dy = area.y;
 
         let path_label = self
             .viewer
@@ -3683,6 +2443,12 @@ impl CodeReaderModel {
         } else {
             format!("{}{}", self.question_draft, self.ime_preedit)
         };
+        let ime_x_off = if is_empty {
+            0
+        } else {
+            text.measure_text(&q_text, 12.0, false)
+                .min((field.w - 24).max(0))
+        };
         canvas.with_clip(field.x + 10, field.y, (field.w - 20).max(0), field.h, |c| {
             text.draw_text(
                 c,
@@ -3696,7 +2462,7 @@ impl CodeReaderModel {
             );
         });
         self.last_ime_rect = Some(PanePixelRect {
-            x: (field.x + 10).max(0) as u32,
+            x: (field.x + 10 + ime_x_off).max(0) as u32,
             y: (field.y + 7).max(0) as u32,
             width: 2,
             height: 18,
@@ -3712,43 +2478,6 @@ impl CodeReaderModel {
         );
         self.hits.question_input = Some(field);
         self.hits.submit_question = submit;
-    }
-}
-
-pub fn call_scm_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
-    host: &HostClient,
-    host_id: Option<Uuid>,
-    method: &str,
-    req: &Req,
-) -> Result<Resp, String> {
-    match host_id {
-        Some(target) => host
-            .call_service_json_on_host(target, SCM_PR_SERVICE_ID, method, req)
-            .map_err(|e| e.to_string()),
-        None => host
-            .call_service_json(SCM_PR_SERVICE_ID, method, req)
-            .map_err(|e| e.to_string()),
-    }
-}
-
-fn ci_badge_label(status: CiRollupStatus) -> &'static str {
-    match status {
-        CiRollupStatus::Pass => "PASS",
-        CiRollupStatus::Fail => "FAIL",
-        CiRollupStatus::Pending => "PEND",
-        CiRollupStatus::Unknown => "----",
-    }
-}
-
-fn ci_badge_color(status: CiRollupStatus, accent: u32, fg: u32, muted: u32) -> u32 {
-    match status {
-        CiRollupStatus::Pass => 0x4ade80,
-        CiRollupStatus::Fail => 0xf87171,
-        CiRollupStatus::Pending => accent,
-        CiRollupStatus::Unknown => {
-            let _ = fg;
-            muted
-        }
     }
 }
 
@@ -3768,29 +2497,7 @@ pub fn call_guide_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     }
 }
 
-fn is_meaningful_session_title(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    !matches!(
-        lower.as_str(),
-        "claude"
-            | "claude code"
-            | "codex"
-            | "agy"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "shell"
-            | "pane 1"
-            | "code reader"
-    )
-}
-
-fn sanitize_tab_title(raw: &str) -> String {
+fn sanitize_title(raw: &str) -> String {
     raw.chars()
         .filter(|ch| {
             !ch.is_control()
@@ -3837,8 +2544,8 @@ mod tests {
         let ws = Uuid::new_v4();
         let mut model = CodeReaderModel::new(None, ws, test_theme(), 800, 500, 1.0);
         assert!(
-            model.ime_cursor_rect().is_some(),
-            "starter mode exposes IME rect"
+            model.ime_cursor_rect().is_none(),
+            "IME rect stays closed until question drawer opens"
         );
 
         model.open_pointer("a.rs", 1, 5, Some("s1".into()), None);
@@ -3849,6 +2556,8 @@ mod tests {
 
         let spot = CodeSpotlight {
             session_id: Uuid::new_v4(),
+            workspace_id: Some(ws),
+            source_pane_id: None,
             step_id: Some("s3".into()),
             target: CodePointer {
                 relative_path: "c.rs".into(),
@@ -3869,7 +2578,6 @@ mod tests {
         assert_eq!(model.pending_spotlight, Some(spot));
         assert_eq!(model.viewer.state.as_ref().unwrap().path, "a.rs");
 
-        model.mode = ReaderMode::Walkthrough;
         let _ = model.handle_input(
             PaneInput::Key {
                 pressed: true,
@@ -3910,6 +2618,7 @@ mod tests {
         );
         assert!(!model.question_composer_open);
         assert!(!model.questions_drawer_open);
+        assert!(model.ime_cursor_rect().is_none());
     }
 
     #[test]
@@ -3978,217 +2687,123 @@ mod tests {
     }
 
     #[test]
-    fn pr_attachment_suggestion_diff_and_agent_selection_work() {
+    fn hidpi_scale_handles_physical_pointer_scroll_and_ime_rect() {
         let ws = Uuid::new_v4();
-        let mut model = CodeReaderModel::new(None, ws, test_theme(), 900, 680, 1.0);
-        model.pr_list = vec![PullRequestSummary {
-            number: 1085,
-            title: "Add PR picker".into(),
-            author: "octocat".into(),
-            head_ref: "feature/guided-code-reader".into(),
-            base_ref: "main".into(),
-            state: "OPEN".into(),
-            is_draft: false,
-            ci_status: CiRollupStatus::Pass,
-        }];
+        let mut model = CodeReaderModel::new(None, ws, test_theme(), 1800, 1200, 2.0);
+        assert_eq!(model.logical_width(), 900);
+        assert_eq!(model.logical_height(), 600);
 
-        let mut text = TextRenderer::new();
-        let grammars = GrammarPackRegistry::default();
-        let mut buf = vec![0u8; 900 * 680 * 4];
-        model.render(&mut buf, 900 * 4, &mut text, &grammars);
-
-        // Select Codex agent pill
-        let codex = model
-            .hits
-            .agent_pills
-            .iter()
-            .find(|(_, id)| id == "codex")
-            .map(|(r, _)| *r)
-            .expect("codex pill");
-        model.handle_click(codex.x as f32 + 4.0, codex.y as f32 + 4.0, None);
-        assert_eq!(model.starter_provider, "codex");
-
-        // Click "Review git diff" suggestion chip -> sets GitDiff scope
-        let diff_chip = model.hits.presets[1].0;
-        model.handle_click(diff_chip.x as f32 + 4.0, diff_chip.y as f32 + 4.0, None);
-        assert_eq!(model.starter_scope, StarterScopeKind::GitDiff);
-
-        // Click PR pill to open drawer
-        let pr_btn = model.hits.pr_toggle;
-        assert!(matches!(
-            model.handle_click(pr_btn.x as f32 + 4.0, pr_btn.y as f32 + 4.0, None),
-            ReaderAction::LoadPrList
-        ));
-        assert!(model.pr_picker_open);
-
-        // Render drawer & click PR row -> attaches chip & closes drawer
-        model.render(&mut buf, 900 * 4, &mut text, &grammars);
-        let row = model.hits.pr_rows[0].0;
-        model.handle_click(row.x as f32 + 4.0, row.y as f32 + 4.0, None);
-        assert!(!model.pr_picker_open);
-        assert_eq!(model.selected_pr, Some(1085));
-        assert_eq!(model.starter_scope, StarterScopeKind::PullRequest);
-        assert_eq!(model.status_summary(), "Code Reader · Starter (PR #1085)");
-
-        // Render with attached PR chip & click close × -> detaches back to Topic
-        model.render(&mut buf, 900 * 4, &mut text, &grammars);
-        let detach = model.hits.pr_chip_detach.expect("pr chip detach button");
-        model.handle_click(detach.x as f32 + 4.0, detach.y as f32 + 4.0, None);
-        assert_eq!(model.selected_pr, None);
-        assert_eq!(model.starter_scope, StarterScopeKind::Topic);
-        assert_eq!(model.status_summary(), "Code Reader · Starter");
-    }
-
-    #[test]
-    fn pr_picker_builds_pr_scope_and_renders_starter_and_diff_badges() {
-        let ws = Uuid::new_v4();
-        let mut model = CodeReaderModel::new(None, ws, test_theme(), 800, 500, 1.0);
-        assert!(!model.can_post_pr_comment);
-        model.starter_scope = StarterScopeKind::PullRequest;
-        model.pr_list = vec![PullRequestSummary {
-            number: 1085,
-            title: "Add PR picker".into(),
-            author: "octocat".into(),
-            head_ref: "feature/guided-code-reader".into(),
-            base_ref: "main".into(),
-            state: "OPEN".into(),
-            is_draft: false,
-            ci_status: CiRollupStatus::Pass,
-        }];
-        model.selected_pr = Some(1085);
-        model.pr_ci_rollup = CiRollupStatus::Pass;
-        model.pr_checks = vec![PrCheckItem {
-            name: "clippy".into(),
-            status: "COMPLETED".into(),
-            conclusion: "SUCCESS".into(),
-            details_url: None,
-        }];
-
-        let req = model.build_reading_request_payload();
-        assert_eq!(
-            req.scope,
-            ReadingScope::PullRequest {
-                number: 1085,
-                title: Some("Add PR picker".into()),
-            }
-        );
-        assert_eq!(model.status_summary(), "Code Reader · Starter (PR #1085)");
-
-        let mut text = TextRenderer::new();
-        let grammars = GrammarPackRegistry::default();
-        let mut buf = vec![0u8; 800 * 500 * 4];
-        let opts_starter = model.render(&mut buf, 800 * 4, &mut text, &grammars);
-        assert_eq!(
-            opts_starter.status_summary.as_deref(),
-            Some("Code Reader · Starter (PR #1085)")
-        );
-
-        model.mode = ReaderMode::Diff;
+        model.open_pointer("src/main.rs", 25, 28, None, None);
         model.viewer.content = ViewerContent::Text {
-            lines: vec![
-                "@@ -1,2 +1,3 @@".into(),
-                "+let ok = true;".into(),
-                "-let old = false;".into(),
-            ],
-            loaded_bytes: 50,
-            total_bytes: 50,
+            lines: (1..=60).map(|i| format!("let x{i} = {i};")).collect(),
+            loaded_bytes: 600,
+            total_bytes: 600,
             truncated: false,
         };
-        let opts_diff = model.render(&mut buf, 800 * 4, &mut text, &grammars);
-        assert_eq!(
-            opts_diff.status_summary.as_deref(),
-            Some("Code Reader · Diff PR #1085 [PASS]")
-        );
-    }
+        let mut text = TextRenderer::new();
+        let grammars = GrammarPackRegistry::default();
+        let mut buf = vec![0u8; 1800 * 1200 * 4];
+        model.render(&mut buf, 1800 * 4, &mut text, &grammars);
 
-    #[test]
-    fn choose_launch_target_selects_horizontal_for_wide_and_vertical_after_for_narrow() {
-        assert_eq!(
-            CodeReaderModel::choose_launch_target(1280, 800, 1.0),
-            PaneLaunchTarget::SplitHorizontalBefore
-        );
-        assert_eq!(
-            CodeReaderModel::choose_launch_target(2560, 1600, 2.0),
-            PaneLaunchTarget::SplitHorizontalBefore
-        );
-        // Narrow half-screen or portrait monitor -> A안: Code top, AI CLI bottom.
-        assert_eq!(
-            CodeReaderModel::choose_launch_target(720, 900, 1.0),
-            PaneLaunchTarget::SplitVertical
-        );
-        assert_eq!(
-            CodeReaderModel::choose_launch_target(1000, 950, 1.0),
-            PaneLaunchTarget::SplitVertical
-        );
-    }
-
-    #[test]
-    fn compute_tab_auto_title_covers_pr_ai_session_walkthrough_prompt_and_agent_fallbacks() {
-        let ws = Uuid::new_v4();
-        let mut model = CodeReaderModel::new(None, ws, test_theme(), 1280, 800, 1.0);
-        // Before launch in Starter mode -> None.
-        assert_eq!(model.compute_tab_auto_title(), None);
-
-        // Launched with no title, no prompt -> agent display name fallback.
-        model.session_launched = true;
-        assert_eq!(
-            model.compute_tab_auto_title().as_deref(),
-            Some("Read: Claude Code")
-        );
-
-        // Prompt snippet overrides agent name.
-        model.starter_instruction = "Trace resume token validation flow\nSecond line".into();
-        assert_eq!(
-            model.compute_tab_auto_title().as_deref(),
-            Some("Read: Trace resume token validation flow")
-        );
-
-        // Walkthrough title overrides prompt snippet.
-        model.session = Some(ReadingSession {
-            session_id: Uuid::new_v4(),
-            workspace_id: ws,
-            title: "SessionStore Tour".into(),
-            scope: ReadingScope::Topic {
-                query: "session".into(),
+        // Header button hit rect is in logical coords; physical pointer input at 2x scale must hit it.
+        let flip = model.hits.layout_flip;
+        assert!(flip.w > 0 && flip.h > 0);
+        let action = model.handle_input(
+            PaneInput::Pointer {
+                kind: PanePointerKind::Down,
+                button: PanePointerButton::Left,
+                x: (flip.x as f32 + 4.0) * 2.0,
+                y: (flip.y as f32 + 4.0) * 2.0,
+                modifiers: PaneModifiers::default(),
+                click_count: 1,
             },
-            summary: None,
-            steps: Vec::new(),
-            questions: Vec::new(),
-            spotlight: None,
-            updated_unix_ms: 0,
-        });
+            None,
+        );
+        assert!(matches!(action, ReaderAction::FlipSplitAxis));
+
+        // Open question composer and verify IME cursor rect is scaled to physical pixels.
+        let _ = model.handle_input(
+            PaneInput::Key {
+                pressed: true,
+                repeat: false,
+                key: "q".into(),
+                text: Some("q".into()),
+                modifiers: PaneModifiers::default(),
+            },
+            None,
+        );
+        let _ = model.render(&mut buf, 1800 * 4, &mut text, &grammars);
+        let logical_ime = model.last_ime_rect.expect("logical IME rect set");
+        let physical_ime = model.ime_cursor_rect().expect("physical IME rect");
+        assert_eq!(physical_ime.x, logical_ime.x * 2);
+        assert_eq!(physical_ime.y, logical_ime.y * 2);
+
+        // Expand context and verify pixel_delta scroll scales by scale_factor.
+        model.context_before = 40;
+        let _ = model.handle_input(
+            PaneInput::Scroll {
+                delta_x: 0.0,
+                delta_y: -32.0,
+                x: 0.0,
+                y: 0.0,
+                pixel_delta: true,
+                modifiers: PaneModifiers::default(),
+            },
+            None,
+        );
+        assert_eq!(model.folded_scroll, 1);
+    }
+
+    #[test]
+    fn standalone_spotlight_updates_pane_title_and_renders_explanation() {
+        let ws = Uuid::new_v4();
+        let pane_id = Uuid::new_v4();
+        let mut model = CodeReaderModel::new(None, ws, test_theme(), 900, 600, 1.0);
+        model.apply_spotlight(
+            CodeSpotlight {
+                session_id: Uuid::new_v4(),
+                workspace_id: Some(ws),
+                source_pane_id: Some(pane_id),
+                step_id: None,
+                target: CodePointer {
+                    relative_path: "src/engine.rs".into(),
+                    start_line: 10,
+                    end_line: 14,
+                    anchor_text: None,
+                    label: None,
+                    git_ref: None,
+                    drifted: false,
+                    snap_delta: 0,
+                    file_modified: false,
+                },
+                explanation: Some(
+                    "Handles focus updates without requiring a walkthrough session.".into(),
+                ),
+                dim_surrounding: true,
+                updated_unix_ms: 42,
+            },
+            None,
+        );
+        model.viewer.content = ViewerContent::Text {
+            lines: (1..=30).map(|i| format!("fn line_{i}() {{}}")).collect(),
+            loaded_bytes: 400,
+            total_bytes: 400,
+            truncated: false,
+        };
+        assert_eq!(model.pane_title(), "Code Reader · engine.rs");
         assert_eq!(
-            model.compute_tab_auto_title().as_deref(),
-            Some("Read: SessionStore Tour")
+            model.active_explanation(),
+            Some("Handles focus updates without requiring a walkthrough session.")
         );
 
-        // Generic AI CLI title is ignored; meaningful AI session title wins over walkthrough.
-        model.paired_agent_title = Some("claude".into());
+        let mut text = TextRenderer::new();
+        let grammars = GrammarPackRegistry::default();
+        let mut buf = vec![0u8; 900 * 600 * 4];
+        let opts = model.render(&mut buf, 900 * 4, &mut text, &grammars);
         assert_eq!(
-            model.compute_tab_auto_title().as_deref(),
-            Some("Read: SessionStore Tour")
+            opts.status_summary.as_deref(),
+            Some("src/engine.rs:10-14 (30 lines)")
         );
-        model.paired_agent_title = Some("Auth refactor session".into());
-        assert_eq!(
-            model.compute_tab_auto_title().as_deref(),
-            Some("Read: Auth refactor session")
-        );
-
-        // PR mode wins and includes short description truncated safely on char boundary.
-        model.selected_pr = Some(1094);
-        model.pr_list = vec![PullRequestSummary {
-            number: 1094,
-            title: "Guided Code Reader with Hero Composer and layout polish".into(),
-            author: "octocat".into(),
-            head_ref: "feature/guided-code-reader".into(),
-            base_ref: "main".into(),
-            state: "OPEN".into(),
-            is_draft: false,
-            ci_status: CiRollupStatus::Pass,
-        }];
-        let pr_title = model.compute_tab_auto_title().expect("PR title");
-        assert!(pr_title.starts_with("Read: PR #1094 · "));
-        assert!(pr_title.chars().count() <= 42);
     }
 
     #[test]

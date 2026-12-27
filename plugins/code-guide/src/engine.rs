@@ -8,9 +8,9 @@ use crate::protocol::{
     ANCHOR_SNAP_WINDOW_LINES, AddUserQuestionPayload, CodeCallout, CodePointer, CodeSpotlight,
     CreateWalkthroughPayload, FocusCodePayload, MAX_ANNOTATIONS_PER_STEP,
     MAX_MARKDOWN_BYTES_PER_STEP, MAX_QUESTIONS_PER_SESSION, MAX_SESSION_JSON_BYTES, MAX_SESSIONS,
-    MAX_STEPS_PER_SESSION, ReadingRequest, ReadingSession, ResolveUserQuestionPayload,
-    SetReadingRequestPayload, SetStepCompletedPayload, UpsertStepPayload, UserQuestionPin,
-    UserReadingContext, WalkthroughStep,
+    MAX_STEPS_PER_SESSION, ReadingRequest, ReadingScope, ReadingSession,
+    ResolveUserQuestionPayload, SetReadingRequestPayload, SetStepCompletedPayload,
+    UpsertStepPayload, UserQuestionPin, UserReadingContext, WalkthroughStep,
 };
 
 pub trait WorkspaceFileReader {
@@ -118,8 +118,14 @@ pub struct CodeGuideEngine {
     requests: BTreeMap<Uuid, ReadingRequest>,
     contexts: BTreeMap<Uuid, UserReadingContext>,
     sessions: BTreeMap<Uuid, ReadingSession>,
+    quick_sessions: BTreeMap<Uuid, Uuid>,
     session_order: VecDeque<Uuid>,
     file_digests: BTreeMap<(Uuid, Uuid, String), String>,
+}
+
+pub struct FocusCodeOutcome {
+    pub spotlight: CodeSpotlight,
+    pub updated_session: Option<ReadingSession>,
 }
 
 impl CodeGuideEngine {
@@ -179,6 +185,8 @@ impl CodeGuideEngine {
         let now = now_unix_ms();
         let spotlight = verified_steps.first().map(|step| CodeSpotlight {
             session_id,
+            workspace_id: Some(payload.workspace_id),
+            source_pane_id: payload.source_pane_id,
             step_id: Some(step.id.clone()),
             target: step.primary_target.clone(),
             explanation: Some(step.title.clone()),
@@ -189,6 +197,7 @@ impl CodeGuideEngine {
         let session = ReadingSession {
             session_id,
             workspace_id: payload.workspace_id,
+            source_pane_id: payload.source_pane_id,
             title: payload.title,
             scope: payload.scope,
             summary: payload.summary,
@@ -198,15 +207,7 @@ impl CodeGuideEngine {
             updated_unix_ms: now,
         };
         ensure_session_size(&session)?;
-
-        if self.sessions.len() >= MAX_SESSIONS
-            && let Some(oldest) = self.session_order.pop_front()
-        {
-            self.sessions.remove(&oldest);
-            self.file_digests.retain(|(sid, _, _), _| *sid != oldest);
-        }
-        self.sessions.insert(session_id, session.clone());
-        self.session_order.push_back(session_id);
+        self.insert_session(session.clone());
         Ok(session)
     }
 
@@ -244,20 +245,82 @@ impl CodeGuideEngine {
         Ok(next)
     }
 
+    fn insert_session(&mut self, session: ReadingSession) {
+        let session_id = session.session_id;
+        if self.sessions.len() >= MAX_SESSIONS
+            && let Some(oldest) = self.session_order.pop_front()
+        {
+            self.sessions.remove(&oldest);
+            self.quick_sessions.retain(|_, sid| *sid != oldest);
+            self.file_digests.retain(|(sid, _, _), _| *sid != oldest);
+        }
+        self.sessions.insert(session_id, session);
+        self.session_order.push_back(session_id);
+    }
+
     pub fn focus_code(
         &mut self,
         payload: FocusCodePayload,
         reader: &dyn WorkspaceFileReader,
-    ) -> Result<CodeSpotlight, EngineError> {
-        let workspace_id = self
-            .sessions
-            .get(&payload.session_id)
-            .ok_or_else(|| EngineError::NotFound("reading session not found".into()))?
-            .workspace_id;
+    ) -> Result<FocusCodeOutcome, EngineError> {
+        let target_session_id = match payload.session_id {
+            Some(sid) => sid,
+            None => {
+                let workspace_id = payload.workspace_id.ok_or_else(|| {
+                    EngineError::InvalidArgument(
+                        "focus_code requires session_id or workspace_id".into(),
+                    )
+                })?;
+                if let Some(&existing_id) = self.quick_sessions.get(&workspace_id)
+                    && self.sessions.contains_key(&existing_id)
+                {
+                    existing_id
+                } else {
+                    let quick_id = Uuid::new_v4();
+                    let title = payload
+                        .target
+                        .relative_path
+                        .rsplit(['/', '\\'])
+                        .find(|part| !part.is_empty())
+                        .unwrap_or("Code Reader")
+                        .chars()
+                        .take(120)
+                        .collect::<String>();
+                    let quick_session = ReadingSession {
+                        session_id: quick_id,
+                        workspace_id,
+                        source_pane_id: payload.source_pane_id,
+                        title,
+                        scope: ReadingScope::Files {
+                            paths: vec![payload.target.relative_path.clone()],
+                        },
+                        summary: None,
+                        steps: Vec::new(),
+                        spotlight: None,
+                        questions: Vec::new(),
+                        updated_unix_ms: now_unix_ms(),
+                    };
+                    self.insert_session(quick_session);
+                    self.quick_sessions.insert(workspace_id, quick_id);
+                    quick_id
+                }
+            }
+        };
+
+        let (workspace_id, session_source_pane_id) = {
+            let existing = self
+                .sessions
+                .get(&target_session_id)
+                .ok_or_else(|| EngineError::NotFound("reading session not found".into()))?;
+            (existing.workspace_id, existing.source_pane_id)
+        };
         let verified =
-            self.verify_pointer(payload.session_id, workspace_id, payload.target, reader)?;
+            self.verify_pointer(target_session_id, workspace_id, payload.target, reader)?;
+        let source_pane_id = payload.source_pane_id.or(session_source_pane_id);
         let spotlight = CodeSpotlight {
-            session_id: payload.session_id,
+            session_id: target_session_id,
+            workspace_id: Some(workspace_id),
+            source_pane_id,
             step_id: payload.step_id,
             target: verified,
             explanation: payload.explanation,
@@ -266,14 +329,21 @@ impl CodeGuideEngine {
         };
         let session = self
             .sessions
-            .get_mut(&payload.session_id)
+            .get_mut(&target_session_id)
             .expect("session checked above");
         let mut next = session.clone();
+        if source_pane_id.is_some() {
+            next.source_pane_id = source_pane_id;
+        }
         next.spotlight = Some(spotlight.clone());
         next.updated_unix_ms = spotlight.updated_unix_ms;
         ensure_session_size(&next)?;
+        let updated_session = next.steps.is_empty().then(|| next.clone());
         *session = next;
-        Ok(spotlight)
+        Ok(FocusCodeOutcome {
+            spotlight,
+            updated_session,
+        })
     }
 
     pub fn get_session(&self, session_id: Uuid) -> Option<ReadingSession> {
@@ -529,6 +599,7 @@ mod tests {
             .create_walkthrough(
                 CreateWalkthroughPayload {
                     workspace_id: ws,
+                    source_pane_id: None,
                     title: "Auth".into(),
                     scope: ReadingScope::Topic {
                         query: "auth".into(),
@@ -565,10 +636,12 @@ mod tests {
         files
             .0
             .insert("src/auth.rs".into(), b"pub fn handle_auth() {}\n".to_vec());
-        let spot = engine
+        let outcome = engine
             .focus_code(
                 FocusCodePayload {
-                    session_id: session.session_id,
+                    session_id: Some(session.session_id),
+                    workspace_id: None,
+                    source_pane_id: None,
                     step_id: Some("s1".into()),
                     target: CodePointer {
                         relative_path: "src/auth.rs".into(),
@@ -587,7 +660,73 @@ mod tests {
                 &files,
             )
             .unwrap();
-        assert!(spot.target.file_modified);
+        assert!(outcome.spotlight.target.file_modified);
+    }
+
+    #[test]
+    fn standalone_focus_code_creates_and_reuses_implicit_session() {
+        let ws = Uuid::new_v4();
+        let source_pane = Uuid::new_v4();
+        let files = MemoryFiles(BTreeMap::from([(
+            "src/main.rs".into(),
+            b"fn first() {}\nfn target() {}\n".to_vec(),
+        )]));
+        let mut engine = CodeGuideEngine::default();
+        let first = engine
+            .focus_code(
+                FocusCodePayload {
+                    session_id: None,
+                    workspace_id: Some(ws),
+                    source_pane_id: Some(source_pane),
+                    step_id: None,
+                    target: CodePointer {
+                        relative_path: "src/main.rs".into(),
+                        start_line: 1,
+                        end_line: 1,
+                        anchor_text: Some("fn target".into()),
+                        label: None,
+                        git_ref: None,
+                        drifted: false,
+                        snap_delta: 0,
+                        file_modified: false,
+                    },
+                    explanation: Some("Entry function".into()),
+                    dim_surrounding: true,
+                },
+                &files,
+            )
+            .unwrap();
+        assert_eq!(first.spotlight.workspace_id, Some(ws));
+        assert_eq!(first.spotlight.source_pane_id, Some(source_pane));
+        assert_eq!(first.spotlight.target.start_line, 2);
+        assert!(first.updated_session.is_some());
+
+        let second = engine
+            .focus_code(
+                FocusCodePayload {
+                    session_id: None,
+                    workspace_id: Some(ws),
+                    source_pane_id: None,
+                    step_id: None,
+                    target: CodePointer {
+                        relative_path: "src/main.rs".into(),
+                        start_line: 1,
+                        end_line: 1,
+                        anchor_text: None,
+                        label: None,
+                        git_ref: None,
+                        drifted: false,
+                        snap_delta: 0,
+                        file_modified: false,
+                    },
+                    explanation: Some("Top function".into()),
+                    dim_surrounding: false,
+                },
+                &files,
+            )
+            .unwrap();
+        assert_eq!(second.spotlight.session_id, first.spotlight.session_id);
+        assert_eq!(second.spotlight.source_pane_id, Some(source_pane));
     }
 
     #[test]
@@ -633,6 +772,7 @@ mod tests {
                 .create_walkthrough(
                     CreateWalkthroughPayload {
                         workspace_id: ws,
+                        source_pane_id: None,
                         title: "Too big md".into(),
                         scope: ReadingScope::Files {
                             paths: vec!["a.rs".into()],
@@ -649,6 +789,7 @@ mod tests {
                 .create_walkthrough(
                     CreateWalkthroughPayload {
                         workspace_id: ws,
+                        source_pane_id: None,
                         title: "Too many callouts".into(),
                         scope: ReadingScope::Files {
                             paths: vec!["a.rs".into()],
@@ -668,6 +809,7 @@ mod tests {
                 .create_walkthrough(
                     CreateWalkthroughPayload {
                         workspace_id: ws,
+                        source_pane_id: None,
                         title: "Too many steps".into(),
                         scope: ReadingScope::Files {
                             paths: vec!["a.rs".into()],

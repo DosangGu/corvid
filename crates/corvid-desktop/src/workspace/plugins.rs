@@ -3,7 +3,8 @@ use corvid_protocol::ProtocolFault;
 use corvid_protocol::wire::create_view::Target;
 use corvid_protocol::wire::layout_node_state::Body as NodeBody;
 use corvid_protocol::wire::{
-    OpenPluginPane, PaneOpenTarget, PluginPaneCreate, PluginPaneOpened, SplitAxis, UpdatePluginPane,
+    OpenPluginPane, PaneOpenTarget, PluginPaneCreate, PluginPaneOpened, SplitAxis, SplitPane,
+    UpdatePluginPane,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,12 +13,64 @@ pub(super) enum OpenPluginPanePlan {
     Create(Target),
 }
 
+fn find_pane_in_workspace(
+    inventory: &Inventory,
+    workspace_id: &str,
+    pane_id: &str,
+) -> Option<ViewSelection> {
+    let workspace = inventory
+        .workspaces
+        .iter()
+        .find(|ws| ws.workspace_id == workspace_id)?;
+    for tab in &workspace.tabs {
+        if tab
+            .nodes
+            .iter()
+            .any(|node| matches!(&node.body, Some(NodeBody::PaneId(id)) if id == pane_id))
+        {
+            return Some(ViewSelection {
+                workspace_id: workspace.workspace_id.clone(),
+                tab_id: tab.tab_id.clone(),
+                pane_id: pane_id.to_owned(),
+            });
+        }
+    }
+    None
+}
+
+fn find_plugin_pane_in_tab(
+    tab: &corvid_protocol::wire::TabState,
+    plugin_id: &str,
+    view_kind: &str,
+) -> Option<String> {
+    for node in &tab.nodes {
+        if let Some(NodeBody::PaneId(pane_id)) = &node.body
+            && let Some(meta) = &node.plugin_pane
+            && meta.plugin_id == plugin_id
+            && meta.view_kind == view_kind
+        {
+            return Some(pane_id.clone());
+        }
+    }
+    None
+}
+
+fn auto_split_axis_for_viewport(width: f32, height: f32) -> SplitAxis {
+    if width >= 900.0 && width >= height * 1.15 {
+        SplitAxis::Horizontal
+    } else {
+        SplitAxis::Vertical
+    }
+}
+
 pub(super) fn resolve_open_plugin_pane_plan(
     inventory: &Inventory,
     selected: &ViewSelection,
     plugin_id: &str,
     view_kind: &str,
     target: PaneOpenTarget,
+    source_pane_id: Option<&str>,
+    auto_split_axis: SplitAxis,
 ) -> OpenPluginPanePlan {
     match target {
         PaneOpenTarget::NewTab => OpenPluginPanePlan::Create(Target::TabLabel(String::new())),
@@ -33,23 +86,52 @@ pub(super) fn resolve_open_plugin_pane_plan(
                 .iter()
                 .find(|ws| ws.workspace_id == selected.workspace_id)
             {
+                if let Some(source_id) = source_pane_id
+                    && let Some(source_sel) =
+                        find_pane_in_workspace(inventory, &selected.workspace_id, source_id)
+                {
+                    if let Some(tab) = workspace
+                        .tabs
+                        .iter()
+                        .find(|t| t.tab_id == source_sel.tab_id)
+                        && let Some(existing_id) =
+                            find_plugin_pane_in_tab(tab, plugin_id, view_kind)
+                    {
+                        return OpenPluginPanePlan::Reuse(ViewSelection {
+                            workspace_id: workspace.workspace_id.clone(),
+                            tab_id: tab.tab_id.clone(),
+                            pane_id: existing_id,
+                        });
+                    }
+                    return OpenPluginPanePlan::Create(Target::SplitPane(SplitPane {
+                        pane_id: source_sel.pane_id,
+                        axis: auto_split_axis as i32,
+                    }));
+                }
+
+                if let Some(selected_tab) =
+                    workspace.tabs.iter().find(|t| t.tab_id == selected.tab_id)
+                    && let Some(existing_id) =
+                        find_plugin_pane_in_tab(selected_tab, plugin_id, view_kind)
+                {
+                    return OpenPluginPanePlan::Reuse(ViewSelection {
+                        workspace_id: workspace.workspace_id.clone(),
+                        tab_id: selected_tab.tab_id.clone(),
+                        pane_id: existing_id,
+                    });
+                }
+
                 for tab in &workspace.tabs {
-                    for node in &tab.nodes {
-                        if let Some(NodeBody::PaneId(pane_id)) = &node.body
-                            && let Some(meta) = &node.plugin_pane
-                            && meta.plugin_id == plugin_id
-                            && meta.view_kind == view_kind
-                        {
-                            return OpenPluginPanePlan::Reuse(ViewSelection {
-                                workspace_id: workspace.workspace_id.clone(),
-                                tab_id: tab.tab_id.clone(),
-                                pane_id: pane_id.clone(),
-                            });
-                        }
+                    if let Some(existing_id) = find_plugin_pane_in_tab(tab, plugin_id, view_kind) {
+                        return OpenPluginPanePlan::Reuse(ViewSelection {
+                            workspace_id: workspace.workspace_id.clone(),
+                            tab_id: tab.tab_id.clone(),
+                            pane_id: existing_id,
+                        });
                     }
                 }
             }
-            OpenPluginPanePlan::Create(Target::SplitAxis(SplitAxis::Horizontal as i32))
+            OpenPluginPanePlan::Create(Target::SplitAxis(auto_split_axis as i32))
         }
     }
 }
@@ -165,6 +247,10 @@ impl WorkspaceView {
             .map(|c| c.title.clone());
         let resolved_title = req.title.clone().or(default_title);
         let target_mode = PaneOpenTarget::try_from(req.target).unwrap_or(PaneOpenTarget::NewTab);
+        let viewport = window.viewport_size();
+        let auto_split_axis =
+            auto_split_axis_for_viewport(f32::from(viewport.width), f32::from(viewport.height));
+        let source_pane_id = req.source_pane_id.as_deref().filter(|id| !id.is_empty());
 
         match resolve_open_plugin_pane_plan(
             inventory,
@@ -172,6 +258,8 @@ impl WorkspaceView {
             &plugin_id,
             &req.view_kind,
             target_mode,
+            source_pane_id,
+            auto_split_axis,
         ) {
             OpenPluginPanePlan::Reuse(existing) => {
                 if req.title.is_some() || req.state_json.is_some() {
@@ -203,6 +291,8 @@ impl WorkspaceView {
                 }));
             }
             OpenPluginPanePlan::Create(target) => {
+                let restore_selection = (!req.focus).then(|| selected.clone());
+                let window_handle = self.terminal_window;
                 if req.focus {
                     self.clear_overlays(cx);
                     window.activate_window();
@@ -216,24 +306,34 @@ impl WorkspaceView {
                         state_json: req.state_json,
                     },
                 );
-                cx.background_executor()
-                    .spawn(async move {
-                        let outcome = match rx.await {
-                            Ok(Ok(selection)) => Ok(PluginPaneOpened {
-                                pane_id: selection.pane_id,
-                                tab_id: selection.tab_id,
-                                workspace_id: selection.workspace_id,
-                                host_id,
-                            }),
-                            Ok(Err(fault)) => Err(fault),
-                            Err(_) => Err(ProtocolFault::new(
-                                "Offline",
-                                "session ended before creating plugin pane",
-                            )),
-                        };
-                        let _ = reply.send(outcome);
-                    })
-                    .detach();
+                cx.spawn(async move |_, cx| {
+                    let result = rx.await;
+                    let restore_target = if matches!(result, Ok(Ok(_))) {
+                        restore_selection
+                    } else {
+                        None
+                    };
+                    let outcome = match result {
+                        Ok(Ok(selection)) => Ok(PluginPaneOpened {
+                            pane_id: selection.pane_id,
+                            tab_id: selection.tab_id,
+                            workspace_id: selection.workspace_id,
+                            host_id,
+                        }),
+                        Ok(Err(fault)) => Err(fault),
+                        Err(_) => Err(ProtocolFault::new(
+                            "Offline",
+                            "session ended before creating plugin pane",
+                        )),
+                    };
+                    let _ = reply.send(outcome);
+                    if let Some(restore) = restore_target {
+                        let _ = window_handle.update(cx, |view, window, cx| {
+                            view.select(restore, false, window, cx);
+                        });
+                    }
+                })
+                .detach();
             }
         }
     }
@@ -293,6 +393,7 @@ impl WorkspaceView {
                 host_id: host_id.map(|id| id.to_string()),
                 workspace_id: Some(workspace_id.to_string()),
                 focus: true,
+                source_pane_id: Some(selected.pane_id.clone()),
             },
             reply_tx,
             window,
@@ -377,6 +478,8 @@ mod tests {
                 "corvid.code-reader",
                 "code_reader",
                 PaneOpenTarget::NewTab,
+                None,
+                SplitAxis::Horizontal,
             ),
             OpenPluginPanePlan::Create(Target::TabLabel(String::new()))
         );
@@ -387,6 +490,8 @@ mod tests {
                 "corvid.code-reader",
                 "code_reader",
                 PaneOpenTarget::SplitHorizontal,
+                None,
+                SplitAxis::Horizontal,
             ),
             OpenPluginPanePlan::Create(Target::SplitAxis(SplitAxis::Horizontal as i32))
         );
@@ -397,6 +502,8 @@ mod tests {
                 "corvid.code-reader",
                 "code_reader",
                 PaneOpenTarget::SplitVertical,
+                None,
+                SplitAxis::Horizontal,
             ),
             OpenPluginPanePlan::Create(Target::SplitAxis(SplitAxis::Vertical as i32))
         );
@@ -407,6 +514,8 @@ mod tests {
                 "corvid.code-reader",
                 "code_reader",
                 PaneOpenTarget::ReuseOrSplit,
+                None,
+                SplitAxis::Horizontal,
             ),
             OpenPluginPanePlan::Reuse(ViewSelection {
                 workspace_id: "w1".into(),
@@ -421,8 +530,33 @@ mod tests {
                 "corvid.code-reader",
                 "file_viewer",
                 PaneOpenTarget::ReuseOrSplit,
+                None,
+                SplitAxis::Horizontal,
             ),
             OpenPluginPanePlan::Create(Target::SplitAxis(SplitAxis::Horizontal as i32))
+        );
+        assert_eq!(
+            resolve_open_plugin_pane_plan(
+                &inventory,
+                &selected,
+                "corvid.code-reader",
+                "code_reader",
+                PaneOpenTarget::ReuseOrSplit,
+                Some("p1"),
+                SplitAxis::Vertical,
+            ),
+            OpenPluginPanePlan::Create(Target::SplitPane(SplitPane {
+                pane_id: "p1".into(),
+                axis: SplitAxis::Vertical as i32,
+            }))
+        );
+        assert_eq!(
+            auto_split_axis_for_viewport(1280.0, 800.0),
+            SplitAxis::Horizontal
+        );
+        assert_eq!(
+            auto_split_axis_for_viewport(700.0, 900.0),
+            SplitAxis::Vertical
         );
     }
 }

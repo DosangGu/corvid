@@ -116,6 +116,10 @@ pub struct WalkthroughStep {
 pub struct CodeSpotlight {
     pub session_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_pane_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_id: Option<String>,
     pub target: CodePointer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +166,8 @@ pub struct UserQuestionPin {
 pub struct ReadingSession {
     pub session_id: Uuid,
     pub workspace_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_pane_id: Option<Uuid>,
     pub title: String,
     pub scope: ReadingScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,6 +207,8 @@ pub struct SessionQuery {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateWalkthroughPayload {
     pub workspace_id: Uuid,
+    #[serde(default)]
+    pub source_pane_id: Option<Uuid>,
     pub title: String,
     pub scope: ReadingScope,
     #[serde(default)]
@@ -217,7 +225,12 @@ pub struct UpsertStepPayload {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusCodePayload {
-    pub session_id: Uuid,
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
+    #[serde(default)]
+    pub source_pane_id: Option<Uuid>,
     #[serde(default)]
     pub step_id: Option<String>,
     pub target: CodePointer,
