@@ -599,10 +599,13 @@ pub(crate) fn run(options: Options, runtime_override: Option<PathBuf>) -> Result
             println!(
                 "Context: {}",
                 if ctx.bound {
-                    format!(
-                        "bound (host={:?}, workspace={:?}, pane={:?})",
-                        ctx.host_id, ctx.workspace_id, ctx.pane_id
-                    )
+                    let host_label = if ctx.host_id.is_some() {
+                        "remote"
+                    } else {
+                        "local"
+                    };
+                    let pane_label = if ctx.pane_id.is_some() { "set" } else { "none" };
+                    format!("bound (host={host_label}, pane={pane_label})")
                 } else {
                     "unbound (inactive outside Corvid)".to_owned()
                 }
