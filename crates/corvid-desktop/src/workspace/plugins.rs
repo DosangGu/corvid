@@ -356,11 +356,23 @@ impl WorkspaceView {
                 .background_executor()
                 .spawn(async move {
                     match target {
-                        Some((corvid_client::ControlEndpoint::Ssh(alias), label)) => {
+                        Some((
+                            endpoint @ (corvid_client::ControlEndpoint::Ssh(_)
+                            | corvid_client::ControlEndpoint::Wsl(_)),
+                            label,
+                        )) => {
+                            let remote = match endpoint {
+                                corvid_client::ControlEndpoint::Ssh(alias) => {
+                                    corvid_client::RemoteHost::Ssh(alias)
+                                }
+                                corvid_client::ControlEndpoint::Wsl(distro) => {
+                                    corvid_client::RemoteHost::Wsl(distro)
+                                }
+                                corvid_client::ControlEndpoint::Local(_) => unreachable!(),
+                            };
                             compio::runtime::Runtime::new()
                                 .map_err(|e| format!("{e:#}"))?
                                 .block_on(async move {
-                                    let remote = corvid_client::RemoteHost::Ssh(alias);
                                     let (platform, daemon, _) = remote
                                         .probe_plugin_host()
                                         .await

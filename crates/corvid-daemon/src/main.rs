@@ -1,6 +1,6 @@
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod cli {
-    use corvid_daemon::command::plugin_cli;
+    use corvid_daemon::command::{mcp_cli, plugin_cli};
     use std::path::PathBuf;
     use std::process::ExitCode;
 
@@ -68,6 +68,8 @@ mod cli {
         /// Manage plugins on this host (hidden helper for remote Desktop).
         #[command(hide = true)]
         Plugin(plugin_cli::Options),
+        /// Run or configure the Corvid MCP gateway.
+        Mcp(mcp_cli::Options),
     }
 
     pub fn main() -> ExitCode {
@@ -170,6 +172,7 @@ mod cli {
                 compio::runtime::Runtime::new()?.block_on(corvid_client::compio_relay_tui(&runtime))
             }
             Some(Command::Plugin(options)) => plugin_cli::run(options),
+            Some(Command::Mcp(options)) => mcp_cli::run(options, runtime),
         }
     }
 }
