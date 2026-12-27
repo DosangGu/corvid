@@ -147,24 +147,53 @@ def running(command, env, root, log, *, children=False):
     # Detached Windows subprocesses pin their current directory until they exit.
     cwd = root.parent if os.name == "nt" else root
     extra = {"start_new_session": True} if children and os.name != "nt" else {}
+    job = None
+    assigned = False
+    if children and os.name == "nt":
+        from harness import create_windows_process_job
+
+        job = create_windows_process_job()
     process = subprocess.Popen(command, env=env, cwd=cwd, stdout=log, stderr=log, **extra)
+    if job is not None:
+        assigned = job.assign(process)
     try:
         yield process
     finally:
-        if children and os.name != "nt":
-            terminate_process_tree(process.pid, process=process, timeout=10.0)
-        elif process.poll() is None:
-            if children and os.name == "nt":
-                from harness import kill_windows_process_tree
+        try:
+            if children and os.name != "nt":
+                terminate_process_tree(process.pid, process=process, timeout=10.0)
+            elif children and os.name == "nt" and assigned:
+                if process.poll() is not None:
+                    if not job.wait_until_empty(timeout=5.0):
+                        job.terminate_and_wait(timeout=10.0)
+                else:
+                    job.terminate_and_wait(timeout=10.0)
+                    if process.poll() is None:
+                        from harness import kill_windows_process_tree
 
-                kill_windows_process_tree(process.pid, timeout=10)
-            if process.poll() is None:
-                process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=10)
+                        kill_windows_process_tree(process.pid, timeout=10)
+                    if process.poll() is None:
+                        process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=10)
+            elif process.poll() is None:
+                if children and os.name == "nt":
+                    from harness import kill_windows_process_tree
+
+                    kill_windows_process_tree(process.pid, timeout=10)
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)
+        finally:
+            if job is not None:
+                job.close()
 
 
 def expect_shell_output(ui, desktop, window, marker, command, expected, *, probe=False):
@@ -202,7 +231,7 @@ def competing_desktop(ui, cli, desktop, root, env, log):
             [cli, "control", "ping"], env=env, capture_output=True, timeout=5
         ).returncode == 0, daemon)
         other = processes.enter_context(running([desktop, "--state-dir", state], env, root, log,
-                                                children=(os.name != "nt")))
+                                                children=True))
         wait_for("competing Desktop window", lambda: ui.window(other.pid), other)
         yield other
 
@@ -250,7 +279,7 @@ def run_case(case, root, artifacts, paths, ui, verify_paste):
             try:
                 command = [desktop, "--state-dir", state]
                 app = processes.enter_context(running(command, env, root, log,
-                                                      children=(os.name != "nt")))
+                                                      children=True))
                 window = wait_for("Desktop window", lambda: ui.window(app.pid), app)
                 if case == "desktop-paste":
                     verify_paste(ui, app, window, root, cli=cli, env=env)
@@ -296,7 +325,7 @@ def run_direct_case(root, artifacts, paths, ui):
         window = None
         try:
             app = processes.enter_context(running([desktop, "--state-dir", state], env, root, log,
-                                                  children=(os.name != "nt")))
+                                                  children=True))
             window = wait_for("Direct Desktop window", lambda: ui.window(app.pid), app)
             if os.name == "nt":
                 from windows.test_desktop_direct import verify_direct
@@ -348,7 +377,7 @@ def run_deck_case(case, root, artifacts, paths, ui):
                     names = launch_agents(cli, env, root, daemon)
                 command = [desktop, "--state-dir", state]
                 app = processes.enter_context(running(command, env, root, log,
-                                                      children=(os.name != "nt")))
+                                                      children=True))
                 window = wait_for("Desktop window", lambda: ui.window(app.pid), app)
                 if case == "deck-focus":
                     if os.name == "nt":

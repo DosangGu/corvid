@@ -20,8 +20,10 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-    GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, PROCESS_INFORMATION,
-    ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, ResumeThread,
+    STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use crate::{
@@ -219,6 +221,197 @@ fn build_win_env_block(policy: &SandboxPolicy) -> Vec<u16> {
     block
 }
 
+struct JobAttributeList {
+    ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _buf: Vec<usize>,
+    _jobs: Box<[HANDLE; 1]>,
+}
+
+impl JobAttributeList {
+    fn new(job: HANDLE) -> Result<Self> {
+        let mut size: usize = 0;
+        unsafe {
+            InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size);
+        }
+        if size == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("sizing proc thread attribute list");
+        }
+
+        let buf_len = size.div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; buf_len];
+        let ptr = buf.as_mut_ptr().cast::<core::ffi::c_void>();
+        let init_ok = unsafe { InitializeProcThreadAttributeList(ptr, 1, 0, &mut size) };
+        if init_ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("InitializeProcThreadAttributeList failed");
+        }
+
+        let list = Self {
+            ptr,
+            _buf: buf,
+            _jobs: Box::new([job]),
+        };
+        let update_ok = unsafe {
+            UpdateProcThreadAttribute(
+                list.ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                list._jobs.as_ptr().cast(),
+                std::mem::size_of::<[HANDLE; 1]>(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        if update_ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_JOB_LIST) failed");
+        }
+        Ok(list)
+    }
+
+    fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.ptr
+    }
+}
+
+impl Drop for JobAttributeList {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteProcThreadAttributeList(self.ptr);
+        }
+    }
+}
+
+struct WinSpawnArgs<'a> {
+    token: Option<HANDLE>,
+    app_w: &'a [u16],
+    cmdline_w: &'a mut [u16],
+    env_block: &'a [u16],
+    cwd_ptr: *const u16,
+}
+
+unsafe fn create_win_process(
+    args: &mut WinSpawnArgs<'_>,
+    flags: u32,
+    startup_info: *const STARTUPINFOW,
+    pi: &mut PROCESS_INFORMATION,
+) -> std::io::Result<()> {
+    let ok = match args.token {
+        Some(tok) => unsafe {
+            CreateProcessAsUserW(
+                tok,
+                args.app_w.as_ptr(),
+                args.cmdline_w.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                flags,
+                args.env_block.as_ptr().cast(),
+                args.cwd_ptr,
+                startup_info,
+                pi,
+            )
+        },
+        None => unsafe {
+            CreateProcessW(
+                args.app_w.as_ptr(),
+                args.cmdline_w.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                flags,
+                args.env_block.as_ptr().cast(),
+                args.cwd_ptr,
+                startup_info,
+                pi,
+            )
+        },
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn spawn_win_process(
+    token: Option<HANDLE>,
+    policy: &SandboxPolicy,
+    job: &JobHandle,
+) -> Result<WinChild> {
+    let app_w = to_wide_null(policy.executable_path.as_os_str());
+    let mut cmdline_w = build_win_command_line(policy);
+    let env_block = build_win_env_block(policy);
+    let cwd_w = policy
+        .current_dir
+        .as_ref()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| to_wide_null(d.as_os_str()));
+    let cwd_ptr = cwd_w.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+    let mut args = WinSpawnArgs {
+        token,
+        app_w: &app_w,
+        cmdline_w: &mut cmdline_w,
+        env_block: &env_block,
+        cwd_ptr,
+    };
+
+    // Bind the child to the Job Object atomically at creation time so a sudden host exit
+    // cannot orphan a suspended or unassigned plugin holding executable image locks.
+    let api_name = if token.is_some() {
+        "CreateProcessAsUserW"
+    } else {
+        "CreateProcessW"
+    };
+    if let Ok(attr_list) = JobAttributeList::new(job.0) {
+        let mut si = STARTUPINFOEXW::default();
+        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si.lpAttributeList = attr_list.as_ptr();
+        let mut pi = PROCESS_INFORMATION::default();
+        let flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+        let created =
+            unsafe { create_win_process(&mut args, flags, &raw const si.StartupInfo, &mut pi) };
+        if created.is_ok() {
+            unsafe {
+                CloseHandle(pi.hThread);
+            }
+            return Ok(WinChild::Raw(RawProcessHandle {
+                handle: pi.hProcess,
+                pid: pi.dwProcessId,
+            }));
+        }
+    }
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    unsafe { create_win_process(&mut args, flags, &si, &mut pi) }
+        .with_context(|| format!("{api_name} failed"))?;
+
+    let assigned = unsafe { AssignProcessToJobObject(job.0, pi.hProcess) };
+    if assigned == 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        return Err(err).context("AssignProcessToJobObject failed");
+    }
+
+    unsafe {
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+    }
+
+    Ok(WinChild::Raw(RawProcessHandle {
+        handle: pi.hProcess,
+        pid: pi.dwProcessId,
+    }))
+}
+
 fn try_spawn_restricted(policy: &SandboxPolicy, job: &JobHandle) -> Result<WinChild> {
     let mut cur_token: HANDLE = ptr::null_mut();
     let ok = unsafe {
@@ -251,59 +444,9 @@ fn try_spawn_restricted(policy: &SandboxPolicy, job: &JobHandle) -> Result<WinCh
         return Err(std::io::Error::last_os_error()).context("CreateRestrictedToken failed");
     }
 
-    let app_w = to_wide_null(policy.executable_path.as_os_str());
-    let mut cmdline_w = build_win_command_line(policy);
-    let env_block = build_win_env_block(policy);
-    let cwd_w = policy
-        .current_dir
-        .as_ref()
-        .filter(|d| !d.as_os_str().is_empty())
-        .map(|d| to_wide_null(d.as_os_str()));
-
-    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-
-    let ok = unsafe {
-        CreateProcessAsUserW(
-            restricted_token,
-            app_w.as_ptr(),
-            cmdline_w.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-            0,
-            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
-            env_block.as_ptr() as *const _,
-            cwd_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
-            &si,
-            &mut pi,
-        )
-    };
+    let result = spawn_win_process(Some(restricted_token), policy, job);
     unsafe { CloseHandle(restricted_token) };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error()).context("CreateProcessAsUserW failed");
-    }
-
-    let assigned = unsafe { AssignProcessToJobObject(job.0, pi.hProcess) };
-    if assigned == 0 {
-        let err = std::io::Error::last_os_error();
-        unsafe {
-            TerminateProcess(pi.hProcess, 1);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        }
-        return Err(err).context("AssignProcessToJobObject failed");
-    }
-
-    unsafe {
-        ResumeThread(pi.hThread);
-        CloseHandle(pi.hThread);
-    }
-
-    Ok(WinChild::Raw(RawProcessHandle {
-        handle: pi.hProcess,
-        pid: pi.dwProcessId,
-    }))
+    result
 }
 
 pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
@@ -326,6 +469,19 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
             _job_handle: Some(job),
         }),
         Err(err) => {
+            if let Ok(child) = spawn_win_process(None, policy, &job) {
+                return Ok(SandboxedChild {
+                    child,
+                    status: SandboxStatus {
+                        mode: SandboxEnforceMode::Degraded,
+                        backend: "windows-job-only".to_owned(),
+                        detail: Some(format!(
+                            "Job object active; restricted token unavailable ({err})"
+                        )),
+                    },
+                    _job_handle: Some(job),
+                });
+            }
             let mut cmd = Command::new(&policy.executable_path);
             cmd.args(&policy.args);
             cmd.creation_flags(CREATE_NO_WINDOW);
@@ -509,5 +665,40 @@ mod tests {
         let killed_status = running.wait().expect("wait after kill");
         assert!(!killed_status.success());
         assert_eq!(killed_status.code(), Some(1));
+    }
+
+    #[test]
+    fn spawn_win_process_binds_job_atomically_and_terminates_on_job_drop() {
+        let sys_root = std::env::var_os("SYSTEMROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let ping_exe = sys_root.join("System32").join("ping.exe");
+        let policy = SandboxPolicy {
+            plugin_id: "corvid.win-atomic-job".into(),
+            profile: SandboxProfile::Strict,
+            fallback: SandboxFallback::EnforceOrDegrade,
+            executable_path: ping_exe,
+            args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+            current_dir: None,
+            install_dir: PathBuf::from("."),
+            runtime_dir: PathBuf::from("."),
+            plugin_data_dir: PathBuf::from("."),
+            extra_ro_dirs: Vec::new(),
+            env: Vec::new(),
+        };
+        let job = create_kill_on_close_job().expect("job for atomic spawn test");
+        let mut child = spawn_win_process(None, &policy, &job).expect("spawn_win_process(None)");
+        assert!(matches!(child, WinChild::Raw(_)));
+        assert!(child.try_wait().expect("try_wait while running").is_none());
+        let dropped_at = std::time::Instant::now();
+        drop(job);
+        let _status = child.wait().expect("wait after job drop");
+        // Windows terminates processes via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE with exit code 0,
+        // so verify prompt termination instead of relying on a non-zero exit code.
+        let elapsed = dropped_at.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "child was not terminated promptly on job drop (elapsed={elapsed:?})"
+        );
     }
 }

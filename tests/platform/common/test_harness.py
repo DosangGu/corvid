@@ -4,6 +4,7 @@ import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -12,6 +13,7 @@ if str(COMMON_DIR) not in sys.path:
     sys.path.insert(0, str(COMMON_DIR))
 
 import harness
+import scenario
 
 
 def _win_oserror(winerror):
@@ -92,6 +94,7 @@ class FixtureDirectoryTests(unittest.TestCase):
             mock.patch.object(harness.tempfile, "TemporaryDirectory", return_value=fake),
             mock.patch.object(harness.time, "monotonic", side_effect=lambda: next(clock)),
             mock.patch.object(harness.time, "sleep") as sleep_mock,
+            mock.patch.object(harness, "_describe_locking_processes", return_value=[]),
         ):
             with self.assertRaises(PermissionError):
                 with harness.fixture_directory(None, timeout=0.5):
@@ -163,6 +166,120 @@ class StopProcessTreeTests(unittest.TestCase):
         self.assertIsNone(stdout)
         self.assertEqual(stderr, b"")
         self.assertIsNotNone(process.poll())
+
+
+class WindowsProcessJobTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows live Job Object test")
+    def test_windows_job_terminates_child_and_grandchild(self):
+        job = harness.WindowsProcessJob()
+        try:
+            with harness.fixture_directory(prefix="cvjob-") as root:
+                pid_file = root / "grandchild.pid"
+                child = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import pathlib, subprocess, sys, time; "
+                            "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                            f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid)); "
+                            "time.sleep(30)"
+                        ),
+                    ]
+                )
+                self.assertTrue(job.assign(child))
+                deadline = time.monotonic() + 5.0
+                while not pid_file.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(pid_file.is_file(), "grandchild did not write pid file")
+                self.assertTrue(job.terminate_and_wait(timeout=10.0))
+                self.assertEqual(job.active_processes(), 0)
+                child.wait(timeout=5)
+        finally:
+            job.close()
+
+    def test_running_windows_terminates_active_root_via_job(self):
+        process = mock.Mock()
+        process.pid = 1111
+        process.poll.side_effect = [None, 1, 1]
+        job = mock.Mock()
+        job.assign.return_value = True
+        job.terminate_and_wait.return_value = True
+
+        with (
+            mock.patch.object(scenario.os, "name", "nt"),
+            mock.patch.object(harness, "create_windows_process_job", return_value=job),
+            mock.patch.object(scenario.subprocess, "Popen", return_value=process),
+        ):
+            with scenario.running(["desktop.exe"], {}, Path("."), mock.MagicMock(), children=True) as proc:
+                self.assertIs(proc, process)
+
+        job.assign.assert_called_once_with(process)
+        job.terminate_and_wait.assert_called_once_with(timeout=10.0)
+        job.wait_until_empty.assert_not_called()
+        job.close.assert_called_once_with()
+
+    def test_running_windows_escalates_when_exited_root_has_surviving_descendant(self):
+        process = mock.Mock()
+        process.pid = 2222
+        process.poll.return_value = 0
+        job = mock.Mock()
+        job.assign.return_value = True
+        job.wait_until_empty.return_value = False
+        job.terminate_and_wait.return_value = True
+
+        with (
+            mock.patch.object(scenario.os, "name", "nt"),
+            mock.patch.object(harness, "create_windows_process_job", return_value=job),
+            mock.patch.object(scenario.subprocess, "Popen", return_value=process),
+        ):
+            with scenario.running(["desktop.exe"], {}, Path("."), mock.MagicMock(), children=True):
+                pass
+
+        job.wait_until_empty.assert_called_once_with(timeout=5.0)
+        job.terminate_and_wait.assert_called_once_with(timeout=10.0)
+        job.close.assert_called_once_with()
+
+    def test_running_windows_skips_terminate_when_exited_root_drains_cleanly(self):
+        process = mock.Mock()
+        process.pid = 3333
+        process.poll.return_value = 0
+        job = mock.Mock()
+        job.assign.return_value = True
+        job.wait_until_empty.return_value = True
+
+        with (
+            mock.patch.object(scenario.os, "name", "nt"),
+            mock.patch.object(harness, "create_windows_process_job", return_value=job),
+            mock.patch.object(scenario.subprocess, "Popen", return_value=process),
+        ):
+            with scenario.running(["desktop.exe"], {}, Path("."), mock.MagicMock(), children=True):
+                pass
+
+        job.wait_until_empty.assert_called_once_with(timeout=5.0)
+        job.terminate_and_wait.assert_not_called()
+        job.close.assert_called_once_with()
+
+    def test_running_windows_falls_back_to_taskkill_when_job_assign_fails(self):
+        process = mock.Mock()
+        process.pid = 4444
+        process.poll.side_effect = [None, None, 1]
+        job = mock.Mock()
+        job.assign.return_value = False
+
+        with (
+            mock.patch.object(scenario.os, "name", "nt"),
+            mock.patch.object(harness, "create_windows_process_job", return_value=job),
+            mock.patch.object(harness, "kill_windows_process_tree") as taskkill_mock,
+            mock.patch.object(scenario.subprocess, "Popen", return_value=process),
+        ):
+            with scenario.running(["desktop.exe"], {}, Path("."), mock.MagicMock(), children=True):
+                pass
+
+        job.assign.assert_called_once_with(process)
+        taskkill_mock.assert_called_once_with(4444, timeout=10)
+        process.terminate.assert_called_once_with()
+        job.close.assert_called_once_with()
 
 
 if __name__ == "__main__":

@@ -514,7 +514,7 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
     assert saved_placement["schema_version"] == 1
     assert saved_placement["mode"] == "windowed"
 
-    app2 = processes.enter_context(running([desktop_bin, "--state-dir", state], env, root, log))
+    app2 = processes.enter_context(running([desktop_bin, "--state-dir", state], env, root, log, children=True))
     window2 = wait_for("restored Desktop window", lambda: ui.window(app2.pid), app2)
     restored_rect = ui.window_rect(window2)
     for axis, (actual, expected) in zip(("x", "y", "width", "height"), zip(restored_rect, saved_rect)):
@@ -547,7 +547,7 @@ def verify_lifecycle(ui, desktop, window, root, *, cli, desktop_bin, env, state,
         ) from exc
     wait_for_saved_windows(2)
 
-    app3 = processes.enter_context(running([desktop_bin, "--state-dir", state], env, root, log))
+    app3 = processes.enter_context(running([desktop_bin, "--state-dir", state], env, root, log, children=True))
     wait_for("two restored Desktop windows", lambda: len(ui.windows(app3.pid)) == 2, app3)
     wins3 = ui.windows(app3.pid)
     probe0 = root / "probe-w0"
