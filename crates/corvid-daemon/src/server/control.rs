@@ -325,6 +325,17 @@ impl Control<'_> {
                     validate_optional_host_id(call.host_id.as_deref(), &self.session.host_id)
                 {
                     Body::Error(fault.into_wire())
+                } else if call.service_id == "corvid.mcp.v1" {
+                    match handle_builtin_mcp_service(
+                        self.metadata,
+                        self.workspaces.plugins(),
+                        "",
+                        &call.method,
+                        &call.payload_json,
+                    ) {
+                        Ok(resp) => Body::ServiceResponse(resp),
+                        Err(fault) => Body::Error(fault.into_wire()),
+                    }
                 } else {
                     let caller = self
                         .session
@@ -760,6 +771,140 @@ fn bootstrap_error(request_id: Option<String>, error: ProtocolFault) -> Envelope
     }
 }
 
+fn is_known_agent_name(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "agy" | "antigravity" | "claude" | "claude-code" | "codex"
+    )
+}
+
+fn is_live_agent_pane(display: &crate::sync::metadata::DisplayLayout, pane_id: uuid::Uuid) -> bool {
+    if display.exit_statuses.contains_key(&pane_id) {
+        return false;
+    }
+    if let Some(status) = display.program_statuses.get(&pane_id)
+        && is_known_agent_name(&status.app)
+    {
+        return true;
+    }
+    display
+        .program_resumes
+        .get(&pane_id)
+        .is_some_and(|resume| is_known_agent_name(&resume.program))
+}
+
+fn handle_builtin_mcp_service(
+    metadata: &MetadataView,
+    plugins: &crate::plugins::PluginBridge,
+    call_id: &str,
+    method: &str,
+    payload_json: &[u8],
+) -> std::result::Result<corvid_protocol::wire::ServiceResponse, ProtocolFault> {
+    match method {
+        "list_providers" => {
+            let providers = plugins.mcp_providers();
+            let bytes = serde_json::to_vec(&serde_json::json!({ "providers": providers }))
+                .map_err(|e| ProtocolFault::new("Internal", &e.to_string()))?;
+            Ok(corvid_protocol::wire::ServiceResponse {
+                call_id: call_id.to_owned(),
+                ok: true,
+                payload_json: bytes,
+                error_code: None,
+                error_message: None,
+            })
+        }
+        "resolve_active_agent" => {
+            let display = metadata.display();
+            resolve_active_agent_from_display(&display, call_id, payload_json)
+        }
+        other => Err(ProtocolFault::new(
+            "MethodNotFound",
+            &format!("unknown method '{other}' on corvid.mcp.v1"),
+        )),
+    }
+}
+
+fn resolve_active_agent_from_display(
+    display: &crate::sync::metadata::DisplayLayout,
+    call_id: &str,
+    payload_json: &[u8],
+) -> std::result::Result<corvid_protocol::wire::ServiceResponse, ProtocolFault> {
+    #[derive(serde::Deserialize, Default)]
+    struct ResolveReq {
+        #[serde(default)]
+        cwd: Option<String>,
+    }
+    let req: ResolveReq = if payload_json.is_empty() {
+        ResolveReq::default()
+    } else {
+        serde_json::from_slice(payload_json)
+            .map_err(|e| ProtocolFault::new("InvalidArgument", &e.to_string()))?
+    };
+    let mut candidates: Vec<(uuid::Uuid, uuid::Uuid, Option<String>, Option<String>)> = Vec::new();
+    for ws in &display.layout.workspaces {
+        let ws_dir = ws
+            .directory
+            .as_deref()
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .map(str::to_owned);
+        for tab in &ws.tabs {
+            for loc in display.layout.panes(ws.id, tab.id) {
+                let pane_id = loc.pane;
+                if is_live_agent_pane(display, pane_id) {
+                    let pane_dir = display
+                        .reported_directories
+                        .get(&pane_id)
+                        .map(|d| d.path.clone());
+                    candidates.push((ws.id, pane_id, pane_dir, ws_dir.clone()));
+                }
+            }
+        }
+    }
+
+    let chosen = if let Some(cwd_str) = req.cwd.as_deref().filter(|s| !s.is_empty()) {
+        let cwd_path = std::path::Path::new(cwd_str);
+        let mut best: Option<(usize, uuid::Uuid, uuid::Uuid)> = None;
+        for (ws_id, pane_id, pane_dir, ws_dir) in &candidates {
+            for dir in [pane_dir.as_deref(), ws_dir.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                let p = std::path::Path::new(dir);
+                if cwd_path.starts_with(p) || p.starts_with(cwd_path) {
+                    let score = dir.len();
+                    if best.is_none_or(|(b_score, _, _)| score > b_score) {
+                        best = Some((score, *ws_id, *pane_id));
+                    }
+                }
+            }
+        }
+        best.map(|(_, ws_id, pane_id)| (ws_id, pane_id))
+            .or_else(|| (candidates.len() == 1).then(|| (candidates[0].0, candidates[0].1)))
+    } else if candidates.len() == 1 {
+        Some((candidates[0].0, candidates[0].1))
+    } else {
+        None
+    };
+
+    let (workspace_id, pane_id) = match chosen {
+        Some((ws, pane)) => (Some(ws), Some(pane)),
+        None => (None, None),
+    };
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "workspace_id": workspace_id,
+        "pane_id": pane_id,
+    }))
+    .map_err(|e| ProtocolFault::new("Internal", &e.to_string()))?;
+    Ok(corvid_protocol::wire::ServiceResponse {
+        call_id: call_id.to_owned(),
+        ok: true,
+        payload_json: bytes,
+        error_code: None,
+        error_message: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,5 +1326,138 @@ mod tests {
         drop(workspaces);
         drop(view);
         let _ = store_task.finish().await;
+    }
+
+    #[test]
+    fn builtin_mcp_resolve_active_agent_filters_and_disambiguates_by_cwd() {
+        use corvid_core::layout::{Layout, Node, PaneContent, Tab, Workspace};
+        use corvid_protocol::wire::{ProgramStatus, ReportedDirectory};
+
+        let ws1 = uuid::Uuid::new_v4();
+        let pane_shell = uuid::Uuid::new_v4();
+        let pane_agy_1 = uuid::Uuid::new_v4();
+        let ws2 = uuid::Uuid::new_v4();
+        let pane_agy_2 = uuid::Uuid::new_v4();
+
+        let layout = Layout {
+            workspaces: vec![
+                Workspace {
+                    id: ws1,
+                    label: "One".into(),
+                    directory: Some(b"/work/repo-a".to_vec()),
+                    tabs: vec![Tab {
+                        id: uuid::Uuid::new_v4(),
+                        label: "t1".into(),
+                        manual_name: None,
+                        auto_name: None,
+                        auto_name_owner: None,
+                        root: Node::Split {
+                            axis: corvid_core::layout::Axis::Horizontal,
+                            children: vec![
+                                Node::Pane {
+                                    id: pane_shell,
+                                    last_cwd: None,
+                                    content: PaneContent::Terminal,
+                                },
+                                Node::Pane {
+                                    id: pane_agy_1,
+                                    last_cwd: None,
+                                    content: PaneContent::Terminal,
+                                },
+                            ],
+                        },
+                    }],
+                },
+                Workspace {
+                    id: ws2,
+                    label: "Two".into(),
+                    directory: Some(b"/work/repo-b".to_vec()),
+                    tabs: vec![Tab {
+                        id: uuid::Uuid::new_v4(),
+                        label: "t2".into(),
+                        manual_name: None,
+                        auto_name: None,
+                        auto_name_owner: None,
+                        root: Node::Pane {
+                            id: pane_agy_2,
+                            last_cwd: None,
+                            content: PaneContent::Terminal,
+                        },
+                    }],
+                },
+            ],
+        };
+
+        let updates = crate::sync::metadata::MetadataUpdates::in_memory(layout);
+        updates.publish_program_status(
+            pane_shell,
+            Some(ProgramStatus {
+                phase: 2,
+                wait_kind: 0,
+                progress: None,
+                app: "zsh".into(),
+                title: String::new(),
+                message: String::new(),
+                osc_7501: false,
+                session_id: None,
+            }),
+        );
+        updates.publish_program_status(
+            pane_agy_1,
+            Some(ProgramStatus {
+                phase: 2,
+                wait_kind: 0,
+                progress: None,
+                app: "agy".into(),
+                title: String::new(),
+                message: String::new(),
+                osc_7501: true,
+                session_id: None,
+            }),
+        );
+        updates.publish_reported_directory(
+            pane_agy_1,
+            Some(ReportedDirectory {
+                host: None,
+                path: "/work/repo-a/crates".into(),
+            }),
+        );
+
+        // Single live agent pane matches even without cwd.
+        let resp = resolve_active_agent_from_display(&updates.display(), "c1", b"{}")
+            .expect("resolve_active_agent succeeds");
+        let parsed: serde_json::Value = serde_json::from_slice(&resp.payload_json).unwrap();
+        assert_eq!(parsed["workspace_id"], ws1.to_string());
+        assert_eq!(parsed["pane_id"], pane_agy_1.to_string());
+
+        // Second live agent pane makes no-cwd ambiguous -> null.
+        updates.publish_program_status(
+            pane_agy_2,
+            Some(ProgramStatus {
+                phase: 2,
+                wait_kind: 0,
+                progress: None,
+                app: "claude".into(),
+                title: String::new(),
+                message: String::new(),
+                osc_7501: true,
+                session_id: None,
+            }),
+        );
+        let ambig = resolve_active_agent_from_display(&updates.display(), "c2", b"{}")
+            .expect("ambiguous query succeeds");
+        let ambig_val: serde_json::Value = serde_json::from_slice(&ambig.payload_json).unwrap();
+        assert!(ambig_val["workspace_id"].is_null());
+
+        // Passing cwd disambiguates cleanly to repo-b.
+        let by_cwd = resolve_active_agent_from_display(
+            &updates.display(),
+            "c3",
+            br#"{"cwd":"/work/repo-b/src"}"#,
+        )
+        .expect("cwd query succeeds");
+        let cwd_val: serde_json::Value = serde_json::from_slice(&by_cwd.payload_json).unwrap();
+        assert_eq!(cwd_val["workspace_id"], ws2.to_string());
+        assert_eq!(cwd_val["pane_id"], pane_agy_2.to_string());
     }
 }

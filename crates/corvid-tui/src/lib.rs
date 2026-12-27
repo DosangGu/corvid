@@ -5,7 +5,7 @@ mod platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use cli::{
-    hub as hub_cli, plugin as plugin_cli, snapshots as snapshots_cli, update,
+    hub as hub_cli, mcp as mcp_cli, plugin as plugin_cli, snapshots as snapshots_cli, update,
     workspace as workspace_cli,
 };
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -106,6 +106,9 @@ enum Command {
     Update(update::Options),
     /// Query or subscribe to the local Corvid Hub (JSON/NDJSON plugin bridge).
     Hub(hub_cli::Options),
+    /// Run the unified Corvid MCP gateway or manage AI CLI integrations.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    Mcp(mcp_cli::Options),
     /// List, install, enable, disable, or remove Corvid plugins.
     Plugin(plugin_cli::Options),
     /// Inspect or configure opt-in cold scrollback snapshot persistence.
@@ -295,6 +298,8 @@ pub fn run() -> ExitCode {
         }
         Some(Command::Update(options)) => update::run(options),
         Some(Command::Hub(options)) => hub_cli::run(options),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        Some(Command::Mcp(options)) => mcp_cli::run(options, daemon_runtime),
         Some(Command::Plugin(options)) => plugin_cli::run(options),
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Some(Command::Snapshots(options)) => snapshots_cli::run(options, daemon_runtime),

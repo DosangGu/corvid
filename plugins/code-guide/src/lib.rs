@@ -229,6 +229,44 @@ mod tests {
         assert!(caps.read_only);
         assert!(!caps.can_post_pr_comment);
 
+        let mcp_tools: serde_json::Value = consumer
+            .call_service_json(
+                CODE_GUIDE_SERVICE_ID,
+                "mcp.list_tools",
+                &serde_json::json!({}),
+            )
+            .unwrap();
+        assert!(
+            mcp_tools["tools"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|item| item["name"] == "focus_code"))
+        );
+        let pane_id = Uuid::new_v4();
+        let mcp_spot: crate::protocol::CodeSpotlight = consumer
+            .call_service_json(
+                CODE_GUIDE_SERVICE_ID,
+                "mcp.call_tool",
+                &serde_json::json!({
+                    "name": "focus_code",
+                    "arguments": {
+                        "target": {
+                            "relative_path": "src/lib.rs",
+                            "start_line": 2,
+                            "end_line": 2,
+                        },
+                        "explanation": "Via MCP provider"
+                    },
+                    "context": {
+                        "workspace_id": ws_id,
+                        "pane_id": pane_id,
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(mcp_spot.workspace_id, Some(ws_id));
+        assert_eq!(mcp_spot.source_pane_id, Some(pane_id));
+        assert_eq!(mcp_spot.explanation.as_deref(), Some("Via MCP provider"));
+
         drop(consumer);
         drop(cons_events);
         handle.retire_all();

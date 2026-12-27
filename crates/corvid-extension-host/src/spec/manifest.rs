@@ -86,6 +86,8 @@ pub struct PluginContributions {
     pub commands: Vec<CommandContribution>,
     #[serde(default)]
     pub panes: Vec<PaneContribution>,
+    #[serde(default)]
+    pub mcp_services: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,6 +432,23 @@ impl PluginManifest {
                 ensure!(valid_item_id(icon), "invalid pane contribution icon id");
             }
         }
+
+        ensure!(
+            self.contributions.mcp_services.len() <= MAX_SERVICES_PER_PLUGIN,
+            "too many mcp_services contributions"
+        );
+        for service in &self.contributions.mcp_services {
+            ensure!(
+                valid_service_id(service),
+                "invalid mcp_services id '{}'",
+                service
+            );
+            ensure!(
+                self.provides.contains(service),
+                "mcp_services contribution '{}' must also be declared in provides",
+                service
+            );
+        }
         Ok(())
     }
 }
@@ -585,12 +604,26 @@ pub(crate) mod tests {
             "contributions": {
                 "commands": [
                     { "id": "launch-claude", "title": "Launch Claude Code", "action": "launch-claude" }
-                ]
+                ],
+                "mcp_services": ["ai.agents.v1"]
             }
         }"#;
         let parsed = write("valid-provider.json", valid_provider).unwrap();
         assert!(parsed.provides.contains("ai.agents.v1"));
+        assert!(parsed.contributions.mcp_services.contains("ai.agents.v1"));
         assert_eq!(parsed.contributions.commands[0].id, "launch-claude");
+
+        // mcp_services entry not declared in provides must fail.
+        assert!(
+            write(
+                "undeclared-mcp-service.json",
+                &valid_provider.replace(
+                    r#""mcp_services": ["ai.agents.v1"]"#,
+                    r#""mcp_services": ["other.service.v1"]"#,
+                ),
+            )
+            .is_err()
+        );
 
         // Missing service.provide permission.
         assert!(

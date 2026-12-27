@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::chrome::toast::{ToastKind, ToastSource};
 use corvid_protocol::ProtocolFault;
 use corvid_protocol::wire::create_view::Target;
 use corvid_protocol::wire::layout_node_state::Body as NodeBody;
@@ -338,6 +339,87 @@ impl WorkspaceView {
         }
     }
 
+    pub(in crate::workspace) fn run_mcp_setup(
+        &mut self,
+        agent: &'static str,
+        title: &'static str,
+        connect: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlay(window, cx);
+        let subcmd = if connect { "install" } else { "uninstall" };
+        let target = self.current_daemon_endpoint();
+        let view = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let outcome: Result<String, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    match target {
+                        Some((corvid_client::ControlEndpoint::Ssh(alias), label)) => {
+                            compio::runtime::Runtime::new()
+                                .map_err(|e| format!("{e:#}"))?
+                                .block_on(async move {
+                                    let remote = corvid_client::RemoteHost::Ssh(alias);
+                                    let (platform, daemon, _) = remote
+                                        .probe_plugin_host()
+                                        .await
+                                        .map_err(|e| format!("{e:#}"))?;
+                                    let out = remote
+                                        .run_mcp_command(platform, daemon, &[subcmd, agent])
+                                        .await
+                                        .map_err(|e| format!("{e:#}"))?;
+                                    let msg = String::from_utf8_lossy(&out).trim().to_owned();
+                                    Ok(if msg.is_empty() {
+                                        format!("{title} ({label})")
+                                    } else {
+                                        msg
+                                    })
+                                })
+                        }
+                        _ => {
+                            let current = std::env::current_exe().ok();
+                            let exe = resolve_local_corvid_executable(current.as_deref());
+                            let output = std::process::Command::new(&exe)
+                                .args(["mcp", subcmd, agent])
+                                .output()
+                                .map_err(|e| format!("failed to launch {}: {e}", exe.display()))?;
+                            if !output.status.success() {
+                                let err_msg = String::from_utf8_lossy(&output.stderr);
+                                let out_msg = String::from_utf8_lossy(&output.stdout);
+                                let detail = if !err_msg.trim().is_empty() {
+                                    err_msg.trim()
+                                } else {
+                                    out_msg.trim()
+                                };
+                                return Err(if detail.is_empty() {
+                                    format!("{title} failed")
+                                } else {
+                                    detail.to_owned()
+                                });
+                            }
+                            let msg = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                            Ok(if msg.is_empty() {
+                                title.to_owned()
+                            } else {
+                                msg
+                            })
+                        }
+                    }
+                })
+                .await;
+            let _ = view.update(cx, |this, cx| match outcome {
+                Ok(msg) => {
+                    this.show_toast(msg, ToastKind::Info, ToastSource::LocalError, cx);
+                }
+                Err(err) => {
+                    this.set_error(err, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn open_file_in_viewer(
         &mut self,
         req: crate::terminal::view::FileLinkOpenRequest,
@@ -421,6 +503,21 @@ fn file_viewer_tab_title(path: &str) -> Option<String> {
         out.push(ch);
     }
     corvid_protocol::valid_plugin_pane_title(&out).then_some(out)
+}
+
+fn resolve_local_corvid_executable(current_exe: Option<&std::path::Path>) -> std::path::PathBuf {
+    if let Some(dir) = current_exe.and_then(|p| p.parent()) {
+        let name = if cfg!(windows) {
+            "corvid.exe"
+        } else {
+            "corvid"
+        };
+        let sibling = dir.join(name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    std::path::PathBuf::from("corvid")
 }
 
 #[cfg(test)]
@@ -558,5 +655,27 @@ mod tests {
             auto_split_axis_for_viewport(700.0, 900.0),
             SplitAxis::Vertical
         );
+    }
+
+    #[test]
+    fn resolve_local_corvid_executable_prefers_sibling_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = dir.path().join(if cfg!(windows) {
+            "corvid-desktop.exe"
+        } else {
+            "corvid-desktop"
+        });
+        let cli = dir.path().join(if cfg!(windows) {
+            "corvid.exe"
+        } else {
+            "corvid"
+        });
+        std::fs::write(&desktop, []).unwrap();
+        assert_eq!(
+            resolve_local_corvid_executable(Some(&desktop)),
+            std::path::PathBuf::from("corvid")
+        );
+        std::fs::write(&cli, []).unwrap();
+        assert_eq!(resolve_local_corvid_executable(Some(&desktop)), cli);
     }
 }

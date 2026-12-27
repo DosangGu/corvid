@@ -33,6 +33,12 @@ pub(crate) struct PluginCommand {
     pub(crate) can_launch: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct McpProviderEntry {
+    pub(crate) plugin_id: String,
+    pub(crate) service_id: String,
+}
+
 struct PendingWaiter {
     id: u64,
     tx: std::sync::mpsc::Sender<PluginPaneLaunchState>,
@@ -198,6 +204,26 @@ impl PluginBridge {
             queue.retain(|waiter| waiter.id != waiter_id);
         }
         result.map(Some)
+    }
+
+    pub(crate) fn mcp_providers(&self) -> Vec<McpProviderEntry> {
+        let Some(inner) = self.inner.lock().unwrap().clone() else {
+            return Vec::new();
+        };
+        let registry = inner.ext_handle.registry_clone();
+        let mut out = Vec::new();
+        for plugin in registry.plugins() {
+            if !registry.is_enabled(&plugin.manifest.id) {
+                continue;
+            }
+            for service_id in &plugin.manifest.contributions.mcp_services {
+                out.push(McpProviderEntry {
+                    plugin_id: plugin.manifest.id.clone(),
+                    service_id: service_id.clone(),
+                });
+            }
+        }
+        out
     }
 
     pub(crate) async fn call_service(

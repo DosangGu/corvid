@@ -41,6 +41,36 @@ impl WorkspaceView {
             Quit,
             Settings,
             Plugins,
+            McpSetup {
+                agent: "claude",
+                title: "Connect Claude Code",
+                connect: true,
+            },
+            McpSetup {
+                agent: "claude",
+                title: "Disconnect Claude Code",
+                connect: false,
+            },
+            McpSetup {
+                agent: "codex",
+                title: "Connect Codex",
+                connect: true,
+            },
+            McpSetup {
+                agent: "codex",
+                title: "Disconnect Codex",
+                connect: false,
+            },
+            McpSetup {
+                agent: "agy",
+                title: "Connect Antigravity",
+                connect: true,
+            },
+            McpSetup {
+                agent: "agy",
+                title: "Disconnect Antigravity",
+                connect: false,
+            },
         ];
         if self.session.as_ref().is_some_and(|s| s.ui().ssh_offline) {
             items.push(Reconnect);
@@ -226,6 +256,11 @@ impl WorkspaceView {
                 cx,
             ),
             Plugins => self.open_plugins(window, cx),
+            McpSetup {
+                agent,
+                title,
+                connect,
+            } => self.run_mcp_setup(agent, title, connect, window, cx),
             Plugin {
                 plugin_id,
                 action_id,
@@ -600,5 +635,14 @@ mod tests {
             Some("plugin:corvid.agent-deck:open_surface".to_owned())
         );
         assert_eq!(plugin.history_id(CommandSource::Direct), None);
+
+        let mcp = Command::McpSetup {
+            agent: "agy",
+            title: "Connect Antigravity",
+            connect: true,
+        };
+        assert_eq!(mcp.category(), "MCP");
+        assert_eq!(mcp.label(), "Connect Antigravity");
+        assert_eq!(mcp.palette_id(), "mcp:connect:agy");
     }
 }
