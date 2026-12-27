@@ -19,7 +19,7 @@ COMMON_DIR = Path(__file__).resolve().parent
 if str(COMMON_DIR) not in sys.path:
     sys.path.insert(0, str(COMMON_DIR))
 
-from harness import fixture_directory, stop_process_tree
+from harness import fixture_directory, managed_process
 
 ROOT = Path(__file__).resolve().parents[3]
 WINDOWS = os.name == "nt"
@@ -181,9 +181,14 @@ def main():
         installed = root / "versions" / version / payload / ("corvid.exe" if WINDOWS else "corvid")
         runtime = temporary / "run"
         state = temporary / "state"
-        daemon = subprocess.Popen([str(installed), "--runtime-dir", str(runtime), "daemon", "--state-dir", str(state)],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **FLAGS)
-        try:
+        with managed_process(
+            [str(installed), "--runtime-dir", str(runtime), "daemon", "--state-dir", str(state)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            children=True,
+            drain=True,
+            creationflags=(subprocess.CREATE_NO_WINDOW if WINDOWS else 0),
+        ) as daemon:
             for _ in range(80):
                 ping = subprocess.run([str(installed), "--runtime-dir", str(runtime), "control", "ping"],
                                       capture_output=True, timeout=10, **FLAGS)
@@ -201,8 +206,6 @@ def main():
             assert installed_version() == f"corvid {version}"
             assert daemon.poll() is None, "Installer must not restart a running daemon"
             run([installed, "--runtime-dir", runtime, "control", "ping"])
-        finally:
-            stop_process_tree(daemon, timeout=15, drain=True)
         print(f"PASS {args.product}: fresh install, version switch, reinstall, concurrent lock, corrupt download, running daemon")
 
 

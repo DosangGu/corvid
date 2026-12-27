@@ -14,6 +14,8 @@ mod macos;
 mod windows;
 
 pub const ENV_HOST_LIFETIME_STDIN: &str = "CORVID_HOST_LIFETIME_STDIN";
+pub const ENV_HOST_PID: &str = "CORVID_HOST_PID";
+pub const ENV_HOST_START_TIME: &str = "CORVID_HOST_START_TIME";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxProfile {

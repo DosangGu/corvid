@@ -207,9 +207,9 @@ class WindowsProcessJobTests(unittest.TestCase):
         job.terminate_and_wait.return_value = True
 
         with (
-            mock.patch.object(scenario.os, "name", "nt"),
+            mock.patch.object(harness.os, "name", "nt"),
             mock.patch.object(harness, "create_windows_process_job", return_value=job),
-            mock.patch.object(scenario.subprocess, "Popen", return_value=process),
+            mock.patch.object(harness.subprocess, "Popen", return_value=process),
         ):
             with scenario.running(["desktop.exe"], {}, Path("."), mock.MagicMock(), children=True) as proc:
                 self.assertIs(proc, process)
@@ -229,9 +229,9 @@ class WindowsProcessJobTests(unittest.TestCase):
         job.terminate_and_wait.return_value = True
 
         with (
-            mock.patch.object(scenario.os, "name", "nt"),
+            mock.patch.object(harness.os, "name", "nt"),
             mock.patch.object(harness, "create_windows_process_job", return_value=job),
-            mock.patch.object(scenario.subprocess, "Popen", return_value=process),
+            mock.patch.object(harness.subprocess, "Popen", return_value=process),
         ):
             with scenario.running(["desktop.exe"], {}, Path("."), mock.MagicMock(), children=True):
                 pass
@@ -249,9 +249,9 @@ class WindowsProcessJobTests(unittest.TestCase):
         job.wait_until_empty.return_value = True
 
         with (
-            mock.patch.object(scenario.os, "name", "nt"),
+            mock.patch.object(harness.os, "name", "nt"),
             mock.patch.object(harness, "create_windows_process_job", return_value=job),
-            mock.patch.object(scenario.subprocess, "Popen", return_value=process),
+            mock.patch.object(harness.subprocess, "Popen", return_value=process),
         ):
             with scenario.running(["desktop.exe"], {}, Path("."), mock.MagicMock(), children=True):
                 pass
@@ -268,18 +268,72 @@ class WindowsProcessJobTests(unittest.TestCase):
         job.assign.return_value = False
 
         with (
-            mock.patch.object(scenario.os, "name", "nt"),
+            mock.patch.object(harness.os, "name", "nt"),
             mock.patch.object(harness, "create_windows_process_job", return_value=job),
             mock.patch.object(harness, "kill_windows_process_tree") as taskkill_mock,
-            mock.patch.object(scenario.subprocess, "Popen", return_value=process),
+            mock.patch.object(harness.subprocess, "Popen", return_value=process),
         ):
             with scenario.running(["desktop.exe"], {}, Path("."), mock.MagicMock(), children=True):
                 pass
 
         job.assign.assert_called_once_with(process)
-        taskkill_mock.assert_called_once_with(4444, timeout=10)
+        taskkill_mock.assert_called_once_with(4444, timeout=10.0)
         process.terminate.assert_called_once_with()
         job.close.assert_called_once_with()
+
+    def test_managed_process_windows_drains_pipes_on_active_root(self):
+        process = mock.Mock()
+        process.pid = 5555
+        process.poll.side_effect = [None, 1, 1]
+        process.communicate.return_value = (b"", b"stderr")
+        job = mock.Mock()
+        job.assign.return_value = True
+        job.terminate_and_wait.return_value = True
+
+        with (
+            mock.patch.object(harness.os, "name", "nt"),
+            mock.patch.object(harness, "create_windows_process_job", return_value=job),
+            mock.patch.object(harness.subprocess, "Popen", return_value=process),
+        ):
+            with harness.managed_process(["daemon.exe"], children=True, drain=True):
+                pass
+
+        job.terminate_and_wait.assert_called_once_with(timeout=10.0)
+        process.communicate.assert_called_once_with(timeout=10.0)
+        job.close.assert_called_once_with()
+
+    @unittest.skipIf(os.name == "nt", "POSIX managed_process live tree test")
+    def test_managed_process_posix_terminates_child_tree_and_drains(self):
+        with harness.fixture_directory(prefix="cvmp-") as root:
+            pid_file = root / "grandchild.pid"
+            script = (
+                "import pathlib, subprocess, sys, time; "
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid)); "
+                "time.sleep(30)"
+            )
+            with harness.managed_process(
+                [sys.executable, "-c", script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                children=True,
+                drain=True,
+            ) as proc:
+                deadline = time.monotonic() + 5.0
+                while not pid_file.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(pid_file.is_file(), "grandchild did not write pid file")
+                gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            self.assertIsNotNone(proc.poll())
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(gc_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail(f"grandchild pid {gc_pid} survived managed_process exit")
 
 
 if __name__ == "__main__":

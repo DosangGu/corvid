@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::{CommandExt, ExitStatusExt};
@@ -7,7 +7,7 @@ use std::ptr;
 
 use anyhow::{Context, Result, bail};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
@@ -21,14 +21,15 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
     CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    OpenProcessToken, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, ResumeThread,
-    STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    GetExitCodeProcess, GetProcessTimes, INFINITE, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use crate::{
-    SandboxEnforceMode, SandboxFallback, SandboxPolicy, SandboxStatus, SandboxedChild,
-    build_scrubbed_env, configure_base_command,
+    ENV_HOST_PID, ENV_HOST_START_TIME, SandboxEnforceMode, SandboxFallback, SandboxPolicy,
+    SandboxStatus, SandboxedChild, build_scrubbed_env, configure_base_command,
 };
 
 pub(crate) struct RawProcessHandle {
@@ -204,10 +205,47 @@ fn build_win_command_line(policy: &SandboxPolicy) -> Vec<u16> {
     to_wide_null(OsStr::new(&parts.join(" ")))
 }
 
+fn current_process_start_time() -> Option<u64> {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+fn host_liveness_env() -> Vec<(OsString, OsString)> {
+    let mut entries = vec![(
+        OsString::from(ENV_HOST_PID),
+        OsString::from(std::process::id().to_string()),
+    )];
+    if let Some(start_time) = current_process_start_time() {
+        entries.push((
+            OsString::from(ENV_HOST_START_TIME),
+            OsString::from(start_time.to_string()),
+        ));
+    }
+    entries
+}
+
 fn build_win_env_block(policy: &SandboxPolicy) -> Vec<u16> {
-    let mut deduped: std::collections::BTreeMap<String, (std::ffi::OsString, std::ffi::OsString)> =
+    let mut deduped: std::collections::BTreeMap<String, (OsString, OsString)> =
         std::collections::BTreeMap::new();
     for (k, v) in build_scrubbed_env(policy) {
+        deduped.insert(k.to_string_lossy().to_uppercase(), (k, v));
+    }
+    for (k, v) in host_liveness_env() {
         deduped.insert(k.to_string_lossy().to_uppercase(), (k, v));
     }
     let mut block = Vec::new();
@@ -486,6 +524,9 @@ pub fn spawn(policy: &SandboxPolicy) -> Result<SandboxedChild> {
             cmd.args(&policy.args);
             cmd.creation_flags(CREATE_NO_WINDOW);
             configure_base_command(&mut cmd, policy);
+            for (k, v) in host_liveness_env() {
+                cmd.env(k, v);
+            }
             let child = cmd
                 .spawn()
                 .with_context(|| format!("spawning plugin '{}'", policy.plugin_id))?;
@@ -547,6 +588,20 @@ mod tests {
         let a_pos = decoded.find("corvid_a=2").unwrap();
         let z_pos = decoded.find("CORVID_Z=1").unwrap();
         assert!(a_pos < z_pos);
+        let expected_pid = format!("{ENV_HOST_PID}={}", std::process::id());
+        assert!(
+            decoded.contains(&expected_pid),
+            "missing {expected_pid} in Windows env block"
+        );
+        let start_prefix = format!("{ENV_HOST_START_TIME}=");
+        let start_value = decoded
+            .split('\0')
+            .find_map(|entry| entry.strip_prefix(&start_prefix))
+            .expect("missing CORVID_HOST_START_TIME in Windows env block");
+        assert!(
+            start_value.parse::<u64>().is_ok_and(|ts| ts > 0),
+            "invalid CORVID_HOST_START_TIME value: {start_value:?}"
+        );
 
         let offscreen_policy = SandboxPolicy {
             profile: SandboxProfile::OffscreenPane,
