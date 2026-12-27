@@ -1,1227 +1,30 @@
-#!/usr/bin/env bash
-set -euo pipefail
-
-REPO="${CORVID_RUNNER_REPO:-DosangGu/corvid}"
-VAR_NAME="${CORVID_RUNNER_VAR_NAME:-MACOS_SELF_HOSTED_ENABLED}"
-RUNNER_DIR="${CORVID_RUNNER_DIR:-$HOME/.local/share/corvid-macos-runner}"
-STATE_FILE="$RUNNER_DIR/.session.state"
-STATE_LOCK_DIR="$RUNNER_DIR/.session.state.lock"
-RUNNER_LABEL="${CORVID_RUNNER_LABEL:-corvid-macos-ondemand}"
-RUNNER_NAME="${CORVID_RUNNER_NAME:-corvid-macos-ondemand-$(hostname -s)}"
-DEFAULT_TTL="${CORVID_RUNNER_DEFAULT_TTL:-60m}"
-DEFAULT_IDLE_TIMEOUT="${CORVID_RUNNER_DEFAULT_IDLE_TIMEOUT:-0}"
-POLL_INTERVAL="${CORVID_RUNNER_POLL_INTERVAL:-2}"
-SKIP_PREREQS="${CORVID_RUNNER_SKIP_PREREQS:-0}"
-CAFFEINATE_BIN="${CORVID_CAFFEINATE_BIN:-caffeinate}"
-
-cleaned=0
-enabled=0
-run_pid=""
-caffeinate_enabled=0
-caffeinate_pid=""
-state_owned=0
-state_lock_held=0
-deadline_updated=0
-stopping=0
-
-state_pid=""
-state_started_at=""
-state_deadline=""
-state_caffeinate="0"
-state_caffeinate_pid=""
-state_idle_timeout="0"
-state_idle_since=""
-
-session_deadline=0
-session_idle_timeout=0
-session_idle_since=0
-drained_logged=0
-draining_reason=""
-
-log() {
-  printf '[corvid-macos-runner] %s\n' "$*"
-}
-
-warn() {
-  printf '[corvid-macos-runner] WARNING: %s\n' "$*" >&2
-}
-
-err() {
-  printf '[corvid-macos-runner] ERROR: %s\n' "$*" >&2
-}
-
-set_repo_var() {
-  local value="$1"
-  gh variable set "$VAR_NAME" --repo "$REPO" --body "$value"
-}
-
-parse_duration_seconds() {
-  local spec="$1"
-  if [[ -z "$spec" ]]; then
-    err "Duration cannot be empty."
-    return 1
-  fi
-
-  if [[ "$spec" == "0" ]]; then
-    printf '0\n'
-    return 0
-  fi
-
-  if [[ "$spec" =~ ^[0-9]+$ ]]; then
-    printf '%d\n' "$((spec * 60))"
-    return 0
-  fi
-
-  local remaining="$spec"
-  local total=0
-  local matched=0
-  while [[ -n "$remaining" ]]; do
-    if [[ "$remaining" =~ ^([0-9]+)([hms])(.*)$ ]]; then
-      local num="${BASH_REMATCH[1]}"
-      local unit="${BASH_REMATCH[2]}"
-      remaining="${BASH_REMATCH[3]}"
-      matched=1
-      case "$unit" in
-        h) total=$((total + num * 3600)) ;;
-        m) total=$((total + num * 60)) ;;
-        s) total=$((total + num)) ;;
-      esac
-    else
-      err "Invalid duration '$spec'. Use e.g. 30m, 2h, 1h30m, 90s, bare minutes (45), or 0."
-      return 1
-    fi
-  done
-
-  if (( ! matched )); then
-    err "Invalid duration '$spec'."
-    return 1
-  fi
-
-  printf '%d\n' "$total"
-}
-
-format_duration() {
-  local secs="$1"
-  if (( secs < 0 )); then
-    secs=0
-  fi
-  local h=$((secs / 3600))
-  local m=$(((secs % 3600) / 60))
-  local s=$((secs % 60))
-  if (( h > 0 )); then
-    printf '%dh %02dm %02ds\n' "$h" "$m" "$s"
-  elif (( m > 0 )); then
-    printf '%dm %02ds\n' "$m" "$s"
-  else
-    printf '%ds\n' "$s"
-  fi
-}
-
-format_local_time() {
-  local epoch="$1"
-  date -r "$epoch" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date -d "@$epoch" '+%Y-%m-%d %H:%M:%S'
-}
-
-write_state() {
-  local pid="$1"
-  local started_at="$2"
-  local deadline="$3"
-  local caffeinate="${4:-0}"
-  local caff_pid="${5:-}"
-  local idle_timeout="${6:-0}"
-  local idle_since="${7:-$started_at}"
-  mkdir -p "$RUNNER_DIR"
-  local tmp_file
-  tmp_file="$(mktemp "$RUNNER_DIR/.session.state.XXXXXX")"
-  {
-    printf 'PID=%s\n' "$pid"
-    printf 'STARTED_AT=%s\n' "$started_at"
-    printf 'DEADLINE=%s\n' "$deadline"
-    printf 'CAFFEINATE=%s\n' "$caffeinate"
-    printf 'CAFFEINATE_PID=%s\n' "$caff_pid"
-    printf 'IDLE_TIMEOUT=%s\n' "$idle_timeout"
-    printf 'IDLE_SINCE=%s\n' "$idle_since"
-  } > "$tmp_file"
-  mv -f "$tmp_file" "$STATE_FILE"
-}
-
-read_state() {
-  state_pid=""
-  state_started_at=""
-  state_deadline=""
-  state_caffeinate="0"
-  state_caffeinate_pid=""
-  state_idle_timeout="0"
-  state_idle_since=""
-  if [[ ! -f "$STATE_FILE" ]]; then
-    return 1
-  fi
-  local k v
-  while IFS='=' read -r k v; do
-    case "$k" in
-      PID) state_pid="$v" ;;
-      STARTED_AT) state_started_at="$v" ;;
-      DEADLINE) state_deadline="$v" ;;
-      CAFFEINATE) state_caffeinate="$v" ;;
-      CAFFEINATE_PID) state_caffeinate_pid="$v" ;;
-      IDLE_TIMEOUT) state_idle_timeout="$v" ;;
-      IDLE_SINCE) state_idle_since="$v" ;;
-    esac
-  done < "$STATE_FILE"
-
-  if [[ -z "$state_pid" || -z "$state_started_at" || -z "$state_deadline" ]]; then
-    return 1
-  fi
-  if [[ "$state_caffeinate" != "1" ]]; then
-    state_caffeinate="0"
-  fi
-  if [[ ! "$state_idle_timeout" =~ ^[0-9]+$ ]]; then
-    state_idle_timeout="0"
-  fi
-  if [[ ! "$state_idle_since" =~ ^[0-9]+$ ]]; then
-    state_idle_since="$state_started_at"
-  fi
-  return 0
-}
-
-acquire_state_lock() {
-  mkdir -p "$RUNNER_DIR"
-  local attempts=0
-  local missing_owner_attempts=0
-  while (( attempts < 100 )); do
-    if mkdir "$STATE_LOCK_DIR" 2>/dev/null; then
-      printf '%s\n' "$$" > "$STATE_LOCK_DIR/owner"
-      state_lock_held=1
-      return 0
-    fi
-
-    local owner_pid=""
-    if [[ -f "$STATE_LOCK_DIR/owner" ]]; then
-      missing_owner_attempts=0
-      owner_pid="$(tr -d '[:space:]' < "$STATE_LOCK_DIR/owner" 2>/dev/null || true)"
-      if [[ "$owner_pid" =~ ^[0-9]+$ ]] && ! is_pid_alive "$owner_pid"; then
-        rm -rf "$STATE_LOCK_DIR"
-        continue
-      fi
-    else
-      missing_owner_attempts=$((missing_owner_attempts + 1))
-      if (( missing_owner_attempts >= 20 )); then
-        rm -rf "$STATE_LOCK_DIR"
-        missing_owner_attempts=0
-        continue
-      fi
-    fi
-
-    sleep 0.05
-    attempts=$((attempts + 1))
-  done
-
-  err "Timed out waiting for session state lock at $STATE_LOCK_DIR."
-  return 1
-}
-
-release_state_lock() {
-  if (( state_lock_held )); then
-    rm -rf "$STATE_LOCK_DIR"
-    state_lock_held=0
-  fi
-}
-
-persist_idle_since() {
-  local new_idle_since="$1"
-  acquire_state_lock || {
-    session_idle_since="$new_idle_since"
-    return 0
-  }
-  if read_state; then
-    local merged_idle_since="$new_idle_since"
-    if (( state_idle_since > merged_idle_since )); then
-      merged_idle_since="$state_idle_since"
-    fi
-    session_idle_since="$merged_idle_since"
-    write_state "$state_pid" "$state_started_at" "$state_deadline" "$state_caffeinate" "$state_caffeinate_pid" "$state_idle_timeout" "$merged_idle_since"
-  else
-    session_idle_since="$new_idle_since"
-  fi
-  release_state_lock
-}
-
-persist_caffeinate_state() {
-  local new_caff_pid="$1"
-  local force_disable="${2:-0}"
-  acquire_state_lock || return 0
-  if read_state; then
-    local next_caff="$state_caffeinate"
-    if (( force_disable )); then
-      next_caff="0"
-    fi
-    write_state "$state_pid" "$state_started_at" "$state_deadline" "$next_caff" "$new_caff_pid" "$state_idle_timeout" "$state_idle_since"
-  fi
-  release_state_lock
-}
-
-is_pid_alive() {
-  local pid="$1"
-  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
-}
-
-is_runner_busy() {
-  pgrep -f "$RUNNER_DIR/bin/Runner.Worker" >/dev/null 2>&1
-}
-
-deregister_local_runner() {
-  if [[ ! -f "$RUNNER_DIR/.runner" ]]; then
-    return 0
-  fi
-
-  local remove_token=""
-  if remove_token="$(gh api --method POST "repos/$REPO/actions/runners/remove-token" --jq .token 2>/dev/null)"; then
-    (cd "$RUNNER_DIR" && ./config.sh remove --token "$remove_token") || warn "Failed to cleanly remove local runner registration."
-  else
-    warn "Could not fetch remove-token from GitHub; removing local .runner metadata only."
-    rm -f "$RUNNER_DIR/.runner" "$RUNNER_DIR/.credentials" "$RUNNER_DIR/.credentials_rsaparams"
-  fi
-}
-
-terminate_run_process() {
-  if [[ -n "$run_pid" ]] && is_pid_alive "$run_pid"; then
-    kill -TERM "$run_pid" 2>/dev/null || true
-    local tries=0
-    while is_pid_alive "$run_pid" && (( tries < 10 )); do
-      sleep 1
-      tries=$((tries + 1))
-    done
-    wait "$run_pid" 2>/dev/null || true
-  fi
-  run_pid=""
-}
-
-start_caffeinate() {
-  if [[ -n "$caffeinate_pid" ]] && is_pid_alive "$caffeinate_pid"; then
-    return 0
-  fi
-
-  caffeinate_pid=""
-  if ! command -v "$CAFFEINATE_BIN" >/dev/null 2>&1 && [[ ! -x "$CAFFEINATE_BIN" ]]; then
-    warn "caffeinate binary '$CAFFEINATE_BIN' not found; continuing without sleep prevention."
-    caffeinate_enabled=0
-    return 0
-  fi
-
-  "$CAFFEINATE_BIN" -d -i -w "$$" >/dev/null 2>&1 &
-  caffeinate_pid=$!
-  log "Caffeinate enabled (PID $caffeinate_pid, -d -i; prevents idle display and system sleep while unlocked)."
-}
-
-terminate_caffeinate_process() {
-  if [[ -n "$caffeinate_pid" ]] && is_pid_alive "$caffeinate_pid"; then
-    kill -TERM "$caffeinate_pid" 2>/dev/null || true
-    local tries=0
-    while is_pid_alive "$caffeinate_pid" && (( tries < 5 )); do
-      sleep 1
-      tries=$((tries + 1))
-    done
-    wait "$caffeinate_pid" 2>/dev/null || true
-  fi
-  caffeinate_pid=""
-}
-
-sync_caffeinate() {
-  local desired="$1"
-  local prev_pid="$caffeinate_pid"
-  local force_disable=0
-
-  caffeinate_enabled="$desired"
-  if (( caffeinate_enabled )); then
-    start_caffeinate
-    if (( ! caffeinate_enabled )); then
-      force_disable=1
-    fi
-  elif [[ -n "$caffeinate_pid" ]]; then
-    log "Stopping caffeinate (PID $caffeinate_pid)..."
-    terminate_caffeinate_process
-  fi
-
-  if [[ "$caffeinate_pid" != "$prev_pid" || "$force_disable" == "1" ]]; then
-    persist_caffeinate_state "$caffeinate_pid" "$force_disable"
-  fi
-}
-
-on_usr1() {
-  deadline_updated=1
-}
-
-on_stop_signal() {
-  stopping=1
-  exit 130
-}
-
-cleanup() {
-  local exit_code=$?
-  if (( cleaned )); then
-    return "$exit_code"
-  fi
-  cleaned=1
-
-  trap - EXIT INT TERM USR1
-
-  release_state_lock
-  terminate_run_process
-  terminate_caffeinate_process
-
-  if (( enabled )); then
-    log "Disabling $VAR_NAME=false on $REPO..."
-    set_repo_var "false" || warn "Failed to set $VAR_NAME=false! Run 'corvid-macos-runner off' when online."
-    enabled=0
-  fi
-
-  if (( state_owned )) && [[ -f "$RUNNER_DIR/.runner" ]]; then
-    log "Deregistering local ephemeral runner..."
-    deregister_local_runner || true
-  fi
-
-  if (( state_owned )); then
-    rm -f "$STATE_FILE"
-  fi
-
-  return "$exit_code"
-}
-
-check_prereqs() {
-  local ok=1
-
-  if gh auth status >/dev/null 2>&1; then
-    log "gh: OK"
-  else
-    warn "gh: NOT authenticated (run 'gh auth login')"
-    ok=0
-  fi
-
-  if command -v pwsh >/dev/null 2>&1 && pwsh --version >/dev/null 2>&1; then
-    log "pwsh: $(pwsh --version)"
-  else
-    warn "pwsh: missing (install with 'brew install powershell')"
-    ok=0
-  fi
-
-  if /opt/homebrew/opt/python/libexec/bin/python -c 'import sys, tomllib; print(sys.version.split()[0])' >/dev/null 2>&1; then
-    log "python (Homebrew): $(/opt/homebrew/opt/python/libexec/bin/python -c 'import sys, tomllib; print(sys.version.split()[0])')"
-  else
-    warn "python (Homebrew with tomllib): missing"
-    ok=0
-  fi
-
-  if command -v rustup >/dev/null 2>&1; then
-    log "rustup: $(rustup --version 2>/dev/null | head -n 1)"
-  else
-    warn "rustup: missing"
-    ok=0
-  fi
-
-  if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
-    log "metal: $(xcrun -sdk macosx metal --version 2>/dev/null | head -n 1)"
-  else
-    warn "metal: missing (run 'xcodebuild -downloadComponent MetalToolchain')"
-    ok=0
-  fi
-
-  if [[ ! -x "$RUNNER_DIR/config.sh" || ! -x "$RUNNER_DIR/run.sh" ]]; then
-    warn "actions/runner missing at $RUNNER_DIR"
-    ok=0
-  else
-    log "actions/runner: OK ($RUNNER_DIR)"
-  fi
-
-  if command -v "$CAFFEINATE_BIN" >/dev/null 2>&1 || [[ -x "$CAFFEINATE_BIN" ]]; then
-    log "caffeinate: OK ($CAFFEINATE_BIN)"
-  else
-    warn "caffeinate: missing (sleep prevention unavailable)"
-  fi
-
-  return $(( ok ? 0 : 1 ))
-}
-
-print_caffeinate_state() {
-  if [[ "$state_caffeinate" == "1" ]]; then
-    if [[ -n "$state_caffeinate_pid" ]] && is_pid_alive "$state_caffeinate_pid"; then
-      log "Caffeinate: active (PID $state_caffeinate_pid, -d -i)"
-    else
-      log "Caffeinate: enabled (pending)"
-    fi
-  else
-    log "Caffeinate: off"
-  fi
-}
-
-print_session_status() {
-  if [[ ! -f "$STATE_FILE" ]]; then
-    log "Active session: none"
-    return 0
-  fi
-
-  if ! read_state; then
-    warn "Corrupt session state file at $STATE_FILE; removing it."
-    rm -f "$STATE_FILE"
-    return 0
-  fi
-
-  if ! is_pid_alive "$state_pid"; then
-    log "Active session: none (pruned stale session state for exited PID $state_pid)"
-    rm -f "$STATE_FILE"
-    return 0
-  fi
-
-  local now elapsed busy_label
-  now="$(date +%s)"
-  elapsed=$((now - state_started_at))
-  if is_runner_busy; then
-    busy_label="busy"
-  else
-    busy_label="idle"
-  fi
-
-  log "Active session: PID $state_pid ($busy_label), elapsed $(format_duration "$elapsed")"
-  if [[ "$state_deadline" == "0" ]]; then
-    log "Max time limit: none"
-  else
-    local remaining=$((state_deadline - now))
-    if (( remaining > 0 )); then
-      log "Max deadline: $(format_local_time "$state_deadline") (remaining $(format_duration "$remaining"))"
-    else
-      log "Max deadline: $(format_local_time "$state_deadline") (expired — draining or shutting down)"
-    fi
-  fi
-  if [[ "$state_idle_timeout" == "0" ]]; then
-    log "Idle timeout: none"
-  elif is_runner_busy; then
-    log "Idle timeout: $(format_duration "$state_idle_timeout") (paused while job is running)"
-  else
-    local idle_elapsed=$((now - state_idle_since))
-    local idle_deadline=$((state_idle_since + state_idle_timeout))
-    local idle_remaining=$((idle_deadline - now))
-    if (( idle_remaining > 0 )); then
-      log "Idle timeout: $(format_duration "$state_idle_timeout"), idle $(format_duration "$idle_elapsed") (deadline $(format_local_time "$idle_deadline"), remaining $(format_duration "$idle_remaining"))"
-    else
-      log "Idle timeout: $(format_duration "$state_idle_timeout"), idle $(format_duration "$idle_elapsed") (deadline $(format_local_time "$idle_deadline"), expired — draining or shutting down)"
-    fi
-  fi
-  print_caffeinate_state
-}
-
-cmd_status() {
-  local var_value="(unset)"
-  if var_value="$(gh variable get "$VAR_NAME" --repo "$REPO" 2>/dev/null)"; then
-    :
-  else
-    var_value="(unset or unreachable)"
-  fi
-  log "$VAR_NAME = $var_value"
-  print_session_status
-  log "Registered runners on $REPO:"
-  gh api "repos/$REPO/actions/runners" --jq '
-    if (.runners | length) == 0 then
-      "  (none)"
-    else
-      .runners[] | "  - \(.name) [\(.status), busy=\(.busy)] labels=\(.labels | map(.name) | join(","))"
-    end
-  ' || warn "Could not query registered runners."
-  log "Local prerequisites:"
-  check_prereqs || true
-}
-
-cmd_off() {
-  log "Setting $VAR_NAME=false on $REPO..."
-  set_repo_var "false"
-  log "Deregistering local runner if present..."
-  deregister_local_runner
-  if read_state && ! is_pid_alive "$state_pid"; then
-    rm -f "$STATE_FILE"
-  fi
-  log "Done. macOS jobs will use GitHub-hosted macos-latest."
-}
-
-require_active_session() {
-  if ! read_state; then
-    err "No active corvid-macos-runner session found."
-    exit 1
-  fi
-  if ! is_pid_alive "$state_pid"; then
-    rm -f "$STATE_FILE"
-    err "No active corvid-macos-runner session found (removed stale state for PID $state_pid)."
-    exit 1
-  fi
-}
-
-cmd_extend() {
-  local duration_arg=""
-  local caffeinate_override=""
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --caffeinate)
-        caffeinate_override="1"
-        shift
-        ;;
-      --no-caffeinate)
-        caffeinate_override="0"
-        shift
-        ;;
-      -h|--help)
-        usage
-        exit 0
-        ;;
-      -*)
-        echo "Unknown option: $1" >&2
-        echo "Usage: corvid-macos-runner extend <duration> [--caffeinate|--no-caffeinate]" >&2
-        exit 2
-        ;;
-      *)
-        if [[ -n "$duration_arg" ]]; then
-          echo "Usage: corvid-macos-runner extend <duration> [--caffeinate|--no-caffeinate]" >&2
-          exit 2
-        fi
-        duration_arg="$1"
-        shift
-        ;;
-    esac
-  done
-
-  if [[ -z "$duration_arg" ]]; then
-    echo "Usage: corvid-macos-runner extend <duration> [--caffeinate|--no-caffeinate]" >&2
-    exit 2
-  fi
-
-  local delta
-  delta="$(parse_duration_seconds "$duration_arg")"
-  if (( delta <= 0 )); then
-    err "extend duration must be greater than 0."
-    exit 2
-  fi
-
-  trap release_state_lock EXIT
-  acquire_state_lock
-  require_active_session
-  if [[ "$state_deadline" == "0" ]]; then
-    err "Active session (PID $state_pid) has no max time limit. Use 'set-ttl <duration>' (or 'set-idle <duration>') to set one."
-    exit 1
-  fi
-
-  local now base new_deadline remaining target_caffeinate
-  now="$(date +%s)"
-  if (( state_deadline > now )); then
-    base="$state_deadline"
-  else
-    base="$now"
-  fi
-  new_deadline=$((base + delta))
-  remaining=$((new_deadline - now))
-  target_caffeinate="${caffeinate_override:-$state_caffeinate}"
-
-  write_state "$state_pid" "$state_started_at" "$new_deadline" "$target_caffeinate" "$state_caffeinate_pid" "$state_idle_timeout" "$now"
-  release_state_lock
-  kill -USR1 "$state_pid" 2>/dev/null || true
-  log "Extended session PID $state_pid by $(format_duration "$delta")."
-  log "New deadline: $(format_local_time "$new_deadline") (remaining $(format_duration "$remaining"))."
-  if [[ "$target_caffeinate" == "1" ]]; then
-    log "Caffeinate: enabled (extended with session deadline)."
-  else
-    log "Caffeinate: off."
-  fi
-}
-
-cmd_shorten() {
-  if [[ $# -ne 1 ]]; then
-    echo "Usage: corvid-macos-runner shorten <duration>" >&2
-    exit 2
-  fi
-  local delta
-  delta="$(parse_duration_seconds "$1")"
-  if (( delta <= 0 )); then
-    err "shorten duration must be greater than 0."
-    exit 2
-  fi
-
-  trap release_state_lock EXIT
-  acquire_state_lock
-  require_active_session
-  if [[ "$state_deadline" == "0" ]]; then
-    err "Active session (PID $state_pid) has no max time limit. Use 'set-ttl <duration>' (or 'set-idle <duration>') to set one."
-    exit 1
-  fi
-
-  local now new_deadline remaining
-  now="$(date +%s)"
-  new_deadline=$((state_deadline - delta))
-  if (( new_deadline < now )); then
-    new_deadline="$now"
-  fi
-  remaining=$((new_deadline - now))
-
-  write_state "$state_pid" "$state_started_at" "$new_deadline" "$state_caffeinate" "$state_caffeinate_pid" "$state_idle_timeout" "$state_idle_since"
-  release_state_lock
-  kill -USR1 "$state_pid" 2>/dev/null || true
-  log "Shortened session PID $state_pid by $(format_duration "$delta")."
-  if (( remaining > 0 )); then
-    log "New deadline: $(format_local_time "$new_deadline") (remaining $(format_duration "$remaining"))."
-  else
-    log "New deadline: $(format_local_time "$new_deadline") (expired — triggering graceful stop/drain)."
-  fi
-}
-
-cmd_set_ttl() {
-  local duration_arg=""
-  local caffeinate_override=""
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --caffeinate)
-        caffeinate_override="1"
-        shift
-        ;;
-      --no-caffeinate)
-        caffeinate_override="0"
-        shift
-        ;;
-      -h|--help)
-        usage
-        exit 0
-        ;;
-      -*)
-        echo "Unknown option: $1" >&2
-        echo "Usage: corvid-macos-runner set-ttl <duration|0> [--caffeinate|--no-caffeinate]" >&2
-        exit 2
-        ;;
-      *)
-        if [[ -n "$duration_arg" ]]; then
-          echo "Usage: corvid-macos-runner set-ttl <duration|0> [--caffeinate|--no-caffeinate]" >&2
-          exit 2
-        fi
-        duration_arg="$1"
-        shift
-        ;;
-    esac
-  done
-
-  if [[ -z "$duration_arg" ]]; then
-    echo "Usage: corvid-macos-runner set-ttl <duration|0> [--caffeinate|--no-caffeinate]" >&2
-    exit 2
-  fi
-
-  local ttl_secs
-  ttl_secs="$(parse_duration_seconds "$duration_arg")"
-
-  trap release_state_lock EXIT
-  acquire_state_lock
-  require_active_session
-  local now new_deadline target_caffeinate
-  now="$(date +%s)"
-  target_caffeinate="${caffeinate_override:-$state_caffeinate}"
-  if (( ttl_secs == 0 )); then
-    new_deadline=0
-    write_state "$state_pid" "$state_started_at" "$new_deadline" "$target_caffeinate" "$state_caffeinate_pid" "$state_idle_timeout" "$now"
-    release_state_lock
-    kill -USR1 "$state_pid" 2>/dev/null || true
-    log "Removed max time limit for session PID $state_pid."
-  else
-    new_deadline=$((now + ttl_secs))
-    write_state "$state_pid" "$state_started_at" "$new_deadline" "$target_caffeinate" "$state_caffeinate_pid" "$state_idle_timeout" "$now"
-    release_state_lock
-    kill -USR1 "$state_pid" 2>/dev/null || true
-    log "Updated max time limit for session PID $state_pid to $(format_duration "$ttl_secs") from now."
-    log "New deadline: $(format_local_time "$new_deadline") (remaining $(format_duration "$ttl_secs"))."
-  fi
-  if [[ "$target_caffeinate" == "1" ]]; then
-    log "Caffeinate: enabled."
-  else
-    log "Caffeinate: off."
-  fi
-}
-
-cmd_set_idle() {
-  if [[ $# -ne 1 ]]; then
-    echo "Usage: corvid-macos-runner set-idle <duration|0>" >&2
-    exit 2
-  fi
-
-  case "$1" in
-    -h|--help)
-      usage
-      exit 0
-      ;;
-  esac
-
-  local idle_secs
-  idle_secs="$(parse_duration_seconds "$1")"
-
-  trap release_state_lock EXIT
-  acquire_state_lock
-  require_active_session
-  local now idle_deadline
-  now="$(date +%s)"
-  write_state "$state_pid" "$state_started_at" "$state_deadline" "$state_caffeinate" "$state_caffeinate_pid" "$idle_secs" "$now"
-  release_state_lock
-  kill -USR1 "$state_pid" 2>/dev/null || true
-  if (( idle_secs == 0 )); then
-    log "Disabled idle timeout for session PID $state_pid."
-  else
-    idle_deadline=$((now + idle_secs))
-    log "Updated idle timeout for session PID $state_pid to $(format_duration "$idle_secs") from now."
-    log "New idle deadline: $(format_local_time "$idle_deadline") (remaining $(format_duration "$idle_secs"))."
-  fi
-}
-
-cmd_caffeinate() {
-  if [[ $# -ne 1 ]]; then
-    echo "Usage: corvid-macos-runner caffeinate <on|off|status>" >&2
-    exit 2
-  fi
-
-  case "$1" in
-    on)
-      trap release_state_lock EXIT
-      acquire_state_lock
-      require_active_session
-      write_state "$state_pid" "$state_started_at" "$state_deadline" "1" "$state_caffeinate_pid" "$state_idle_timeout" "$state_idle_since"
-      release_state_lock
-      kill -USR1 "$state_pid" 2>/dev/null || true
-      log "Requested caffeinate ON for session PID $state_pid."
-      ;;
-    off)
-      trap release_state_lock EXIT
-      acquire_state_lock
-      require_active_session
-      write_state "$state_pid" "$state_started_at" "$state_deadline" "0" "$state_caffeinate_pid" "$state_idle_timeout" "$state_idle_since"
-      release_state_lock
-      kill -USR1 "$state_pid" 2>/dev/null || true
-      log "Requested caffeinate OFF for session PID $state_pid."
-      ;;
-    status)
-      require_active_session
-      print_caffeinate_state
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "Unknown option: $1" >&2
-      echo "Usage: corvid-macos-runner caffeinate <on|off|status>" >&2
-      exit 2
-      ;;
-  esac
-}
-
-cmd_stop() {
-  local mode="graceful"
-  if [[ $# -gt 1 ]]; then
-    echo "Usage: corvid-macos-runner stop [--now]" >&2
-    exit 2
-  fi
-  if [[ $# -eq 1 ]]; then
-    case "$1" in
-      --now) mode="now" ;;
-      -h|--help)
-        usage
-        exit 0
-        ;;
-      *)
-        echo "Unknown option: $1" >&2
-        echo "Usage: corvid-macos-runner stop [--now]" >&2
-        exit 2
-        ;;
-    esac
-  fi
-
-  if [[ "$mode" == "now" ]]; then
-    require_active_session
-    log "Sending SIGTERM to session PID $state_pid..."
-    kill -TERM "$state_pid"
-  else
-    trap release_state_lock EXIT
-    acquire_state_lock
-    require_active_session
-    local now
-    now="$(date +%s)"
-    write_state "$state_pid" "$state_started_at" "$now" "$state_caffeinate" "$state_caffeinate_pid" "$state_idle_timeout" "$state_idle_since"
-    release_state_lock
-    kill -USR1 "$state_pid" 2>/dev/null || true
-    log "Requested graceful drain for session PID $state_pid (disabling routing; waiting for any active job to finish)."
-  fi
-}
-
-# Must be called directly (never in a command substitution subshell) so stdout
-# logs are emitted and global session/caffeinate variables persist.
-apply_live_session_update() {
-  local started_at="$1"
-  local notify_changes="${2:-0}"
-
-  if ! read_state; then
-    return 0
-  fi
-
-  local prev_deadline="$session_deadline"
-  local prev_idle_timeout="$session_idle_timeout"
-  local prev_idle_since="$session_idle_since"
-  local next_caffeinate="$state_caffeinate"
-
-  session_deadline="$state_deadline"
-  session_idle_timeout="$state_idle_timeout"
-  if (( state_idle_since > session_idle_since )); then
-    session_idle_since="$state_idle_since"
-  fi
-
-  local now
-  now="$(date +%s)"
-
-  local ttl_expired=0
-  local idle_expired=0
-  if (( session_deadline > 0 && now >= session_deadline )); then
-    ttl_expired=1
-  fi
-  if (( session_idle_timeout > 0 && now >= session_idle_since + session_idle_timeout )); then
-    idle_expired=1
-  fi
-
-  if (( ! ttl_expired && ! idle_expired )); then
-    draining_reason=""
-    drained_logged=0
-    if (( ! enabled )); then
-      log "Re-enabling $VAR_NAME=true on $REPO..."
-      set_repo_var "true"
-      enabled=1
-    fi
-  fi
-
-  sync_caffeinate "$next_caffeinate"
-
-  if (( notify_changes )); then
-    if [[ "$session_deadline" != "$prev_deadline" ]]; then
-      if (( session_deadline == 0 )); then
-        log "Max deadline updated: none."
-      elif (( session_deadline > now )); then
-        log "Max deadline updated: $(format_local_time "$session_deadline") (remaining $(format_duration "$((session_deadline - now))"))."
-      else
-        log "Max deadline updated: $(format_local_time "$session_deadline") (expired)."
-      fi
-    fi
-
-    if [[ "$session_idle_timeout" != "$prev_idle_timeout" || "$session_idle_since" != "$prev_idle_since" ]]; then
-      if (( session_idle_timeout == 0 )); then
-        if [[ "$session_idle_timeout" != "$prev_idle_timeout" ]]; then
-          log "Idle timeout updated: none."
-        fi
-      else
-        local idle_deadline=$((session_idle_since + session_idle_timeout))
-        if (( idle_deadline > now )); then
-          log "Idle timeout updated: $(format_duration "$session_idle_timeout") (deadline $(format_local_time "$idle_deadline"), remaining $(format_duration "$((idle_deadline - now))"))."
-        else
-          log "Idle timeout updated: $(format_duration "$session_idle_timeout") (deadline $(format_local_time "$idle_deadline"), expired)."
-        fi
-      fi
-    fi
-  fi
-}
-
-drain_live_session_updates() {
-  local started_at="$1"
-  while (( deadline_updated )); do
-    deadline_updated=0
-    apply_live_session_update "$started_at" 1
-  done
-}
-
-cmd_start() {
-  local max_jobs=0
-  local ttl_spec="$DEFAULT_TTL"
-  local idle_timeout_spec="$DEFAULT_IDLE_TIMEOUT"
-  local caffeinate_opt=1
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --jobs)
-        if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
-          echo "Usage: corvid-macos-runner [start] [--ttl <duration>] [--idle-timeout <duration>|--no-idle-timeout] [--no-limit] [--caffeinate|--no-caffeinate] [--jobs N]" >&2
-          exit 2
-        fi
-        max_jobs="$2"
-        shift 2
-        ;;
-      --ttl|--duration)
-        if [[ $# -lt 2 ]]; then
-          echo "Usage: corvid-macos-runner [start] [--ttl <duration>] [--idle-timeout <duration>|--no-idle-timeout] [--no-limit] [--caffeinate|--no-caffeinate] [--jobs N]" >&2
-          exit 2
-        fi
-        ttl_spec="$2"
-        shift 2
-        ;;
-      --idle-timeout|--idle)
-        if [[ $# -lt 2 ]]; then
-          echo "Usage: corvid-macos-runner [start] [--ttl <duration>] [--idle-timeout <duration>|--no-idle-timeout] [--no-limit] [--caffeinate|--no-caffeinate] [--jobs N]" >&2
-          exit 2
-        fi
-        idle_timeout_spec="$2"
-        shift 2
-        ;;
-      --no-idle-timeout)
-        idle_timeout_spec="0"
-        shift
-        ;;
-      --no-limit)
-        ttl_spec="0"
-        idle_timeout_spec="0"
-        shift
-        ;;
-      --caffeinate)
-        caffeinate_opt=1
-        shift
-        ;;
-      --no-caffeinate)
-        caffeinate_opt=0
-        shift
-        ;;
-      -h|--help)
-        usage
-        exit 0
-        ;;
-      *)
-        echo "Unknown option: $1" >&2
-        usage >&2
-        exit 2
-        ;;
-    esac
-  done
-
-  local ttl_secs idle_secs
-  ttl_secs="$(parse_duration_seconds "$ttl_spec")"
-  idle_secs="$(parse_duration_seconds "$idle_timeout_spec")"
-
-  if [[ "$SKIP_PREREQS" != "1" ]]; then
-    log "Running pre-flight checks..."
-    check_prereqs
-  fi
-
-  trap cleanup EXIT
-  trap on_stop_signal INT TERM
-  trap on_usr1 USR1
-
-  acquire_state_lock
-  if read_state && is_pid_alive "$state_pid"; then
-    release_state_lock
-    err "Another corvid-macos-runner session is already active (PID $state_pid)."
-    err "Use 'corvid-macos-runner status', 'extend', 'shorten', 'set-ttl', 'set-idle', 'caffeinate', or 'stop'."
-    exit 1
-  fi
-
-  local started_at
-  started_at="$(date +%s)"
-  if (( ttl_secs == 0 )); then
-    session_deadline=0
-  else
-    session_deadline=$((started_at + ttl_secs))
-  fi
-  session_idle_timeout="$idle_secs"
-  session_idle_since="$started_at"
-  draining_reason=""
-  drained_logged=0
-
-  write_state "$$" "$started_at" "$session_deadline" "$caffeinate_opt" "" "$session_idle_timeout" "$session_idle_since"
-  state_owned=1
-  release_state_lock
-
-  sync_caffeinate "$caffeinate_opt"
-
-  log "Enabling $VAR_NAME=true on $REPO..."
-  set_repo_var "true"
-  enabled=1
-
-  if (( session_deadline == 0 )); then
-    log "Max time limit: none."
-  else
-    log "Max time limit: $(format_duration "$ttl_secs") (deadline $(format_local_time "$session_deadline"))."
-  fi
-  if (( session_idle_timeout == 0 )); then
-    log "Idle timeout: none."
-  else
-    log "Idle timeout: $(format_duration "$session_idle_timeout") (initial deadline $(format_local_time "$((session_idle_since + session_idle_timeout))"))."
-  fi
-  log "Adjust live from another terminal: extend <dur> | shorten <dur> | set-ttl <dur> | set-idle <dur> | caffeinate <on|off|status> | stop [--now]"
-
-  if (( max_jobs > 0 )); then
-    log "Listening for up to $max_jobs ephemeral macOS job(s) as '$RUNNER_NAME' (label: $RUNNER_LABEL). Press Ctrl+C to stop and reset."
-  else
-    log "Listening for ephemeral macOS jobs as '$RUNNER_NAME' (label: $RUNNER_LABEL). Press Ctrl+C to stop and reset."
-  fi
-
-  local job_count=0
-  local expired_stop=0
-  local expiry_reason=""
-
-  while (( max_jobs == 0 || job_count < max_jobs )); do
-    drain_live_session_updates "$started_at"
-
-    local now
-    now="$(date +%s)"
-    if (( session_deadline > 0 && now >= session_deadline )); then
-      log "Max time limit reached before starting next ephemeral slot. Stopping cleanly."
-      expiry_reason="ttl"
-      expired_stop=1
-      break
-    fi
-    if (( session_idle_timeout > 0 && now >= session_idle_since + session_idle_timeout )); then
-      log "Idle timeout reached before starting next ephemeral slot. Stopping cleanly."
-      expiry_reason="idle"
-      expired_stop=1
-      break
-    fi
-
-    job_count=$((job_count + 1))
-    log "Preparing ephemeral runner slot #$job_count..."
-
-    if [[ -f "$RUNNER_DIR/.runner" ]]; then
-      deregister_local_runner || true
-    fi
-
-    local reg_token
-    reg_token="$(gh api --method POST "repos/$REPO/actions/runners/registration-token" --jq .token)"
-
-    (
-      cd "$RUNNER_DIR"
-      ./config.sh \
-        --ephemeral \
-        --unattended \
-        --replace \
-        --url "https://github.com/$REPO" \
-        --token "$reg_token" \
-        --name "$RUNNER_NAME" \
-        --labels "$RUNNER_LABEL" \
-        --work "_work"
-    )
-
-    (
-      cd "$RUNNER_DIR"
-      exec ./run.sh
-    ) &
-    run_pid=$!
-
-    local slot_saw_busy=0
-    drained_logged=0
-    draining_reason=""
-    while is_pid_alive "$run_pid"; do
-      drain_live_session_updates "$started_at"
-
-      now="$(date +%s)"
-      local busy=0
-      if is_runner_busy; then
-        busy=1
-        slot_saw_busy=1
-        if [[ -z "$draining_reason" ]]; then
-          session_idle_since="$now"
-        fi
-      fi
-
-      if [[ -z "$draining_reason" ]]; then
-        if (( session_deadline > 0 && now >= session_deadline )); then
-          draining_reason="ttl"
-        elif (( session_idle_timeout > 0 && ! busy && now >= session_idle_since + session_idle_timeout )); then
-          draining_reason="idle"
-        fi
-      fi
-
-      if [[ -n "$draining_reason" ]]; then
-        if (( enabled )); then
-          if [[ "$draining_reason" == "idle" ]]; then
-            log "Idle timeout reached; disabling $VAR_NAME=false so no new jobs are routed here..."
-          else
-            log "Max time limit reached; disabling $VAR_NAME=false so no new jobs are routed here..."
-          fi
-          set_repo_var "false" || warn "Failed to set $VAR_NAME=false!"
-          enabled=0
-        fi
-        if is_runner_busy; then
-          if (( ! drained_logged )); then
-            log "A job is currently running; waiting for it to finish cleanly (or run 'extend <dur>' / 'set-idle <dur>' to continue)..."
-            drained_logged=1
-          fi
-        else
-          if [[ "$draining_reason" == "idle" ]]; then
-            log "Runner is idle after idle timeout expiry; stopping slot #$job_count..."
-          else
-            log "Runner is idle after max time limit expiry; stopping slot #$job_count..."
-          fi
-          terminate_run_process
-          expiry_reason="$draining_reason"
-          expired_stop=1
-          break
-        fi
-      fi
-
-      sleep "$POLL_INTERVAL"
-    done
-
-    local run_exit=0
-    if [[ -n "$run_pid" ]]; then
-      if wait "$run_pid" 2>/dev/null; then
-        run_exit=0
-      else
-        run_exit=$?
-      fi
-      run_pid=""
-    fi
-
-    if (( stopping )); then
-      break
-    fi
-
-    if (( expired_stop )); then
-      break
-    fi
-
-    if [[ -n "$draining_reason" ]]; then
-      log "Ephemeral job #$job_count finished during drain; stopping cleanly."
-      expiry_reason="$draining_reason"
-      expired_stop=1
-      break
-    fi
-
-    if (( slot_saw_busy || run_exit == 0 )); then
-      log "Ephemeral job #$job_count finished."
-      now="$(date +%s)"
-      persist_idle_since "$now"
-      if (( session_idle_timeout > 0 )); then
-        log "Idle timer reset (next idle deadline $(format_local_time "$((session_idle_since + session_idle_timeout))"))."
-      fi
-    else
-      warn "Ephemeral runner slot #$job_count exited with status $run_exit without running a job; preserving idle timer."
-      sleep "$POLL_INTERVAL"
-    fi
-
-    drain_live_session_updates "$started_at"
-
-    now="$(date +%s)"
-    if (( session_deadline > 0 && now >= session_deadline )); then
-      log "Max time limit reached after job #$job_count finished. Stopping cleanly."
-      expiry_reason="ttl"
-      expired_stop=1
-      break
-    fi
-    if (( session_idle_timeout > 0 && now >= session_idle_since + session_idle_timeout )); then
-      log "Idle timeout reached after job #$job_count finished. Stopping cleanly."
-      expiry_reason="idle"
-      expired_stop=1
-      break
-    fi
-  done
-
-  if (( expired_stop )); then
-    if [[ "$expiry_reason" == "idle" ]]; then
-      log "Session ended due to idle timeout."
-    else
-      log "Session ended due to max time limit."
-    fi
-  elif (( max_jobs > 0 )); then
-    log "Completed requested $max_jobs job(s)."
-  fi
-}
-
-usage() {
-  cat <<'EOF'
+#!/usr/bin/env python3
+"""On-demand ephemeral native macOS self-hosted runner for DosangGu/corvid.
+
+Single-writer daemon managing session state in memory and serving synchronous
+control commands over a private Unix domain socket.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+USAGE_TEXT = """\
 Usage: corvid-macos-runner [command] [options]
 
 On-demand ephemeral native macOS self-hosted runner for DosangGu/corvid.
@@ -1265,53 +68,1480 @@ Examples:
   corvid-macos-runner set-idle 30m
   corvid-macos-runner caffeinate off
   corvid-macos-runner stop
-EOF
-}
+"""
 
-case "${1:-start}" in
-  start)
-    shift || true
-    cmd_start "$@"
-    ;;
-  --jobs|--ttl|--duration|--idle-timeout|--idle|--no-idle-timeout|--no-limit|--caffeinate|--no-caffeinate)
-    cmd_start "$@"
-    ;;
-  extend)
-    shift
-    cmd_extend "$@"
-    ;;
-  shorten)
-    shift
-    cmd_shorten "$@"
-    ;;
-  set-ttl)
-    shift
-    cmd_set_ttl "$@"
-    ;;
-  set-idle)
-    shift
-    cmd_set_idle "$@"
-    ;;
-  caffeinate)
-    shift
-    cmd_caffeinate "$@"
-    ;;
-  stop)
-    shift
-    cmd_stop "$@"
-    ;;
-  off)
-    cmd_off
-    ;;
-  status)
-    cmd_status
-    ;;
-  help|-h|--help)
-    usage
-    ;;
-  *)
-    echo "Unknown command: $1" >&2
-    usage >&2
-    exit 2
-    ;;
-esac
+DURATION_PART_RE = re.compile(r"^([0-9]+)([hms])(.*)$")
+MAX_UNIX_SOCKET_BYTES = 100
+CONTROL_REQUEST_TIMEOUT = 2.0
+CONTROL_CLIENT_TIMEOUT = 10.0
+CONTROL_MAX_BYTES = 16384
+
+
+def log(message: str) -> None:
+    print(f"[corvid-macos-runner] {message}", flush=True)
+
+
+def warn(message: str) -> None:
+    print(f"[corvid-macos-runner] WARNING: {message}", file=sys.stderr, flush=True)
+
+
+def err(message: str) -> None:
+    print(f"[corvid-macos-runner] ERROR: {message}", file=sys.stderr, flush=True)
+
+
+@dataclass(frozen=True)
+class Config:
+    repo: str
+    var_name: str
+    runner_dir: Path
+    state_file: Path
+    runner_label: str
+    runner_name: str
+    default_ttl: str
+    default_idle_timeout: str
+    poll_interval: float
+    skip_prereqs: bool
+    caffeinate_bin: str
+
+
+def load_config() -> Config:
+    runner_dir = Path(
+        os.environ.get(
+            "CORVID_RUNNER_DIR",
+            str(Path.home() / ".local" / "share" / "corvid-macos-runner"),
+        )
+    )
+    host = socket.gethostname().split(".", 1)[0]
+    try:
+        poll_interval = float(os.environ.get("CORVID_RUNNER_POLL_INTERVAL", "2"))
+    except ValueError:
+        poll_interval = 2.0
+    if poll_interval <= 0:
+        poll_interval = 0.1
+    return Config(
+        repo=os.environ.get("CORVID_RUNNER_REPO", "DosangGu/corvid"),
+        var_name=os.environ.get("CORVID_RUNNER_VAR_NAME", "MACOS_SELF_HOSTED_ENABLED"),
+        runner_dir=runner_dir,
+        state_file=runner_dir / ".session.state",
+        runner_label=os.environ.get("CORVID_RUNNER_LABEL", "corvid-macos-ondemand"),
+        runner_name=os.environ.get("CORVID_RUNNER_NAME", f"corvid-macos-ondemand-{host}"),
+        default_ttl=os.environ.get("CORVID_RUNNER_DEFAULT_TTL", "60m"),
+        default_idle_timeout=os.environ.get("CORVID_RUNNER_DEFAULT_IDLE_TIMEOUT", "0"),
+        poll_interval=poll_interval,
+        skip_prereqs=os.environ.get("CORVID_RUNNER_SKIP_PREREQS", "0") == "1",
+        caffeinate_bin=os.environ.get("CORVID_CAFFEINATE_BIN", "caffeinate"),
+    )
+
+
+def control_socket_path(runner_dir: Path) -> Path:
+    preferred = runner_dir / ".control.sock"
+    if len(str(preferred).encode("utf-8")) < MAX_UNIX_SOCKET_BYTES:
+        return preferred
+    digest = hashlib.sha256(str(runner_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"cmr-{digest}.sock"
+
+
+def parse_duration_seconds(spec: str) -> int:
+    if not spec:
+        raise ValueError("Duration cannot be empty.")
+    if spec == "0":
+        return 0
+    if spec.isdigit():
+        return int(spec) * 60
+
+    remaining = spec
+    total = 0
+    matched = False
+    while remaining:
+        match = DURATION_PART_RE.match(remaining)
+        if not match:
+            raise ValueError(
+                f"Invalid duration '{spec}'. Use e.g. 30m, 2h, 1h30m, 90s, bare minutes (45), or 0."
+            )
+        num_str, unit, remaining = match.groups()
+        num = int(num_str)
+        matched = True
+        if unit == "h":
+            total += num * 3600
+        elif unit == "m":
+            total += num * 60
+        else:
+            total += num
+
+    if not matched:
+        raise ValueError(f"Invalid duration '{spec}'.")
+    return total
+
+
+def format_duration(secs: int) -> str:
+    if secs < 0:
+        secs = 0
+    h = secs // 3600
+    m = (secs % 3600) // 60
+    s = secs % 60
+    if h > 0:
+        return f"{h}h {m:02d}m {s:02d}s"
+    if m > 0:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def format_local_time(epoch: int) -> str:
+    return datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def is_pid_alive(pid: int | str) -> bool:
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def is_runner_busy(runner_dir: Path) -> bool:
+    result = subprocess.run(
+        ["pgrep", "-f", f"{runner_dir}/bin/Runner.Worker"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def executable_available(name: str) -> bool:
+    return shutil.which(name) is not None or (os.path.isfile(name) and os.access(name, os.X_OK))
+
+
+def run_gh(args: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["gh", *args],
+        capture_output=capture,
+        text=True,
+        check=False,
+    )
+
+
+def set_repo_var(config: Config, value: str) -> bool:
+    result = run_gh(["variable", "set", config.var_name, "--repo", config.repo, "--body", value])
+    return result.returncode == 0
+
+
+def deregister_local_runner(config: Config) -> None:
+    runner_meta = config.runner_dir / ".runner"
+    if not runner_meta.exists():
+        return
+
+    token_res = run_gh(
+        ["api", "--method", "POST", f"repos/{config.repo}/actions/runners/remove-token", "--jq", ".token"],
+        capture=True,
+    )
+    if token_res.returncode == 0 and token_res.stdout.strip():
+        remove_token = token_res.stdout.strip()
+        remove_res = subprocess.run(
+            ["./config.sh", "remove", "--token", remove_token],
+            cwd=str(config.runner_dir),
+            check=False,
+        )
+        if remove_res.returncode != 0:
+            warn("Failed to cleanly remove local runner registration.")
+    else:
+        warn("Could not fetch remove-token from GitHub; removing local .runner metadata only.")
+        for name in (".runner", ".credentials", ".credentials_rsaparams"):
+            (config.runner_dir / name).unlink(missing_ok=True)
+
+
+def read_state_file(state_file: Path) -> dict[str, str] | None:
+    if not state_file.is_file():
+        return None
+    data: dict[str, str] = {}
+    try:
+        for line in state_file.read_text(encoding="utf-8").splitlines():
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            data[key] = value
+    except OSError:
+        return None
+    if not data.get("PID") or not data.get("STARTED_AT") or not data.get("DEADLINE"):
+        return None
+    if data.get("CAFFEINATE") != "1":
+        data["CAFFEINATE"] = "0"
+    if not data.get("IDLE_TIMEOUT", "").isdigit():
+        data["IDLE_TIMEOUT"] = "0"
+    if not data.get("IDLE_SINCE", "").isdigit():
+        data["IDLE_SINCE"] = data["STARTED_AT"]
+    data.setdefault("CAFFEINATE_PID", "")
+    data.setdefault("SOCKET", "")
+    return data
+
+
+def write_state_atomic(state_file: Path, values: dict[str, str]) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        f"PID={values['PID']}",
+        f"STARTED_AT={values['STARTED_AT']}",
+        f"DEADLINE={values['DEADLINE']}",
+        f"CAFFEINATE={values['CAFFEINATE']}",
+        f"CAFFEINATE_PID={values['CAFFEINATE_PID']}",
+        f"IDLE_TIMEOUT={values['IDLE_TIMEOUT']}",
+        f"IDLE_SINCE={values['IDLE_SINCE']}",
+        f"SOCKET={values['SOCKET']}",
+    ]
+    fd, tmp_name = tempfile.mkstemp(prefix=".session.state.", dir=str(state_file.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        os.replace(tmp_name, state_file)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def cleanup_stale_files(config: Config, state: dict[str, str] | None = None) -> None:
+    sock_raw = state.get("SOCKET", "") if state else ""
+    if sock_raw:
+        Path(sock_raw).unlink(missing_ok=True)
+    control_socket_path(config.runner_dir).unlink(missing_ok=True)
+    config.state_file.unlink(missing_ok=True)
+
+
+def send_control_request(sock_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    encoded = (json.dumps(payload) + "\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(CONTROL_CLIENT_TIMEOUT)
+        client.connect(str(sock_path))
+        client.sendall(encoded)
+        chunks: list[bytes] = []
+        total = 0
+        while total < CONTROL_MAX_BYTES:
+            chunk = client.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if b"\n" in chunk:
+                break
+    raw = b"".join(chunks).split(b"\n", 1)[0]
+    if not raw:
+        raise RuntimeError("Empty response from runner control socket.")
+    response = json.loads(raw.decode("utf-8"))
+    if not isinstance(response, dict):
+        raise RuntimeError("Malformed response from runner control socket.")
+    return response
+
+
+def probe_active_socket(config: Config) -> tuple[dict[str, str], Path] | None:
+    state = read_state_file(config.state_file)
+    if state is None:
+        if config.state_file.exists():
+            warn(f"Corrupt session state file at {config.state_file}; removing it.")
+            cleanup_stale_files(config)
+        return None
+
+    pid = state["PID"]
+    if not is_pid_alive(pid):
+        cleanup_stale_files(config, state)
+        return None
+
+    sock_raw = state.get("SOCKET", "")
+    sock_path = Path(sock_raw) if sock_raw else control_socket_path(config.runner_dir)
+    if not sock_path.exists():
+        return None
+    return state, sock_path
+
+
+def resolve_caffeinate_line(state: dict[str, str]) -> str:
+    if state.get("CAFFEINATE") == "1":
+        caff_pid = state.get("CAFFEINATE_PID", "")
+        if caff_pid.isdigit() and is_pid_alive(int(caff_pid)):
+            return f"Caffeinate: active (PID {caff_pid}, -d -i)"
+        return "Caffeinate: enabled (pending)"
+    return "Caffeinate: off"
+
+
+def format_session_status_lines(state: dict[str, str], busy: bool) -> list[str]:
+    now = int(time.time())
+    started_at = int(state["STARTED_AT"])
+    deadline = int(state["DEADLINE"])
+    idle_timeout = int(state["IDLE_TIMEOUT"])
+    idle_since = int(state["IDLE_SINCE"])
+    elapsed = now - started_at
+    busy_label = "busy" if busy else "idle"
+    lines = [f"Active session: PID {state['PID']} ({busy_label}), elapsed {format_duration(elapsed)}"]
+    if deadline == 0:
+        lines.append("Max time limit: none")
+    else:
+        remaining = deadline - now
+        if remaining > 0:
+            lines.append(
+                f"Max deadline: {format_local_time(deadline)} (remaining {format_duration(remaining)})"
+            )
+        else:
+            lines.append(
+                f"Max deadline: {format_local_time(deadline)} (expired — draining or shutting down)"
+            )
+
+    if idle_timeout == 0:
+        lines.append("Idle timeout: none")
+    elif busy:
+        lines.append(f"Idle timeout: {format_duration(idle_timeout)} (paused while job is running)")
+    else:
+        idle_elapsed = now - idle_since
+        idle_deadline = idle_since + idle_timeout
+        idle_remaining = idle_deadline - now
+        if idle_remaining > 0:
+            lines.append(
+                f"Idle timeout: {format_duration(idle_timeout)}, idle {format_duration(idle_elapsed)} "
+                f"(deadline {format_local_time(idle_deadline)}, remaining {format_duration(idle_remaining)})"
+            )
+        else:
+            lines.append(
+                f"Idle timeout: {format_duration(idle_timeout)}, idle {format_duration(idle_elapsed)} "
+                f"(deadline {format_local_time(idle_deadline)}, expired — draining or shutting down)"
+            )
+    lines.append(resolve_caffeinate_line(state))
+    return lines
+
+
+def check_prereqs(config: Config) -> bool:
+    ok = True
+
+    if run_gh(["auth", "status"]).returncode == 0:
+        log("gh: OK")
+    else:
+        warn("gh: NOT authenticated (run 'gh auth login')")
+        ok = False
+
+    pwsh_path = shutil.which("pwsh")
+    if pwsh_path:
+        pwsh_res = subprocess.run([pwsh_path, "--version"], capture_output=True, text=True, check=False)
+        if pwsh_res.returncode == 0:
+            log(f"pwsh: {pwsh_res.stdout.strip()}")
+        else:
+            warn("pwsh: missing (install with 'brew install powershell')")
+            ok = False
+    else:
+        warn("pwsh: missing (install with 'brew install powershell')")
+        ok = False
+
+    brew_py = Path("/opt/homebrew/opt/python/libexec/bin/python")
+    if brew_py.exists():
+        py_res = subprocess.run(
+            [str(brew_py), "-c", "import sys, tomllib; print(sys.version.split()[0])"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if py_res.returncode == 0:
+            log(f"python (Homebrew): {py_res.stdout.strip()}")
+        else:
+            warn("python (Homebrew with tomllib): missing")
+            ok = False
+    else:
+        warn("python (Homebrew with tomllib): missing")
+        ok = False
+
+    if shutil.which("rustup"):
+        rustup_res = subprocess.run(["rustup", "--version"], capture_output=True, text=True, check=False)
+        first_line = rustup_res.stdout.splitlines()[0] if rustup_res.stdout else ""
+        log(f"rustup: {first_line}")
+    else:
+        warn("rustup: missing")
+        ok = False
+
+    if shutil.which("xcrun"):
+        metal_res = subprocess.run(
+            ["xcrun", "-sdk", "macosx", "metal", "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if metal_res.returncode == 0:
+            first_line = metal_res.stdout.splitlines()[0] if metal_res.stdout else ""
+            log(f"metal: {first_line}")
+        else:
+            warn("metal: missing (run 'xcodebuild -downloadComponent MetalToolchain')")
+            ok = False
+    else:
+        warn("metal: missing (run 'xcodebuild -downloadComponent MetalToolchain')")
+        ok = False
+
+    if not (
+        os.access(config.runner_dir / "config.sh", os.X_OK)
+        and os.access(config.runner_dir / "run.sh", os.X_OK)
+    ):
+        warn(f"actions/runner missing at {config.runner_dir}")
+        ok = False
+    else:
+        log(f"actions/runner: OK ({config.runner_dir})")
+
+    if executable_available(config.caffeinate_bin):
+        log(f"caffeinate: OK ({config.caffeinate_bin})")
+    else:
+        warn("caffeinate: missing (sleep prevention unavailable)")
+
+    return ok
+
+
+@dataclass
+class SessionState:
+    pid: int
+    started_at: int
+    deadline: int
+    caffeinate_enabled: bool
+    caffeinate_pid: int | None
+    idle_timeout: int
+    idle_since: int
+    socket_path: Path
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "PID": str(self.pid),
+            "STARTED_AT": str(self.started_at),
+            "DEADLINE": str(self.deadline),
+            "CAFFEINATE": "1" if self.caffeinate_enabled else "0",
+            "CAFFEINATE_PID": str(self.caffeinate_pid) if self.caffeinate_pid is not None else "",
+            "IDLE_TIMEOUT": str(self.idle_timeout),
+            "IDLE_SINCE": str(self.idle_since),
+            "SOCKET": str(self.socket_path),
+        }
+
+
+class RunnerDaemon:
+    def __init__(
+        self,
+        config: Config,
+        *,
+        ttl_secs: int,
+        idle_secs: int,
+        caffeinate_opt: bool,
+        max_jobs: int,
+    ) -> None:
+        self.config = config
+        self.max_jobs = max_jobs
+        self.socket_path = control_socket_path(config.runner_dir)
+        started_at = int(time.time())
+        deadline = 0 if ttl_secs == 0 else started_at + ttl_secs
+        self.state = SessionState(
+            pid=os.getpid(),
+            started_at=started_at,
+            deadline=deadline,
+            caffeinate_enabled=caffeinate_opt,
+            caffeinate_pid=None,
+            idle_timeout=idle_secs,
+            idle_since=started_at,
+            socket_path=self.socket_path,
+        )
+        self.enabled = False
+        self.stopping = False
+        self.draining_reason = ""
+        self.drained_logged = False
+        self.run_proc: subprocess.Popen[bytes] | None = None
+        self.caffeinate_proc: subprocess.Popen[bytes] | None = None
+        self.server_sock: socket.socket | None = None
+        self.selector = selectors.DefaultSelector()
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_r, False)
+        os.set_blocking(self.wake_w, False)
+        self.selector.register(self.wake_r, selectors.EVENT_READ, data="wake")
+
+    def persist_state(self) -> None:
+        write_state_atomic(self.config.state_file, self.state.to_dict())
+
+    def wake(self) -> None:
+        try:
+            os.write(self.wake_w, b"x")
+        except BlockingIOError:
+            pass
+        except OSError:
+            pass
+
+    def _drain_wake(self) -> None:
+        while True:
+            try:
+                if not os.read(self.wake_r, 64):
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def _install_signals(self) -> None:
+        def handle_stop(_signum: int, _frame: Any) -> None:
+            self.stopping = True
+            self.wake()
+
+        signal.signal(signal.SIGINT, handle_stop)
+        signal.signal(signal.SIGTERM, handle_stop)
+
+    def _bind_control_socket(self) -> None:
+        self.config.runner_dir.mkdir(parents=True, exist_ok=True)
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        self.socket_path.unlink(missing_ok=True)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(str(self.socket_path))
+        os.chmod(self.socket_path, 0o600)
+        sock.listen(16)
+        sock.setblocking(False)
+        self.server_sock = sock
+        self.selector.register(sock, selectors.EVENT_READ, data="accept")
+
+    def _start_caffeinate(self) -> None:
+        if self.caffeinate_proc is not None and self.caffeinate_proc.poll() is None:
+            self.state.caffeinate_pid = self.caffeinate_proc.pid
+            return
+        self.caffeinate_proc = None
+        self.state.caffeinate_pid = None
+        if not executable_available(self.config.caffeinate_bin):
+            warn(
+                f"caffeinate binary '{self.config.caffeinate_bin}' not found; "
+                "continuing without sleep prevention."
+            )
+            self.state.caffeinate_enabled = False
+            return
+        proc = subprocess.Popen(
+            [self.config.caffeinate_bin, "-d", "-i", "-w", str(os.getpid())],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.caffeinate_proc = proc
+        self.state.caffeinate_pid = proc.pid
+        log(
+            f"Caffeinate enabled (PID {proc.pid}, -d -i; "
+            "prevents idle display and system sleep while unlocked)."
+        )
+
+    def _stop_caffeinate(self) -> None:
+        proc = self.caffeinate_proc
+        self.caffeinate_proc = None
+        self.state.caffeinate_pid = None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def _sync_caffeinate(self, desired: bool) -> None:
+        self.state.caffeinate_enabled = desired
+        if desired:
+            self._start_caffeinate()
+        elif self.caffeinate_proc is not None or self.state.caffeinate_pid is not None:
+            display_pid = self.state.caffeinate_pid or (
+                self.caffeinate_proc.pid if self.caffeinate_proc is not None else ""
+            )
+            log(f"Stopping caffeinate (PID {display_pid})...")
+            self._stop_caffeinate()
+
+    def _terminate_run_process(self) -> None:
+        proc = self.run_proc
+        self.run_proc = None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def _maybe_reenable_routing(self, now: int) -> None:
+        ttl_expired = self.state.deadline > 0 and now >= self.state.deadline
+        idle_expired = (
+            self.state.idle_timeout > 0
+            and now >= self.state.idle_since + self.state.idle_timeout
+        )
+        if not ttl_expired and not idle_expired:
+            self.draining_reason = ""
+            self.drained_logged = False
+            if not self.enabled:
+                log(f"Re-enabling {self.config.var_name}=true on {self.config.repo}...")
+                if set_repo_var(self.config, "true"):
+                    self.enabled = True
+
+    def _handle_control_command(self, request: dict[str, Any]) -> dict[str, Any]:
+        cmd = request.get("cmd")
+        now = int(time.time())
+        messages: list[str] = []
+
+        if cmd == "status":
+            busy = is_runner_busy(self.config.runner_dir)
+            return {
+                "ok": True,
+                "state": self.state.to_dict(),
+                "busy": busy,
+                "messages": format_session_status_lines(self.state.to_dict(), busy),
+            }
+
+        if cmd == "caffeinate_status":
+            return {
+                "ok": True,
+                "state": self.state.to_dict(),
+                "messages": [resolve_caffeinate_line(self.state.to_dict())],
+            }
+
+        if cmd == "extend":
+            delta = int(request.get("delta", 0))
+            if delta <= 0:
+                return {"ok": False, "error": "extend duration must be greater than 0."}
+            if self.state.deadline == 0:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Active session (PID {self.state.pid}) has no max time limit. "
+                        "Use 'set-ttl <duration>' (or 'set-idle <duration>') to set one."
+                    ),
+                }
+            base = self.state.deadline if self.state.deadline > now else now
+            self.state.deadline = base + delta
+            self.state.idle_since = now
+            caff_override = request.get("caffeinate")
+            if isinstance(caff_override, bool):
+                self._sync_caffeinate(caff_override)
+            self._maybe_reenable_routing(now)
+            self.persist_state()
+            remaining = self.state.deadline - now
+            log(
+                f"Max deadline updated: {format_local_time(self.state.deadline)} "
+                f"(remaining {format_duration(remaining)})."
+            )
+            messages.append(f"Extended session PID {self.state.pid} by {format_duration(delta)}.")
+            messages.append(
+                f"New deadline: {format_local_time(self.state.deadline)} "
+                f"(remaining {format_duration(remaining)})."
+            )
+            if self.state.caffeinate_enabled:
+                messages.append("Caffeinate: enabled (extended with session deadline).")
+            else:
+                messages.append("Caffeinate: off.")
+            return {"ok": True, "state": self.state.to_dict(), "messages": messages}
+
+        if cmd == "shorten":
+            delta = int(request.get("delta", 0))
+            if delta <= 0:
+                return {"ok": False, "error": "shorten duration must be greater than 0."}
+            if self.state.deadline == 0:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Active session (PID {self.state.pid}) has no max time limit. "
+                        "Use 'set-ttl <duration>' (or 'set-idle <duration>') to set one."
+                    ),
+                }
+            new_deadline = max(now, self.state.deadline - delta)
+            self.state.deadline = new_deadline
+            self.persist_state()
+            remaining = new_deadline - now
+            if remaining > 0:
+                log(
+                    f"Max deadline updated: {format_local_time(new_deadline)} "
+                    f"(remaining {format_duration(remaining)})."
+                )
+                messages.append(
+                    f"Shortened session PID {self.state.pid} by {format_duration(delta)}."
+                )
+                messages.append(
+                    f"New deadline: {format_local_time(new_deadline)} "
+                    f"(remaining {format_duration(remaining)})."
+                )
+            else:
+                log(f"Max deadline updated: {format_local_time(new_deadline)} (expired).")
+                messages.append(
+                    f"Shortened session PID {self.state.pid} by {format_duration(delta)}."
+                )
+                messages.append(
+                    f"New deadline: {format_local_time(new_deadline)} "
+                    "(expired — triggering graceful stop/drain)."
+                )
+            return {"ok": True, "state": self.state.to_dict(), "messages": messages}
+
+        if cmd == "set_ttl":
+            ttl_secs = int(request.get("ttl_secs", 0))
+            if ttl_secs < 0:
+                return {"ok": False, "error": "TTL must be non-negative."}
+            self.state.deadline = 0 if ttl_secs == 0 else now + ttl_secs
+            self.state.idle_since = now
+            caff_override = request.get("caffeinate")
+            if isinstance(caff_override, bool):
+                self._sync_caffeinate(caff_override)
+            self._maybe_reenable_routing(now)
+            self.persist_state()
+            if self.state.deadline == 0:
+                log("Max deadline updated: none.")
+                messages.append(f"Removed max time limit for session PID {self.state.pid}.")
+            else:
+                log(
+                    f"Max deadline updated: {format_local_time(self.state.deadline)} "
+                    f"(remaining {format_duration(ttl_secs)})."
+                )
+                messages.append(
+                    f"Updated max time limit for session PID {self.state.pid} "
+                    f"to {format_duration(ttl_secs)} from now."
+                )
+                messages.append(
+                    f"New deadline: {format_local_time(self.state.deadline)} "
+                    f"(remaining {format_duration(ttl_secs)})."
+                )
+            if self.state.caffeinate_enabled:
+                messages.append("Caffeinate: enabled.")
+            else:
+                messages.append("Caffeinate: off.")
+            return {"ok": True, "state": self.state.to_dict(), "messages": messages}
+
+        if cmd == "set_idle":
+            idle_secs = int(request.get("idle_secs", 0))
+            if idle_secs < 0:
+                return {"ok": False, "error": "Idle timeout must be non-negative."}
+            self.state.idle_timeout = idle_secs
+            self.state.idle_since = now
+            self._maybe_reenable_routing(now)
+            self.persist_state()
+            if idle_secs == 0:
+                log("Idle timeout updated: none.")
+                messages.append(f"Disabled idle timeout for session PID {self.state.pid}.")
+            else:
+                idle_deadline = now + idle_secs
+                log(
+                    f"Idle timeout updated: {format_duration(idle_secs)} "
+                    f"(deadline {format_local_time(idle_deadline)}, remaining {format_duration(idle_secs)})."
+                )
+                messages.append(
+                    f"Updated idle timeout for session PID {self.state.pid} "
+                    f"to {format_duration(idle_secs)} from now."
+                )
+                messages.append(
+                    f"New idle deadline: {format_local_time(idle_deadline)} "
+                    f"(remaining {format_duration(idle_secs)})."
+                )
+            return {"ok": True, "state": self.state.to_dict(), "messages": messages}
+
+        if cmd == "caffeinate":
+            desired = bool(request.get("enabled", False))
+            self._sync_caffeinate(desired)
+            self.persist_state()
+            label = "ON" if desired else "OFF"
+            messages.append(f"Requested caffeinate {label} for session PID {self.state.pid}.")
+            return {"ok": True, "state": self.state.to_dict(), "messages": messages}
+
+        if cmd == "stop":
+            self.state.deadline = now
+            self.persist_state()
+            log(f"Max deadline updated: {format_local_time(now)} (expired).")
+            messages.append(
+                f"Requested graceful drain for session PID {self.state.pid} "
+                "(disabling routing; waiting for any active job to finish)."
+            )
+            return {"ok": True, "state": self.state.to_dict(), "messages": messages}
+
+        return {"ok": False, "error": f"Unknown control command: {cmd!r}"}
+
+    def _accept_and_serve(self) -> None:
+        if self.server_sock is None:
+            return
+        while True:
+            try:
+                conn, _ = self.server_sock.accept()
+            except BlockingIOError:
+                return
+            except OSError:
+                return
+            with conn:
+                try:
+                    conn.settimeout(CONTROL_REQUEST_TIMEOUT)
+                    chunks: list[bytes] = []
+                    total = 0
+                    while total < CONTROL_MAX_BYTES:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                        if b"\n" in chunk:
+                            break
+                    raw = b"".join(chunks).split(b"\n", 1)[0]
+                    if not raw:
+                        response: dict[str, Any] = {"ok": False, "error": "Empty request."}
+                    else:
+                        request = json.loads(raw.decode("utf-8"))
+                        if not isinstance(request, dict):
+                            response = {"ok": False, "error": "Request must be a JSON object."}
+                        else:
+                            response = self._handle_control_command(request)
+                except Exception as exc:
+                    response = {"ok": False, "error": str(exc)}
+                try:
+                    conn.sendall((json.dumps(response) + "\n").encode("utf-8"))
+                except OSError:
+                    pass
+
+    def _poll_control_events(self, timeout: float) -> None:
+        try:
+            events = self.selector.select(timeout=timeout)
+        except InterruptedError:
+            return
+        for key, _mask in events:
+            if key.data == "wake":
+                self._drain_wake()
+            elif key.data == "accept":
+                self._accept_and_serve()
+
+    def _cleanup(self) -> None:
+        self._terminate_run_process()
+        self._stop_caffeinate()
+
+        if self.enabled:
+            log(f"Disabling {self.config.var_name}=false on {self.config.repo}...")
+            if not set_repo_var(self.config, "false"):
+                warn(
+                    f"Failed to set {self.config.var_name}=false! "
+                    "Run 'corvid-macos-runner off' when online."
+                )
+            self.enabled = False
+
+        if (self.config.runner_dir / ".runner").exists():
+            log("Deregistering local ephemeral runner...")
+            deregister_local_runner(self.config)
+
+        if self.server_sock is not None:
+            try:
+                self.selector.unregister(self.server_sock)
+            except (KeyError, ValueError):
+                pass
+            try:
+                self.server_sock.close()
+            except OSError:
+                pass
+            self.server_sock = None
+
+        self.socket_path.unlink(missing_ok=True)
+        self.config.state_file.unlink(missing_ok=True)
+
+        try:
+            self.selector.unregister(self.wake_r)
+        except (KeyError, ValueError):
+            pass
+        self.selector.close()
+        for fd in (self.wake_r, self.wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def run(self) -> int:
+        existing = read_state_file(self.config.state_file)
+        if existing is not None:
+            if is_pid_alive(existing["PID"]):
+                err(f"Another corvid-macos-runner session is already active (PID {existing['PID']}).")
+                err(
+                    "Use 'corvid-macos-runner status', 'extend', 'shorten', 'set-ttl', "
+                    "'set-idle', 'caffeinate', or 'stop'."
+                )
+                return 1
+            cleanup_stale_files(self.config, existing)
+
+        if not self.config.skip_prereqs:
+            log("Running pre-flight checks...")
+            if not check_prereqs(self.config):
+                return 1
+
+        self._install_signals()
+        exit_code = 0
+        try:
+            self._bind_control_socket()
+            self._sync_caffeinate(self.state.caffeinate_enabled)
+            self.persist_state()
+
+            log(f"Enabling {self.config.var_name}=true on {self.config.repo}...")
+            if not set_repo_var(self.config, "true"):
+                err(f"Failed to set {self.config.var_name}=true on {self.config.repo}.")
+                return 1
+            self.enabled = True
+
+            if self.state.deadline == 0:
+                log("Max time limit: none.")
+            else:
+                ttl_remaining = max(0, self.state.deadline - self.state.started_at)
+                log(
+                    f"Max time limit: {format_duration(ttl_remaining)} "
+                    f"(deadline {format_local_time(self.state.deadline)})."
+                )
+            if self.state.idle_timeout == 0:
+                log("Idle timeout: none.")
+            else:
+                log(
+                    f"Idle timeout: {format_duration(self.state.idle_timeout)} "
+                    f"(initial deadline {format_local_time(self.state.idle_since + self.state.idle_timeout)})."
+                )
+            log(
+                "Adjust live from another terminal: extend <dur> | shorten <dur> | "
+                "set-ttl <dur> | set-idle <dur> | caffeinate <on|off|status> | stop [--now]"
+            )
+            if self.max_jobs > 0:
+                log(
+                    f"Listening for up to {self.max_jobs} ephemeral macOS job(s) as "
+                    f"'{self.config.runner_name}' (label: {self.config.runner_label}). "
+                    "Press Ctrl+C to stop and reset."
+                )
+            else:
+                log(
+                    f"Listening for ephemeral macOS jobs as '{self.config.runner_name}' "
+                    f"(label: {self.config.runner_label}). Press Ctrl+C to stop and reset."
+                )
+
+            job_count = 0
+            expired_stop = False
+            expiry_reason = ""
+
+            while not self.stopping and (self.max_jobs == 0 or job_count < self.max_jobs):
+                self._poll_control_events(timeout=0)
+                if self.stopping:
+                    break
+
+                now = int(time.time())
+                if self.state.deadline > 0 and now >= self.state.deadline:
+                    log("Max time limit reached before starting next ephemeral slot. Stopping cleanly.")
+                    expiry_reason = "ttl"
+                    expired_stop = True
+                    break
+                if (
+                    self.state.idle_timeout > 0
+                    and now >= self.state.idle_since + self.state.idle_timeout
+                ):
+                    log("Idle timeout reached before starting next ephemeral slot. Stopping cleanly.")
+                    expiry_reason = "idle"
+                    expired_stop = True
+                    break
+
+                job_count += 1
+                log(f"Preparing ephemeral runner slot #{job_count}...")
+
+                if (self.config.runner_dir / ".runner").exists():
+                    deregister_local_runner(self.config)
+
+                token_res = run_gh(
+                    [
+                        "api",
+                        "--method",
+                        "POST",
+                        f"repos/{self.config.repo}/actions/runners/registration-token",
+                        "--jq",
+                        ".token",
+                    ],
+                    capture=True,
+                )
+                if token_res.returncode != 0:
+                    err("Failed to obtain GitHub runner registration token.")
+                    return 1
+                reg_token = token_res.stdout.strip()
+
+                config_res = subprocess.run(
+                    [
+                        "./config.sh",
+                        "--ephemeral",
+                        "--unattended",
+                        "--replace",
+                        "--url",
+                        f"https://github.com/{self.config.repo}",
+                        "--token",
+                        reg_token,
+                        "--name",
+                        self.config.runner_name,
+                        "--labels",
+                        self.config.runner_label,
+                        "--work",
+                        "_work",
+                    ],
+                    cwd=str(self.config.runner_dir),
+                    check=False,
+                )
+                if config_res.returncode != 0:
+                    err("Runner config.sh failed.")
+                    return config_res.returncode
+
+                self.run_proc = subprocess.Popen(
+                    ["./run.sh"],
+                    cwd=str(self.config.runner_dir),
+                )
+
+                slot_saw_busy = False
+                self.drained_logged = False
+                self.draining_reason = ""
+
+                while self.run_proc is not None and self.run_proc.poll() is None and not self.stopping:
+                    self._poll_control_events(timeout=0)
+                    if self.stopping:
+                        break
+
+                    now = int(time.time())
+                    busy = is_runner_busy(self.config.runner_dir)
+                    if busy:
+                        slot_saw_busy = True
+                        if not self.draining_reason:
+                            self.state.idle_since = now
+
+                    if not self.draining_reason:
+                        if self.state.deadline > 0 and now >= self.state.deadline:
+                            self.draining_reason = "ttl"
+                        elif (
+                            self.state.idle_timeout > 0
+                            and not busy
+                            and now >= self.state.idle_since + self.state.idle_timeout
+                        ):
+                            self.draining_reason = "idle"
+
+                    if self.draining_reason:
+                        if self.enabled:
+                            if self.draining_reason == "idle":
+                                log(
+                                    f"Idle timeout reached; disabling {self.config.var_name}=false "
+                                    "so no new jobs are routed here..."
+                                )
+                            else:
+                                log(
+                                    f"Max time limit reached; disabling {self.config.var_name}=false "
+                                    "so no new jobs are routed here..."
+                                )
+                            if not set_repo_var(self.config, "false"):
+                                warn(f"Failed to set {self.config.var_name}=false!")
+                            self.enabled = False
+                        if busy:
+                            if not self.drained_logged:
+                                log(
+                                    "A job is currently running; waiting for it to finish cleanly "
+                                    "(or run 'extend <dur>' / 'set-idle <dur>' to continue)..."
+                                )
+                                self.drained_logged = True
+                        else:
+                            if self.draining_reason == "idle":
+                                log(
+                                    f"Runner is idle after idle timeout expiry; "
+                                    f"stopping slot #{job_count}..."
+                                )
+                            else:
+                                log(
+                                    f"Runner is idle after max time limit expiry; "
+                                    f"stopping slot #{job_count}..."
+                                )
+                            self._terminate_run_process()
+                            expiry_reason = self.draining_reason
+                            expired_stop = True
+                            break
+
+                    self._poll_control_events(timeout=self.config.poll_interval)
+
+                if self.stopping or expired_stop:
+                    break
+
+                run_exit = 0
+                if self.run_proc is not None:
+                    run_exit = self.run_proc.wait()
+                    self.run_proc = None
+
+                if self.draining_reason:
+                    log(f"Ephemeral job #{job_count} finished during drain; stopping cleanly.")
+                    expiry_reason = self.draining_reason
+                    expired_stop = True
+                    break
+
+                if slot_saw_busy or run_exit == 0:
+                    log(f"Ephemeral job #{job_count} finished.")
+                    now = int(time.time())
+                    self.state.idle_since = max(self.state.idle_since, now)
+                    self.persist_state()
+                    if self.state.idle_timeout > 0:
+                        log(
+                            "Idle timer reset (next idle deadline "
+                            f"{format_local_time(self.state.idle_since + self.state.idle_timeout)})."
+                        )
+                else:
+                    warn(
+                        f"Ephemeral runner slot #{job_count} exited with status {run_exit} "
+                        "without running a job; preserving idle timer."
+                    )
+                    self._poll_control_events(timeout=self.config.poll_interval)
+
+                self._poll_control_events(timeout=0)
+                now = int(time.time())
+                if self.state.deadline > 0 and now >= self.state.deadline:
+                    log(f"Max time limit reached after job #{job_count} finished. Stopping cleanly.")
+                    expiry_reason = "ttl"
+                    expired_stop = True
+                    break
+                if (
+                    self.state.idle_timeout > 0
+                    and now >= self.state.idle_since + self.state.idle_timeout
+                ):
+                    log(f"Idle timeout reached after job #{job_count} finished. Stopping cleanly.")
+                    expiry_reason = "idle"
+                    expired_stop = True
+                    break
+
+            if expired_stop:
+                if expiry_reason == "idle":
+                    log("Session ended due to idle timeout.")
+                else:
+                    log("Session ended due to max time limit.")
+            elif self.max_jobs > 0 and not self.stopping:
+                log(f"Completed requested {self.max_jobs} job(s).")
+            elif self.stopping:
+                exit_code = 130
+        finally:
+            self._cleanup()
+
+        return exit_code
+
+
+def dispatch_control(config: Config, payload: dict[str, Any]) -> int:
+    active = probe_active_socket(config)
+    if active is None:
+        err("No active corvid-macos-runner session found.")
+        return 1
+    _state, sock_path = active
+    try:
+        response = send_control_request(sock_path, payload)
+    except OSError as exc:
+        err(f"Could not reach active corvid-macos-runner control socket: {exc}")
+        return 1
+    except Exception as exc:
+        err(str(exc))
+        return 1
+
+    if not response.get("ok"):
+        err(str(response.get("error", "Control command failed.")))
+        return 1
+    for line in response.get("messages", []):
+        log(str(line))
+    return 0
+
+
+def parse_duration_and_caffeinate(args: list[str], usage: str) -> tuple[str, bool | None] | int:
+    duration_arg = ""
+    caff_override: bool | None = None
+    for arg in args:
+        if arg == "--caffeinate":
+            caff_override = True
+        elif arg == "--no-caffeinate":
+            caff_override = False
+        elif arg in ("-h", "--help"):
+            print(USAGE_TEXT, end="")
+            return 0
+        elif arg.startswith("-"):
+            print(f"Unknown option: {arg}", file=sys.stderr)
+            print(usage, file=sys.stderr)
+            return 2
+        else:
+            if duration_arg:
+                print(usage, file=sys.stderr)
+                return 2
+            duration_arg = arg
+    if not duration_arg:
+        print(usage, file=sys.stderr)
+        return 2
+    return duration_arg, caff_override
+
+
+def cmd_start(config: Config, args: list[str]) -> int:
+    max_jobs = 0
+    ttl_spec = config.default_ttl
+    idle_spec = config.default_idle_timeout
+    caffeinate_opt = True
+    usage = (
+        "Usage: corvid-macos-runner [start] [--ttl <duration>] "
+        "[--idle-timeout <duration>|--no-idle-timeout] [--no-limit] "
+        "[--caffeinate|--no-caffeinate] [--jobs N]"
+    )
+
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--jobs":
+            if i + 1 >= len(args) or not args[i + 1].isdigit():
+                print(usage, file=sys.stderr)
+                return 2
+            max_jobs = int(args[i + 1])
+            i += 2
+        elif arg in ("--ttl", "--duration"):
+            if i + 1 >= len(args):
+                print(usage, file=sys.stderr)
+                return 2
+            ttl_spec = args[i + 1]
+            i += 2
+        elif arg in ("--idle-timeout", "--idle"):
+            if i + 1 >= len(args):
+                print(usage, file=sys.stderr)
+                return 2
+            idle_spec = args[i + 1]
+            i += 2
+        elif arg == "--no-idle-timeout":
+            idle_spec = "0"
+            i += 1
+        elif arg == "--no-limit":
+            ttl_spec = "0"
+            idle_spec = "0"
+            i += 1
+        elif arg == "--caffeinate":
+            caffeinate_opt = True
+            i += 1
+        elif arg == "--no-caffeinate":
+            caffeinate_opt = False
+            i += 1
+        elif arg in ("-h", "--help"):
+            print(USAGE_TEXT, end="")
+            return 0
+        else:
+            print(f"Unknown option: {arg}", file=sys.stderr)
+            print(USAGE_TEXT, end="", file=sys.stderr)
+            return 2
+
+    try:
+        ttl_secs = parse_duration_seconds(ttl_spec)
+        idle_secs = parse_duration_seconds(idle_spec)
+    except ValueError as exc:
+        err(str(exc))
+        return 1
+
+    daemon = RunnerDaemon(
+        config,
+        ttl_secs=ttl_secs,
+        idle_secs=idle_secs,
+        caffeinate_opt=caffeinate_opt,
+        max_jobs=max_jobs,
+    )
+    return daemon.run()
+
+
+def cmd_extend(config: Config, args: list[str]) -> int:
+    parsed = parse_duration_and_caffeinate(
+        args,
+        "Usage: corvid-macos-runner extend <duration> [--caffeinate|--no-caffeinate]",
+    )
+    if isinstance(parsed, int):
+        return parsed
+    duration_arg, caff_override = parsed
+    try:
+        delta = parse_duration_seconds(duration_arg)
+    except ValueError as exc:
+        err(str(exc))
+        return 1
+    if delta <= 0:
+        err("extend duration must be greater than 0.")
+        return 2
+    return dispatch_control(config, {"cmd": "extend", "delta": delta, "caffeinate": caff_override})
+
+
+def cmd_shorten(config: Config, args: list[str]) -> int:
+    if len(args) != 1:
+        print("Usage: corvid-macos-runner shorten <duration>", file=sys.stderr)
+        return 2
+    try:
+        delta = parse_duration_seconds(args[0])
+    except ValueError as exc:
+        err(str(exc))
+        return 1
+    if delta <= 0:
+        err("shorten duration must be greater than 0.")
+        return 2
+    return dispatch_control(config, {"cmd": "shorten", "delta": delta})
+
+
+def cmd_set_ttl(config: Config, args: list[str]) -> int:
+    parsed = parse_duration_and_caffeinate(
+        args,
+        "Usage: corvid-macos-runner set-ttl <duration|0> [--caffeinate|--no-caffeinate]",
+    )
+    if isinstance(parsed, int):
+        return parsed
+    duration_arg, caff_override = parsed
+    try:
+        ttl_secs = parse_duration_seconds(duration_arg)
+    except ValueError as exc:
+        err(str(exc))
+        return 1
+    return dispatch_control(
+        config,
+        {"cmd": "set_ttl", "ttl_secs": ttl_secs, "caffeinate": caff_override},
+    )
+
+
+def cmd_set_idle(config: Config, args: list[str]) -> int:
+    if len(args) != 1:
+        print("Usage: corvid-macos-runner set-idle <duration|0>", file=sys.stderr)
+        return 2
+    if args[0] in ("-h", "--help"):
+        print(USAGE_TEXT, end="")
+        return 0
+    try:
+        idle_secs = parse_duration_seconds(args[0])
+    except ValueError as exc:
+        err(str(exc))
+        return 1
+    return dispatch_control(config, {"cmd": "set_idle", "idle_secs": idle_secs})
+
+
+def cmd_caffeinate(config: Config, args: list[str]) -> int:
+    if len(args) != 1:
+        print("Usage: corvid-macos-runner caffeinate <on|off|status>", file=sys.stderr)
+        return 2
+    action = args[0]
+    if action in ("-h", "--help"):
+        print(USAGE_TEXT, end="")
+        return 0
+    if action == "on":
+        return dispatch_control(config, {"cmd": "caffeinate", "enabled": True})
+    if action == "off":
+        return dispatch_control(config, {"cmd": "caffeinate", "enabled": False})
+    if action == "status":
+        return dispatch_control(config, {"cmd": "caffeinate_status"})
+    print(f"Unknown option: {action}", file=sys.stderr)
+    print("Usage: corvid-macos-runner caffeinate <on|off|status>", file=sys.stderr)
+    return 2
+
+
+def cmd_stop(config: Config, args: list[str]) -> int:
+    mode = "graceful"
+    if len(args) > 1:
+        print("Usage: corvid-macos-runner stop [--now]", file=sys.stderr)
+        return 2
+    if len(args) == 1:
+        if args[0] == "--now":
+            mode = "now"
+        elif args[0] in ("-h", "--help"):
+            print(USAGE_TEXT, end="")
+            return 0
+        else:
+            print(f"Unknown option: {args[0]}", file=sys.stderr)
+            print("Usage: corvid-macos-runner stop [--now]", file=sys.stderr)
+            return 2
+
+    if mode == "now":
+        state = read_state_file(config.state_file)
+        if state is None:
+            err("No active corvid-macos-runner session found.")
+            return 1
+        pid = int(state["PID"])
+        if not is_pid_alive(pid):
+            cleanup_stale_files(config, state)
+            err(f"No active corvid-macos-runner session found (removed stale state for PID {pid}).")
+            return 1
+        log(f"Sending SIGTERM to session PID {pid}...")
+        os.kill(pid, signal.SIGTERM)
+        return 0
+
+    return dispatch_control(config, {"cmd": "stop"})
+
+
+def cmd_off(config: Config) -> int:
+    log(f"Setting {config.var_name}=false on {config.repo}...")
+    if not set_repo_var(config, "false"):
+        return 1
+    log("Deregistering local runner if present...")
+    deregister_local_runner(config)
+    state = read_state_file(config.state_file)
+    if state is not None and not is_pid_alive(state["PID"]):
+        cleanup_stale_files(config, state)
+    log("Done. macOS jobs will use GitHub-hosted macos-latest.")
+    return 0
+
+
+def cmd_status(config: Config) -> int:
+    var_res = run_gh(["variable", "get", config.var_name, "--repo", config.repo], capture=True)
+    var_value = var_res.stdout.strip() if var_res.returncode == 0 else "(unset or unreachable)"
+    log(f"{config.var_name} = {var_value}")
+
+    state = read_state_file(config.state_file)
+    if state is None:
+        if config.state_file.exists():
+            warn(f"Corrupt session state file at {config.state_file}; removing it.")
+            cleanup_stale_files(config)
+        log("Active session: none")
+    elif not is_pid_alive(state["PID"]):
+        log(f"Active session: none (pruned stale session state for exited PID {state['PID']})")
+        cleanup_stale_files(config, state)
+    else:
+        active = probe_active_socket(config)
+        printed = False
+        if active is not None:
+            try:
+                response = send_control_request(active[1], {"cmd": "status"})
+                if response.get("ok"):
+                    for line in response.get("messages", []):
+                        log(str(line))
+                    printed = True
+            except Exception:
+                pass
+        if not printed:
+            for line in format_session_status_lines(state, is_runner_busy(config.runner_dir)):
+                log(line)
+
+    log(f"Registered runners on {config.repo}:")
+    jq_filter = (
+        'if (.runners | length) == 0 then "  (none)" '
+        'else .runners[] | "  - \\(.name) [\\(.status), busy=\\(.busy)] '
+        'labels=\\(.labels | map(.name) | join(","))" end'
+    )
+    runners_res = run_gh(["api", f"repos/{config.repo}/actions/runners", "--jq", jq_filter])
+    if runners_res.returncode != 0:
+        warn("Could not query registered runners.")
+
+    log("Local prerequisites:")
+    check_prereqs(config)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    config = load_config()
+    first = args[0] if args else "start"
+
+    if first == "start":
+        return cmd_start(config, args[1:])
+    if first in (
+        "--jobs",
+        "--ttl",
+        "--duration",
+        "--idle-timeout",
+        "--idle",
+        "--no-idle-timeout",
+        "--no-limit",
+        "--caffeinate",
+        "--no-caffeinate",
+    ):
+        return cmd_start(config, args)
+    if first == "extend":
+        return cmd_extend(config, args[1:])
+    if first == "shorten":
+        return cmd_shorten(config, args[1:])
+    if first == "set-ttl":
+        return cmd_set_ttl(config, args[1:])
+    if first == "set-idle":
+        return cmd_set_idle(config, args[1:])
+    if first == "caffeinate":
+        return cmd_caffeinate(config, args[1:])
+    if first == "stop":
+        return cmd_stop(config, args[1:])
+    if first == "off":
+        return cmd_off(config)
+    if first == "status":
+        return cmd_status(config)
+    if first in ("help", "-h", "--help"):
+        print(USAGE_TEXT, end="")
+        return 0
+
+    print(f"Unknown command: {first}", file=sys.stderr)
+    print(USAGE_TEXT, end="", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
