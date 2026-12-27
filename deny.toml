@@ -3,7 +3,9 @@
 # hard-fail PRs and scheduled runs on security vulnerabilities and unsoundness.
 unmaintained = "workspace"
 yanked = "warn"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0 is transitively required by gpui_platform_linux 0.3.0 (accesskit_unix, ashpd 0.13, atspi) and corvid-desktop (=5.19.0) with no 5.x patch available; zbus 6.x updated to 6.9.0 (tracked in #1110)." },
+]
 
 [licenses]
 # Avoid warning on standard permissive licenses if a transitive dependency drops one.
