@@ -26,21 +26,12 @@ mod tests;
 
 pub async fn connect(
     host: RemoteHost,
-    capabilities: Vec<String>,
     explicit: bool,
     expected_host: Option<&str>,
     prompts: &Prompts,
     progress: impl Fn(&str),
 ) -> Result<(RemoteHost, InteractiveConnection)> {
-    let (host, link) = connect_daemon(
-        host,
-        capabilities.clone(),
-        explicit,
-        expected_host,
-        prompts,
-        &progress,
-    )
-    .await?;
+    let (host, link) = connect_daemon(host, explicit, expected_host, prompts, &progress).await?;
     verify_host(link.session().host_id.as_str(), expected_host)?;
     let host_id = link.session().host_id.clone();
     match evaluate_compatibility(
@@ -111,7 +102,7 @@ pub async fn connect(
             drop(link);
             apply_upgrade(&host, platform, &upgrade, &progress).await?;
             let host = host.with_daemon(platform, DaemonInstallation::Managed);
-            let link = host.interactive(capabilities).await?;
+            let link = host.interactive(Vec::new()).await?;
             verify_host(link.session().host_id.as_str(), Some(&host_id))?;
             Ok((host, link))
         }
@@ -179,14 +170,15 @@ fn should_rediscover_daemon(error: &anyhow::Error, explicit: bool) -> bool {
 
 async fn connect_daemon(
     host: RemoteHost,
-    capabilities: Vec<String>,
     explicit: bool,
     expected_host: Option<&str>,
     prompts: &Prompts,
     progress: impl Fn(&str),
 ) -> Result<(RemoteHost, InteractiveConnection)> {
+    // Rely on version compatibility (evaluate_compatibility) instead of Hello.required_capabilities
+    // so older compatible daemons complete the handshake and optional features stay negotiated.
     if cached_daemon(&host).is_some() {
-        match host.interactive(capabilities.clone()).await {
+        match host.interactive(Vec::new()).await {
             Ok(link) => return Ok((host, link)),
             Err(error) => {
                 if client_too_old(&error) {
@@ -219,11 +211,11 @@ async fn connect_daemon(
             expected_host.is_none(),
             "Corvid is missing on a previously configured host. Verify the connection before reinstalling"
         );
-        return install_and_connect(host, platform, capabilities, prompts, &progress).await;
+        return install_and_connect(host, platform, prompts, &progress).await;
     };
 
     let mut host = host.with_daemon(platform, daemon);
-    let connection_error = match host.interactive(capabilities.clone()).await {
+    let connection_error = match host.interactive(Vec::new()).await {
         Ok(link) => return Ok((host, link)),
         Err(error) => error,
     };
@@ -255,7 +247,7 @@ async fn connect_daemon(
             let error = if stopped {
                 progress("Starting the Corvid daemon…");
                 match host.ensure_daemon(platform, daemon).await {
-                    Ok(()) => match host.interactive(capabilities.clone()).await {
+                    Ok(()) => match host.interactive(Vec::new()).await {
                         Ok(link) => return Ok((host, link)),
                         Err(error) => error,
                     },
@@ -264,14 +256,7 @@ async fn connect_daemon(
                             && expected_host.is_none()
                             && has_fault(&error, "DaemonMissing") =>
                     {
-                        return install_and_connect(
-                            host,
-                            platform,
-                            capabilities,
-                            prompts,
-                            &progress,
-                        )
-                        .await;
+                        return install_and_connect(host, platform, prompts, &progress).await;
                     }
                     Err(error) => error,
                 }
@@ -303,14 +288,13 @@ async fn connect_daemon(
         .await?;
     apply_upgrade(&host, platform, &upgrade, &progress).await?;
     host = host.with_daemon(platform, DaemonInstallation::Managed);
-    let link = host.interactive(capabilities).await?;
+    let link = host.interactive(Vec::new()).await?;
     Ok((host, link))
 }
 
 async fn install_and_connect(
     host: RemoteHost,
     platform: HostPlatform,
-    capabilities: Vec<String>,
     prompts: &Prompts,
     progress: impl Fn(&str),
 ) -> Result<(RemoteHost, InteractiveConnection)> {
@@ -330,7 +314,7 @@ async fn install_and_connect(
     host.ensure_daemon(platform, DaemonInstallation::Managed)
         .await?;
     sync_remote_plugins(&host, platform, DaemonInstallation::Managed, &progress).await;
-    let link = host.interactive(capabilities).await?;
+    let link = host.interactive(Vec::new()).await?;
     Ok((host, link))
 }
 

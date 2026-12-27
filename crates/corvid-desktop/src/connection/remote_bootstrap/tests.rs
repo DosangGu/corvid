@@ -72,14 +72,7 @@ async fn connected_managed_installations_offer_updates() -> Result<()> {
         async move {
             let (sender, mut receiver) = mpsc::unbounded_channel();
             let prompts = Prompts(sender);
-            let connection = super::connect(
-                host,
-                vec!["attach.v1".into(), "render.v1".into()],
-                explicit,
-                expected.as_deref(),
-                &prompts,
-                |_| {},
-            );
+            let connection = super::connect(host, explicit, expected.as_deref(), &prompts, |_| {});
             corvid_async::pin!(connection);
             let mut messages = Vec::new();
             loop {
@@ -132,7 +125,6 @@ async fn connected_managed_installations_offer_updates() -> Result<()> {
     let progress = std::cell::RefCell::new(Vec::new());
     let (_, link) = super::connect(
         managed_host.clone(),
-        vec!["attach.v1".into(), "render.v1".into()],
         false,
         Some(host_id.as_str()),
         &prompts,

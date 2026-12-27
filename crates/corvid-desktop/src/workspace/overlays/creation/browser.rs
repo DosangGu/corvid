@@ -152,7 +152,6 @@ pub(in crate::workspace) fn start(
                         None => {
                             prepare_destination(
                                 &destination,
-                                Vec::new(),
                                 true,
                                 host.as_deref(),
                                 &prompts,
