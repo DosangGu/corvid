@@ -297,7 +297,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "serde",
- "zbus 6.5.0",
+ "zbus 6.9.0",
 ]
 
 [[package]]
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-agent-deck-ui"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-ai-agents"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1270,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-async"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "async-channel",
  "async-io",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-client"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "async-process",
@@ -1311,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-code-guide"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-code-reader"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-core"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-daemon"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-desktop"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1452,7 +1452,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-extension-host"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1479,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-ghostty-vt"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "bitflags 2.13.2",
  "corvid-ghostty-vt-sys",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-ghostty-vt-sys"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "flate2",
  "hex",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-hub"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1518,11 +1518,11 @@ dependencies = [
 
 [[package]]
 name = "corvid-package-desktop"
-version = "0.24.1"
+version = "0.24.2"
 
 [[package]]
 name = "corvid-plugin-sdk"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1541,7 +1541,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-protocol"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "base64",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-sandbox"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -1577,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-tui"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "async-process",
@@ -1609,7 +1609,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-update"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "corvid-protocol",
@@ -1627,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "corvid-vt"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "base64",
@@ -2119,7 +2119,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4293,7 +4293,7 @@ dependencies = [
  "mac-notification-sys",
  "serde",
  "tauri-winrt-notification",
- "zbus 6.5.0",
+ "zbus 6.9.0",
 ]
 
 [[package]]
@@ -4759,7 +4759,7 @@ dependencies = [
  "serde_bytes",
  "sha2",
  "subtle",
- "zbus 6.5.0",
+ "zbus 6.9.0",
  "zeroize",
  "zgvariant",
 ]
@@ -5714,7 +5714,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6439,10 +6439,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7463,7 +7463,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7696,6 +7696,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-numerics"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7805,6 +7811,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -8133,9 +8148,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.5.0"
+version = "6.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a7f9f5dd97fa527c1202ba1cb35d48e07f77d4de8542317c854f7aef22b0668"
+checksum = "e4adc72f1c326825fe21d3f56b348c70f0c300910f33154204b9b661f0803142"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -8144,19 +8159,19 @@ dependencies = [
  "hex",
  "libc",
  "ordered-stream",
- "rustix",
  "serde",
  "serde_repr",
- "socket2",
  "tokio",
  "tracing",
  "uds_windows",
  "uuid",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "winnow 1.0.5",
- "zbus_macros 6.5.0",
+ "zbus_macros 6.9.0",
  "zbus_utils",
  "zcheapstr",
+ "zocket",
+ "zoter",
  "zruntime",
 ]
 
@@ -8201,9 +8216,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.5.0"
+version = "6.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f5aa7f2c4ea81b7ccfb26bafefdb4d1a44dd9d4f82c8426173a3727311743e4"
+checksum = "20a1d9475002d1c9c4384c132dc115c530a26780472885d271202e1c7366e375"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8224,9 +8239,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_utils"
-version = "6.1.0"
+version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af55e52da295311b368c45bcae221f020e28e97a2420360170ce389218e76ec7"
+checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8490,17 +8505,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
-name = "zruntime"
-version = "0.2.4"
+name = "zocket"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac67096b97c00742108c4674db6bb6178adb78c4b66a506b0e4a7a9593aa5d9e"
+checksum = "17f93525a9098423fbb5e6106aec63a65c00ef72ead7e25b8c494b68ba6ce66c"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "zoter"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f443372a23cd604c033c0ada0ac496fab76f72d77bc994ab6a25b71a293bb71b"
+dependencies = [
+ "libc",
+ "tracing",
+ "zocket",
+]
+
+[[package]]
+name = "zruntime"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
 dependencies = [
  "futures-core",
  "futures-io",
- "rustix",
- "socket2",
+ "libc",
  "tracing",
  "windows-sys 0.61.2",
+ "zocket",
 ]
 
 [[package]]
