@@ -172,6 +172,7 @@ pub async fn upgrade_managed(
     if had_same_version {
         fs::hard_link(&installed, &previous_same).context("saving the previous Corvid binary")?;
     }
+    let installed_for_link = installed.clone();
     let mut ops = UnixManagedUpgrade {
         staged,
         installed,
@@ -181,6 +182,7 @@ pub async fn upgrade_managed(
         runtime: &runtime,
     };
     run_managed_upgrade(&mut ops, expected_host, &state).await?;
+    let _ = crate::mcp::update_managed_current_link(&installed_for_link);
     Ok(())
 }
 

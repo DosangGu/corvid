@@ -197,6 +197,16 @@ path_cli() {
     command -v corvid >/dev/null 2>&1 && printf 'corvid\n'
 }
 
+update_current_link() {
+    store_dir="$1/daemon-bin"
+    rel_target="$2/$3/corvidd"
+    tmp_link=$(mktemp "$store_dir/.current.XXXXXXXX" 2>/dev/null) || return 0
+    rm -f -- "$tmp_link"
+    if ln -s -- "$rel_target" "$tmp_link" 2>/dev/null; then
+        mv -f -- "$tmp_link" "$store_dir/current" 2>/dev/null || rm -f -- "$tmp_link"
+    fi
+}
+
 managed_daemon() {
     user=$(id -u) || return 1
     if sdir=$(state_dir 2>/dev/null); then
@@ -291,6 +301,7 @@ case "$1" in
             if ! publish_binary "$stage" "$dest_dir/corvidd"; then
                 private_file "$dest_dir/corvidd" && verify_payload "$dest_dir/corvidd" || exit 74
             fi
+            update_current_link "$sdir" "$target_version" "$arch"
         fi
         ;;
     path)

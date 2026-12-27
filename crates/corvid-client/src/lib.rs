@@ -5,6 +5,8 @@ mod control;
 pub mod daemon_control;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use daemon_control::DaemonStartupExited;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod mcp;
 mod transport;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod view_state;

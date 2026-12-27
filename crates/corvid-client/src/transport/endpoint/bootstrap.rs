@@ -968,6 +968,13 @@ mod tests {
             .join(target)
             .join("corvidd");
         assert_eq!(std::fs::read(&installed_0131).unwrap(), payload);
+        let current_link = xdg_state.join("corvid/daemon-bin/current");
+        assert_eq!(
+            std::fs::read_link(&current_link).unwrap(),
+            std::path::PathBuf::from("0.13.1")
+                .join(target)
+                .join("corvidd")
+        );
 
         // Add multiple SemVer versions; 0.13.2 must win over 0.13.1, 0.13.1-rc.1, and 0.9.0.
         for (ver, tag) in [
