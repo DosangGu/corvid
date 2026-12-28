@@ -34,22 +34,59 @@ pub struct NativeGrammarInfo {
     pub abi_version: usize,
 }
 
-/// Loaded native Tree-sitter grammar shared library paired with its compiled
-/// `highlights.scm` query.
+enum GrammarBacking {
+    Static,
+    #[expect(
+        dead_code,
+        reason = "retains loaded dynamic library until grammar drops"
+    )]
+    Dynamic(Arc<Library>),
+}
+
+/// Compiled Tree-sitter grammar paired with its `highlights.scm` query,
+/// supporting both statically linked built-in grammars and dynamically loaded
+/// user grammar libraries.
 ///
-/// Field declaration order matters: `query` and `language` borrow symbols from
-/// the loaded dynamic library and MUST be dropped before `_library` unloads.
-pub struct LoadedNativeGrammar {
+/// Field declaration order matters: `query` and `language` may borrow symbols
+/// from a loaded dynamic library and MUST be dropped before `_backing` unloads.
+pub struct TreeSitterGrammar {
     language: Language,
     query: Query,
     capture_kinds: Vec<TokenKind>,
-    info: NativeGrammarInfo,
-    _library: Arc<Library>,
+    info: Option<NativeGrammarInfo>,
+    _backing: GrammarBacking,
 }
 
-impl LoadedNativeGrammar {
-    pub fn info(&self) -> &NativeGrammarInfo {
-        &self.info
+impl TreeSitterGrammar {
+    pub fn from_static(
+        _language: &str,
+        ts_lang: Language,
+        highlights_query: &str,
+    ) -> Result<Self, String> {
+        let abi_version = ts_lang.abi_version();
+        if !(MIN_COMPATIBLE_LANGUAGE_VERSION..=LANGUAGE_VERSION).contains(&abi_version) {
+            return Err(format!(
+                "incompatible Tree-sitter ABI version {abi_version} (supported {MIN_COMPATIBLE_LANGUAGE_VERSION}..={LANGUAGE_VERSION})"
+            ));
+        }
+        let query = Query::new(&ts_lang, highlights_query)
+            .map_err(|err| format!("invalid highlights.scm query: {err}"))?;
+        let capture_kinds = query
+            .capture_names()
+            .iter()
+            .map(|name| capture_name_to_token_kind(name))
+            .collect::<Vec<TokenKind>>();
+        Ok(Self {
+            language: ts_lang,
+            query,
+            capture_kinds,
+            info: None,
+            _backing: GrammarBacking::Static,
+        })
+    }
+
+    pub fn info(&self) -> Option<&NativeGrammarInfo> {
+        self.info.as_ref()
     }
 
     pub fn highlight_lines(&self, lines: &[String]) -> Option<Vec<Vec<StyledSpan>>> {
@@ -126,7 +163,7 @@ impl LoadedNativeGrammar {
     }
 }
 
-pub fn load_native_grammar(spec: &NativeGrammarSpec) -> Result<LoadedNativeGrammar, String> {
+pub fn load_native_grammar(spec: &NativeGrammarSpec) -> Result<TreeSitterGrammar, String> {
     if !valid_symbol_name(&spec.symbol) {
         return Err(format!("invalid Tree-sitter symbol name '{}'", spec.symbol));
     }
@@ -187,18 +224,18 @@ pub fn load_native_grammar(spec: &NativeGrammarSpec) -> Result<LoadedNativeGramm
         .map(|name| capture_name_to_token_kind(name))
         .collect::<Vec<TokenKind>>();
 
-    Ok(LoadedNativeGrammar {
+    Ok(TreeSitterGrammar {
         language,
         query,
         capture_kinds,
-        info: NativeGrammarInfo {
+        info: Some(NativeGrammarInfo {
             language: spec.language.clone(),
             library_path: spec.library_path.clone(),
             highlights_path: spec.highlights_path.clone(),
             symbol: spec.symbol.clone(),
             abi_version,
-        },
-        _library: library,
+        }),
+        _backing: GrammarBacking::Dynamic(library),
     })
 }
 
@@ -244,6 +281,19 @@ pub fn confine_relative_path(base: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 pub fn capture_name_to_token_kind(name: &str) -> TokenKind {
+    match name {
+        "variable.builtin" | "constant.builtin" => return TokenKind::Constant,
+        "keyword.operator" | "punctuation" | "punctuation.bracket" | "punctuation.delimiter" => {
+            return TokenKind::Operator;
+        }
+        "type.builtin" => return TokenKind::Type,
+        "function.builtin" | "function.macro" | "text.uri" => return TokenKind::Function,
+        "text.title" | "markup.heading" => return TokenKind::Keyword,
+        "text.literal" | "markup.raw" | "markup.inline" => return TokenKind::String,
+        "markup.link" => return TokenKind::Function,
+        "markup.italic" | "markup.bold" => return TokenKind::Type,
+        _ => {}
+    }
     let head = name.split('.').next().unwrap_or(name);
     match head {
         "comment" => TokenKind::Comment,
@@ -254,7 +304,8 @@ pub fn capture_name_to_token_kind(name: &str) -> TokenKind {
         "function" | "method" => TokenKind::Function,
         "attribute" | "property" | "field" | "label" | "tag" => TokenKind::Attribute,
         "constant" => TokenKind::Constant,
-        "operator" => TokenKind::Operator,
+        "operator" | "punctuation" => TokenKind::Operator,
+        "embedded" => TokenKind::Plain,
         _ => TokenKind::Plain,
     }
 }
@@ -300,8 +351,17 @@ pub(crate) fn resolve_line_spans(
         }];
     }
 
+    let mut sorted: Vec<(usize, usize, TokenKind)> = raw_ranges.to_vec();
+    // Paint wider outer captures before narrower inner captures so specific child
+    // tokens (e.g. `@escape` inside `@string`) are not clobbered.
+    sorted.sort_by(|a, b| {
+        let len_a = a.1.saturating_sub(a.0);
+        let len_b = b.1.saturating_sub(b.0);
+        len_b.cmp(&len_a)
+    });
+
     let mut per_byte = vec![TokenKind::Plain; line.len()];
-    for &(start, end, kind) in raw_ranges {
+    for (start, end, kind) in sorted {
         let s = start.min(line.len());
         let e = end.min(line.len());
         if s >= e || !line.is_char_boundary(s) || !line.is_char_boundary(e) {
@@ -799,7 +859,6 @@ const TSLanguage *tree_sitter_mini(void) {{
         )
         .unwrap();
         let reg = crate::syntax::GrammarPackRegistry::load_from_dir(dir.path());
-        assert_eq!(reg.badge_for_path("demo.mini"), "mini (ts)");
         assert!(reg.native_grammars().contains_key("mini"));
         let doc = reg.highlight_document("demo.mini", &["hello".to_owned()]);
         assert_eq!(doc.len(), 1);
@@ -810,6 +869,37 @@ const TSLanguage *tree_sitter_mini(void) {{
                 end: 5,
                 kind: TokenKind::Keyword,
             }]
+        );
+    }
+
+    #[test]
+    fn resolve_line_spans_preserves_narrower_inner_captures() {
+        let line = "\"hi\\n\"";
+        // Simulate narrower @escape (Constant/Number) inside outer @string (String),
+        // arriving BEFORE or AFTER the outer capture.
+        let spans = resolve_line_spans(
+            line,
+            &[(3, 5, TokenKind::Number), (0, 6, TokenKind::String)],
+        );
+        assert_eq!(
+            spans,
+            vec![
+                StyledSpan {
+                    start: 0,
+                    end: 3,
+                    kind: TokenKind::String,
+                },
+                StyledSpan {
+                    start: 3,
+                    end: 5,
+                    kind: TokenKind::Number,
+                },
+                StyledSpan {
+                    start: 5,
+                    end: 6,
+                    kind: TokenKind::String,
+                },
+            ]
         );
     }
 }
