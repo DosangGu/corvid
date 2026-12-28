@@ -1263,19 +1263,13 @@ pub(crate) fn preview(
     session: Session,
     pane: String,
     surface: Option<Rc<Cell<Option<SurfaceGeometry>>>>,
-    dimmed: bool,
     cx: &App,
 ) -> impl IntoElement {
     let palette = cx.global::<Appearance>().palette();
-    let effective_bg = session
+    let surface_bg = session
         .terminal_colors(&pane)
         .and_then(|colors| colors.background_rgb)
         .unwrap_or(palette.terminal_bg);
-    let surface_bg = if dimmed {
-        paint::dim_pane_background(effective_bg)
-    } else {
-        effective_bg
-    };
     let canvas = canvas(
         move |bounds, window, cx| {
             let family = cx.global::<TerminalFonts>().current().clone();
@@ -1287,12 +1281,11 @@ pub(crate) fn preview(
                 surface.set(Some((bounds, metrics)));
             }
             let grid = metrics.grid(bounds);
-            let mut paint_colors = PaintColors::from_effective(
+            let paint_colors = PaintColors::from_effective(
                 palette.terminal_bg,
                 palette.terminal_fg,
                 session.terminal_colors(&pane).as_ref(),
             );
-            paint_colors.dimmed = dimmed;
             session.resize_preview(&pane, grid);
             let frame = session
                 .preview(&pane, |screen| {

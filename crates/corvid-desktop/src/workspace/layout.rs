@@ -289,12 +289,6 @@ impl WorkspaceView {
                         && self.naming.is_none()
                         && self.creation.is_none()
                         && self.pane_hover.is_hovered(pane);
-                    let close_target = CloseView {
-                        workspace_id: target.workspace_id.clone(),
-                        tab_id: Some(target.tab_id.clone()),
-                        pane_id: Some(target.pane_id.clone()),
-                        ..CloseView::default()
-                    };
                     let plugin_body = if let Some(plugin_view) = self.plugin_panes.get(pane) {
                         div()
                             .flex_1()
@@ -306,37 +300,25 @@ impl WorkspaceView {
                     };
                     let multi_pane =
                         tab_pane_count(inventory, &target.workspace_id, &target.tab_id) > 1;
-                    let show_drag_handle = show_hover_close && ui.can_write() && multi_pane;
-                    let show_drop_zones = !preview_only
-                        && ui.connected
-                        && ui.can_write()
-                        && multi_pane
-                        && cx.has_active_drag();
+                    let focused_pane = multi_pane && selected.pane_id == *pane;
                     let drag_title = if node_title.is_empty() {
                         plugin_meta.view_kind.clone()
                     } else {
                         node_title.to_owned()
                     };
-                    let leaf = leaf
-                        .child(plugin_body)
-                        .when(highlighted, |leaf| {
-                            leaf.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .border_2()
-                                    .border_color(rgb(theme.accent)),
-                            )
-                        })
-                        .when(show_drop_zones, |leaf| {
-                            leaf.children(self.pane_drop_zones(&target, theme, cx))
-                        })
-                        .when(show_drag_handle, |leaf| {
-                            leaf.child(self.pane_hover_drag_handle(&target, drag_title, theme, cx))
-                        })
-                        .when(show_hover_close, |leaf| {
-                            leaf.child(self.pane_hover_close_button(pane, close_target, theme, cx))
-                        });
+                    let leaf = self.decorate_pane_leaf(
+                        leaf.child(plugin_body),
+                        &target,
+                        pane,
+                        drag_title,
+                        ui,
+                        multi_pane,
+                        highlighted,
+                        focused_pane,
+                        show_hover_close,
+                        theme,
+                        cx,
+                    );
                     return region.child(leaf);
                 }
                 if preview_only {
@@ -357,15 +339,10 @@ impl WorkspaceView {
                     && self.naming.is_none()
                     && self.creation.is_none()
                     && self.pane_hover.is_hovered(pane);
-                let drag_target = target.clone();
                 let multi_pane =
-                    tab_pane_count(inventory, &drag_target.workspace_id, &drag_target.tab_id) > 1;
-                let close_target = CloseView {
-                    workspace_id: target.workspace_id.clone(),
-                    tab_id: Some(target.tab_id.clone()),
-                    pane_id: Some(target.pane_id.clone()),
-                    ..CloseView::default()
-                };
+                    tab_pane_count(inventory, &target.workspace_id, &target.tab_id) > 1;
+                let focused_pane = multi_pane && selected.pane_id == *pane;
+                let leaf_target = target.clone();
                 let leaf = leaf
                     .when(active || preview_session.is_some(), |leaf| {
                         leaf.when_some(inventory.exit_status(&target), |leaf, status| {
@@ -392,7 +369,6 @@ impl WorkspaceView {
                                 session,
                                 pane.clone(),
                                 Some(Rc::clone(&surface)),
-                                !highlighted,
                                 cx,
                             ));
                         if ui.connected {
@@ -551,40 +527,82 @@ impl WorkspaceView {
                                     }
                                 }),
                         )
-                    })
-                    .when(highlighted, |leaf| {
-                        leaf.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .border_2()
-                                .border_color(rgb(theme.accent)),
-                        )
-                    })
-                    .when(
-                        !preview_only
-                            && ui.connected
-                            && ui.can_write()
-                            && multi_pane
-                            && cx.has_active_drag(),
-                        |leaf| leaf.children(self.pane_drop_zones(&drag_target, theme, cx)),
-                    )
-                    .when(show_hover_close && ui.can_write() && multi_pane, |leaf| {
-                        let title = tab
-                            .nodes
-                            .get(index)
-                            .map(|n| n.title.clone())
-                            .filter(|t| !t.is_empty())
-                            .unwrap_or_else(|| "Pane".to_owned());
-                        leaf.child(self.pane_hover_drag_handle(&drag_target, title, theme, cx))
-                    })
-                    .when(show_hover_close, |leaf| {
-                        leaf.child(self.pane_hover_close_button(pane, close_target, theme, cx))
                     });
+                let title = tab
+                    .nodes
+                    .get(index)
+                    .map(|n| n.title.clone())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "Pane".to_owned());
+                let leaf = self.decorate_pane_leaf(
+                    leaf,
+                    &leaf_target,
+                    pane,
+                    title,
+                    ui,
+                    multi_pane,
+                    highlighted,
+                    focused_pane,
+                    show_hover_close,
+                    theme,
+                    cx,
+                );
                 region.child(leaf)
             }
             None => region,
         }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn decorate_pane_leaf(
+        &self,
+        leaf: Stateful<Div>,
+        target: &ViewSelection,
+        pane: &str,
+        drag_title: String,
+        ui: &Ui,
+        multi_pane: bool,
+        highlighted: bool,
+        focused_pane: bool,
+        show_hover_close: bool,
+        theme: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let show_drag_handle = show_hover_close && ui.can_write() && multi_pane;
+        let show_drop_zones = ui.connected && ui.can_write() && multi_pane && cx.has_active_drag();
+        let close_target = CloseView {
+            workspace_id: target.workspace_id.clone(),
+            tab_id: Some(target.tab_id.clone()),
+            pane_id: Some(target.pane_id.clone()),
+            ..CloseView::default()
+        };
+        leaf.when(highlighted, |leaf| {
+            leaf.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .border_2()
+                    .border_color(rgb(theme.accent)),
+            )
+        })
+        .when(!highlighted && focused_pane, |leaf| {
+            leaf.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .border_1()
+                    .border_color(rgb(theme.accent)),
+            )
+        })
+        .when(show_drop_zones, |leaf| {
+            leaf.children(self.pane_drop_zones(target, theme, cx))
+        })
+        .when(show_drag_handle, |leaf| {
+            leaf.child(self.pane_hover_drag_handle(target, drag_title, theme, cx))
+        })
+        .when(show_hover_close, |leaf| {
+            leaf.child(self.pane_hover_close_button(pane, close_target, theme, cx))
+        })
     }
 
     fn pane_hover_drag_handle(
@@ -895,7 +913,6 @@ impl WorkspaceView {
                 session,
                 pane.to_owned(),
                 None,
-                false,
                 cx,
             ))
         } else {
