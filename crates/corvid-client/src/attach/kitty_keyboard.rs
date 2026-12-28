@@ -291,7 +291,7 @@ fn strip_event_type_from_csi(raw: &[u8], modifiers: Modifiers) -> Vec<u8> {
         if matches!(first, "2" | "3" | "5" | "6") && final_byte == b'~' {
             return format!("\x1b[{first}~").into_bytes();
         }
-        if first == "1" && matches!(final_byte, b'P' | b'Q' | b'R' | b'S') {
+        if first == "1" && matches!(final_byte, b'P'..=b'S') {
             return vec![0x1b, b'O', final_byte];
         }
     }
