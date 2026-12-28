@@ -26,7 +26,6 @@ pub struct PaintColors {
     pub dim_foreground: u32,
     pub cursor: Option<u32>,
     pub palette: [u32; 256],
-    pub dimmed: bool,
 }
 
 impl Default for PaintColors {
@@ -37,7 +36,6 @@ impl Default for PaintColors {
             dim_foreground: DIM_FOREGROUND,
             cursor: None,
             palette: default_palette_256(None),
-            dimmed: false,
         }
     }
 }
@@ -72,7 +70,6 @@ impl PaintColors {
             dim_foreground: dim_foreground(foreground, background),
             cursor,
             palette,
-            dimmed: false,
         }
     }
 }
@@ -224,7 +221,7 @@ impl Default for Style {
 }
 
 impl Style {
-    fn from_cell(cell: &Cell, colors: &PaintColors, frame_bg: u32) -> Self {
+    fn from_cell(cell: &Cell, colors: &PaintColors) -> Self {
         let mut fg = color(cell.style.fg, colors.foreground, &colors.palette);
         let mut bg = color(cell.style.bg, colors.background, &colors.palette);
         if cell.style.inverse {
@@ -240,19 +237,10 @@ impl Style {
                 dim_foreground(fg, bg)
             };
         }
-        let mut underline_color = match cell.style.underline_color {
+        let underline_color = match cell.style.underline_color {
             Color::Default => None,
             other => Some(color(other, fg, &colors.palette)),
         };
-        if colors.dimmed {
-            fg = dim_pane_color(fg, frame_bg);
-            bg = if bg == colors.background {
-                frame_bg
-            } else {
-                dim_pane_color(bg, frame_bg)
-            };
-            underline_color = underline_color.map(|color| dim_pane_color(color, frame_bg));
-        }
         Self {
             fg,
             bg,
@@ -270,24 +258,6 @@ fn dim_foreground(fg: u32, bg: u32) -> u32 {
     let [_, fr, fg, fb] = fg.to_be_bytes();
     let [_, br, bg, bb] = bg.to_be_bytes();
     u32::from_be_bytes([0, fr.midpoint(br), fg.midpoint(bg), fb.midpoint(bb)])
-}
-
-fn blend_rgb(color: u32, target: u32, numerator: u32) -> u32 {
-    let keep = 256 - numerator;
-    let [_, r1, g1, b1] = color.to_be_bytes();
-    let [_, r2, g2, b2] = target.to_be_bytes();
-    let mix = |a: u8, b: u8| ((u32::from(a) * keep + u32::from(b) * numerator + 128) >> 8) as u8;
-    u32::from_be_bytes([0, mix(r1, r2), mix(g1, g2), mix(b1, b2)])
-}
-
-/// Subtle 12.5% darkening toward black so inactive split panes sit slightly recessed.
-pub fn dim_pane_background(bg: u32) -> u32 {
-    blend_rgb(bg, 0x000000, 32)
-}
-
-/// Pull inactive split pane foreground and cell colors ~30% toward the dimmed background.
-fn dim_pane_color(color: u32, dimmed_bg: u32) -> u32 {
-    blend_rgb(color, dimmed_bg, 77)
 }
 
 impl Frame {
@@ -310,11 +280,7 @@ impl Frame {
         if screen.reverse_video {
             std::mem::swap(&mut colors.foreground, &mut colors.background);
         }
-        let frame_bg = if colors.dimmed {
-            dim_pane_background(colors.background)
-        } else {
-            colors.background
-        };
+        let frame_bg = colors.background;
         let (rows, cols) = screen.size();
         let mut spans: Vec<Span> = Vec::new();
         for row in 0..rows.get().min(grid.rows.get()) {
@@ -325,7 +291,7 @@ impl Frame {
                 if cell.is_wide_continuation() {
                     continue;
                 }
-                let mut style = Style::from_cell(cell, &colors, frame_bg);
+                let mut style = Style::from_cell(cell, &colors);
                 if selection.is_some_and(|selection| selection.contains(&(row, col))) {
                     style.bg = 0x2e3642;
                     if style.fg == style.bg {
@@ -1032,35 +998,6 @@ mod tests {
         );
         assert!(frame.cursor.is_none());
         assert_eq!(frame.ime_cursor, Some((0, 3)));
-    }
-
-    #[test]
-    fn dimmed_pane_colors_darken_themes_and_pull_foreground_and_cell_backgrounds() {
-        assert_eq!(dim_pane_background(0x1c1c20), 0x19191c);
-        assert_eq!(dim_pane_background(0x141312), 0x121110);
-        assert_eq!(dim_pane_background(0x0e1014), 0x0c0e12);
-
-        let grid = Grid::new(1, 5);
-        let mut decoder = corvid_protocol::ansi_screen::Decoder::new(grid.rows, grid.cols);
-        decoder.process(b"A\x1b[48;2;96;52;20mB\x1b[0m");
-
-        let active_colors = PaintColors::from_effective(BACKGROUND, FOREGROUND, None);
-        let active = Frame::with_colors(decoder.screen(), grid, None, active_colors);
-        assert_eq!(active.background, BACKGROUND);
-        assert_eq!(active.spans.len(), 2);
-        assert_eq!(active.spans[0].style.fg, FOREGROUND);
-        assert_eq!(active.spans[0].style.bg, BACKGROUND);
-        assert_eq!(active.spans[1].style.bg, 0x603414);
-
-        let mut dimmed_colors = active_colors;
-        dimmed_colors.dimmed = true;
-        let dimmed = Frame::with_colors(decoder.screen(), grid, None, dimmed_colors);
-        assert_eq!(dimmed.background, 0x19191c);
-        // Trailing blank cell with default background is skipped cleanly against frame_bg.
-        assert_eq!(dimmed.spans.len(), 2);
-        assert_eq!(dimmed.spans[0].style.fg, 0x9c9c9f);
-        assert_eq!(dimmed.spans[0].style.bg, 0x19191c);
-        assert_eq!(dimmed.spans[1].style.bg, 0x4b2c16);
     }
 
     #[test]
