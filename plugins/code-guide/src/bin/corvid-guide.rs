@@ -30,8 +30,6 @@ struct Options {
 enum GuideCommand {
     /// Run the JSON-RPC 2.0 MCP server over stdio.
     Mcp,
-    /// Read the active reading request for the current workspace.
-    GetReadingRequest,
     /// Create a walkthrough from JSON payload.
     CreateWalkthrough {
         #[arg(long)]
@@ -59,20 +57,6 @@ enum GuideCommand {
     },
     /// Read the user's current Code Reader context.
     GetReaderContext,
-    /// List line-anchored question pins for a session.
-    ListQuestions {
-        #[arg(long)]
-        session_id: Uuid,
-    },
-    /// Mark a user question pin as resolved.
-    ResolveQuestion {
-        #[arg(long)]
-        session_id: Uuid,
-        #[arg(long)]
-        question_id: String,
-        #[arg(long)]
-        answer: Option<String>,
-    },
 }
 
 fn main() -> Result<()> {
@@ -91,10 +75,6 @@ fn main() -> Result<()> {
             let stdin = io::stdin().lock();
             let stdout = io::stdout().lock();
             serve_mcp_stdio(stdin, stdout, default_ws, default_pane, &transport)
-        }
-        GuideCommand::GetReadingRequest => {
-            let ws = default_ws.ok_or_else(|| anyhow::anyhow!("CORVID_WORKSPACE_ID not set"))?;
-            print_json(transport.call("get_reading_request", json!({ "workspace_id": ws }))?)
         }
         GuideCommand::CreateWalkthrough { json } => {
             let payload: Value = serde_json::from_str(&json)?;
@@ -136,21 +116,6 @@ fn main() -> Result<()> {
             let ws = default_ws.ok_or_else(|| anyhow::anyhow!("CORVID_WORKSPACE_ID not set"))?;
             print_json(transport.call("get_reader_context", json!({ "workspace_id": ws }))?)
         }
-        GuideCommand::ListQuestions { session_id } => {
-            print_json(transport.call("list_user_questions", json!({ "session_id": session_id }))?)
-        }
-        GuideCommand::ResolveQuestion {
-            session_id,
-            question_id,
-            answer,
-        } => print_json(transport.call(
-            "resolve_user_question",
-            json!({
-                "session_id": session_id,
-                "question_id": question_id,
-                "answer": answer,
-            }),
-        )?),
     }
 }
 

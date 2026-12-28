@@ -8,8 +8,7 @@ use cosmic_text::Weight;
 use crate::canvas::{OffscreenCanvas, TextRenderer, mix_rgb};
 use crate::syntax::{GrammarPackRegistry, StyledSpan, TokenKind, token_color};
 use crate::ui::{
-    ButtonVariant, STATUS_H, UiRect, compute_viewer_shell, draw_badge_pill, draw_button,
-    draw_scrollbar,
+    ButtonVariant, STATUS_H, UiRect, compute_viewer_shell, draw_button, draw_scrollbar,
 };
 
 pub const READ_PAGE_BYTES: u32 = 128 * 1024;
@@ -567,11 +566,6 @@ impl FileViewerModel {
             .as_ref()
             .map(|s| s.path.as_str())
             .unwrap_or("No file opened");
-        let syntax_badge = self
-            .state
-            .as_ref()
-            .map(|s| grammars.badge_for_path(&s.path))
-            .unwrap_or_else(|| "plain".to_owned());
 
         // Leave breathing room on the far right for Desktop's floating pane close button (`×`).
         let mut right_x = header.x + header.w - 34;
@@ -633,29 +627,7 @@ impl FileViewerModel {
             reload: reload_rect,
         };
 
-        let est_badge_w =
-            text_renderer.measure_text_weight(&syntax_badge, 11.0, true, Weight::MEDIUM) + 20;
-        let title_right = if right_x - est_badge_w > 136 {
-            let badge_x = right_x - est_badge_w;
-            let badge_fill = mix_rgb(surface, accent, 38);
-            let badge_border = mix_rgb(border, accent, 120);
-            draw_badge_pill(
-                &mut canvas,
-                text_renderer,
-                badge_x,
-                header.y + 10,
-                22,
-                &syntax_badge,
-                None,
-                accent,
-                badge_fill,
-                Some(badge_border),
-                true,
-            );
-            badge_x - 8
-        } else {
-            right_x - 6
-        };
+        let title_right = right_x - 6;
 
         let title_clip_w = (title_right - 14).max(0);
         if title_clip_w > 16 {

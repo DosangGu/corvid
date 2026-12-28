@@ -55,7 +55,6 @@ pub struct ReaderShellLayout {
     pub banner: Option<UiRect>,
     pub body: UiRect,
     pub code_area: UiRect,
-    pub questions_drawer: Option<UiRect>,
     pub status_bar: Option<UiRect>,
 }
 
@@ -64,7 +63,6 @@ pub fn compute_reader_shell(
     height_px: u32,
     show_header: bool,
     has_banner: bool,
-    questions_drawer_open: bool,
 ) -> ReaderShellLayout {
     let mut tree: TaffyTree<()> = TaffyTree::new();
     let top_bar_node = show_header.then(|| {
@@ -101,19 +99,6 @@ pub fn compute_reader_shell(
         .expect("taffy leaf")
     });
 
-    let drawer_h = ((height_px as f32) * 0.38).clamp(112.0, 220.0);
-    let drawer_node = (show_header && questions_drawer_open).then(|| {
-        tree.new_leaf(Style {
-            size: Size {
-                width: percent(1.0),
-                height: length(drawer_h.min((height_px as f32 - 96.0).max(80.0))),
-            },
-            flex_shrink: 0.0,
-            ..Style::default()
-        })
-        .expect("taffy leaf")
-    });
-
     let code_node = tree
         .new_leaf(Style {
             flex_grow: 1.0,
@@ -129,11 +114,6 @@ pub fn compute_reader_shell(
         })
         .expect("taffy leaf");
 
-    let mut body_children = Vec::with_capacity(2);
-    body_children.push(code_node);
-    if let Some(d) = drawer_node {
-        body_children.push(d);
-    }
     let body_node = tree
         .new_with_children(
             Style {
@@ -150,7 +130,7 @@ pub fn compute_reader_shell(
                 },
                 ..Style::default()
             },
-            &body_children,
+            &[code_node],
         )
         .expect("taffy body");
 
@@ -196,7 +176,6 @@ pub fn compute_reader_shell(
     let bx = body_layout.location.x;
     let by = body_layout.location.y;
     let code_area = UiRect::from_taffy(tree.layout(code_node).unwrap(), bx, by);
-    let questions_drawer = drawer_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), bx, by));
     let status_bar = status_node.map(|n| UiRect::from_taffy(tree.layout(n).unwrap(), 0.0, 0.0));
 
     ReaderShellLayout {
@@ -204,9 +183,119 @@ pub fn compute_reader_shell(
         banner,
         body,
         code_area,
-        questions_drawer,
         status_bar,
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompanionHeaderSlots {
+    pub title_max_x: i32,
+    pub step_prev: Option<UiRect>,
+    pub step_label: Option<UiRect>,
+    pub step_next: Option<UiRect>,
+    pub fold_toggle: Option<UiRect>,
+    pub diff_toggle: Option<UiRect>,
+    pub follow_toggle: Option<UiRect>,
+    pub layout_flip: Option<UiRect>,
+    pub layout_swap: Option<UiRect>,
+}
+
+/// Priority-tiered responsive layout for the companion header bar.
+///
+/// Tier 1 (always visible when active): file path + `< 1/N >` stepper + `Follow`
+/// Tier 2 (medium width): `Full/Focus` + `Diff`
+/// Tier 3 (wide): `Flip` + `Swap`
+pub fn layout_companion_header(
+    top_bar: UiRect,
+    step_label_width: i32,
+    fold_width: Option<i32>,
+    diff_width: Option<i32>,
+    follow_width: i32,
+) -> CompanionHeaderSlots {
+    const LEFT_PAD: i32 = 14;
+    const MIN_TITLE_W: i32 = 88;
+    const RIGHT_CHROME_PAD: i32 = 54;
+    const BTN_H: i32 = 24;
+    const GAP: i32 = 6;
+
+    let btn_y = top_bar.y + 10;
+    let right_edge = (top_bar.x + top_bar.w - RIGHT_CHROME_PAD).max(top_bar.x + LEFT_PAD);
+    let min_left_limit = (top_bar.x + LEFT_PAD + MIN_TITLE_W).min(right_edge);
+
+    // Reserve Tier 1 controls first so narrow panes never hide step navigation or Follow.
+    let mut tier1_w = follow_width;
+    let stepper_w = if step_label_width > 0 {
+        22 + step_label_width + 22 + 8
+    } else {
+        0
+    };
+    if stepper_w > 0 {
+        tier1_w += GAP + stepper_w;
+    }
+
+    let available_controls = (right_edge - min_left_limit).max(0);
+    let mut rem_extra = (available_controls - tier1_w).max(0);
+
+    let show_diff = diff_width.filter(|&w| {
+        if rem_extra >= w + GAP {
+            rem_extra -= w + GAP;
+            true
+        } else {
+            false
+        }
+    });
+    let show_fold = fold_width.filter(|&w| {
+        if rem_extra >= w + GAP {
+            rem_extra -= w + GAP;
+            true
+        } else {
+            false
+        }
+    });
+    let layout_w = 22 + 2 + 22;
+    let show_layout = rem_extra >= layout_w + GAP;
+
+    let mut rx = right_edge;
+    let mut slots = CompanionHeaderSlots::default();
+
+    if show_layout {
+        let swap_r = UiRect::new(rx - 22, btn_y, 22, BTN_H);
+        let flip_r = UiRect::new(swap_r.x - 24, btn_y, 22, BTN_H);
+        slots.layout_swap = Some(swap_r);
+        slots.layout_flip = Some(flip_r);
+        rx = flip_r.x - GAP;
+    }
+
+    if rx - follow_width >= top_bar.x + LEFT_PAD {
+        let follow_r = UiRect::new(rx - follow_width, btn_y, follow_width, BTN_H);
+        slots.follow_toggle = Some(follow_r);
+        rx = follow_r.x - GAP;
+    }
+
+    if let Some(dw) = show_diff {
+        let diff_r = UiRect::new(rx - dw, btn_y, dw, BTN_H);
+        slots.diff_toggle = Some(diff_r);
+        rx = diff_r.x - GAP;
+    }
+
+    if let Some(fw) = show_fold {
+        let fold_r = UiRect::new(rx - fw, btn_y, fw, BTN_H);
+        slots.fold_toggle = Some(fold_r);
+        rx = fold_r.x - GAP;
+    }
+
+    if stepper_w > 0 && rx - stepper_w >= top_bar.x + LEFT_PAD {
+        let next_r = UiRect::new(rx - 22, btn_y, 22, BTN_H);
+        let label_r = UiRect::new(next_r.x - step_label_width, btn_y, step_label_width, BTN_H);
+        let prev_r = UiRect::new(label_r.x - 22, btn_y, 22, BTN_H);
+        slots.step_next = Some(next_r);
+        slots.step_label = Some(label_r);
+        slots.step_prev = Some(prev_r);
+        rx = prev_r.x - GAP;
+    }
+
+    slots.title_max_x = rx.max(top_bar.x + LEFT_PAD);
+    slots
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -570,27 +659,52 @@ mod tests {
     #[test]
     fn reader_shell_is_chrome_free_in_setup_and_full_width_in_companion() {
         for (w, h) in [(300u32, 400u32), (640, 480), (1280, 900)] {
-            let setup = compute_reader_shell(w, h, false, false, false);
+            let setup = compute_reader_shell(w, h, false, false);
             assert!(setup.top_bar.is_none());
             assert!(setup.banner.is_none());
-            assert!(setup.questions_drawer.is_none());
             assert!(setup.status_bar.is_none());
             assert_eq!(setup.body, UiRect::new(0, 0, w as i32, h as i32));
 
-            let companion = compute_reader_shell(w, h, true, true, true);
+            let companion = compute_reader_shell(w, h, true, true);
             assert_eq!(companion.top_bar.unwrap().h, TOP_BAR_H);
             assert_eq!(companion.banner.unwrap().h, BANNER_H);
             assert_eq!(companion.code_area.w, w as i32);
-            assert!(companion.questions_drawer.is_some());
             assert_eq!(companion.status_bar.unwrap().h, STATUS_H);
             assert_non_overlapping(&[
                 companion.top_bar.unwrap(),
                 companion.banner.unwrap(),
                 companion.code_area,
-                companion.questions_drawer.unwrap(),
                 companion.status_bar.unwrap(),
             ]);
         }
+    }
+
+    #[test]
+    fn companion_header_keeps_tier1_stepper_visible_on_narrow_panes() {
+        let narrow = layout_companion_header(
+            UiRect::new(0, 0, 340, TOP_BAR_H),
+            36,
+            Some(52),
+            Some(46),
+            72,
+        );
+        assert!(narrow.step_prev.is_some());
+        assert!(narrow.step_next.is_some());
+        assert!(narrow.follow_toggle.is_some());
+        assert!(narrow.layout_flip.is_none());
+
+        let wide = layout_companion_header(
+            UiRect::new(0, 0, 720, TOP_BAR_H),
+            36,
+            Some(52),
+            Some(46),
+            72,
+        );
+        assert!(wide.step_prev.is_some());
+        assert!(wide.fold_toggle.is_some());
+        assert!(wide.diff_toggle.is_some());
+        assert!(wide.layout_flip.is_some());
+        assert!(wide.layout_swap.is_some());
     }
 
     #[test]

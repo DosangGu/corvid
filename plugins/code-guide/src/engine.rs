@@ -5,12 +5,10 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::protocol::{
-    ANCHOR_SNAP_WINDOW_LINES, AddUserQuestionPayload, CodeCallout, CodePointer, CodeSpotlight,
-    CreateWalkthroughPayload, FocusCodePayload, MAX_ANNOTATIONS_PER_STEP,
-    MAX_MARKDOWN_BYTES_PER_STEP, MAX_QUESTIONS_PER_SESSION, MAX_SESSION_JSON_BYTES, MAX_SESSIONS,
-    MAX_STEPS_PER_SESSION, ReadingRequest, ReadingScope, ReadingSession,
-    ResolveUserQuestionPayload, SetReadingRequestPayload, SetStepCompletedPayload,
-    UpsertStepPayload, UserQuestionPin, UserReadingContext, WalkthroughStep,
+    ANCHOR_SNAP_WINDOW_LINES, CodeCallout, CodePointer, CodeSpotlight, CreateWalkthroughPayload,
+    FocusCodePayload, MAX_ANNOTATIONS_PER_STEP, MAX_MARKDOWN_BYTES_PER_STEP,
+    MAX_SESSION_JSON_BYTES, MAX_SESSIONS, MAX_STEPS_PER_SESSION, ReadingScope, ReadingSession,
+    UpsertStepPayload, UserReadingContext, WalkthroughStep,
 };
 
 pub trait WorkspaceFileReader {
@@ -115,7 +113,6 @@ pub fn snap_line_anchor(
 
 #[derive(Default)]
 pub struct CodeGuideEngine {
-    requests: BTreeMap<Uuid, ReadingRequest>,
     contexts: BTreeMap<Uuid, UserReadingContext>,
     sessions: BTreeMap<Uuid, ReadingSession>,
     quick_sessions: BTreeMap<Uuid, Uuid>,
@@ -129,31 +126,6 @@ pub struct FocusCodeOutcome {
 }
 
 impl CodeGuideEngine {
-    pub fn set_reading_request(
-        &mut self,
-        payload: SetReadingRequestPayload,
-    ) -> Result<ReadingRequest, EngineError> {
-        if payload.instruction.trim().is_empty() || payload.instruction.len() > 8 * 1024 {
-            return Err(EngineError::InvalidArgument(
-                "instruction must be between 1 and 8192 bytes".into(),
-            ));
-        }
-        let req = ReadingRequest {
-            workspace_id: payload.workspace_id,
-            scope: payload.scope,
-            instruction: payload.instruction,
-            provider_id: payload.provider_id,
-            agent_pane_id: payload.agent_pane_id,
-            updated_unix_ms: now_unix_ms(),
-        };
-        self.requests.insert(payload.workspace_id, req.clone());
-        Ok(req)
-    }
-
-    pub fn get_reading_request(&self, workspace_id: Uuid) -> Option<ReadingRequest> {
-        self.requests.get(&workspace_id).cloned()
-    }
-
     pub fn create_walkthrough(
         &mut self,
         payload: CreateWalkthroughPayload,
@@ -203,7 +175,6 @@ impl CodeGuideEngine {
             summary: payload.summary,
             steps: verified_steps,
             spotlight,
-            questions: Vec::new(),
             updated_unix_ms: now,
         };
         ensure_session_size(&session)?;
@@ -297,7 +268,6 @@ impl CodeGuideEngine {
                         summary: None,
                         steps: Vec::new(),
                         spotlight: None,
-                        questions: Vec::new(),
                         updated_unix_ms: now_unix_ms(),
                     };
                     self.insert_session(quick_session);
@@ -366,93 +336,6 @@ impl CodeGuideEngine {
 
     pub fn get_reader_context(&self, workspace_id: Uuid) -> Option<UserReadingContext> {
         self.contexts.get(&workspace_id).cloned()
-    }
-
-    pub fn add_user_question(
-        &mut self,
-        payload: AddUserQuestionPayload,
-    ) -> Result<UserQuestionPin, EngineError> {
-        if payload.question.trim().is_empty() || payload.question.len() > 4 * 1024 {
-            return Err(EngineError::InvalidArgument(
-                "question must be between 1 and 4096 bytes".into(),
-            ));
-        }
-        let session = self
-            .sessions
-            .get_mut(&payload.session_id)
-            .ok_or_else(|| EngineError::NotFound("reading session not found".into()))?;
-        if session.questions.len() >= MAX_QUESTIONS_PER_SESSION {
-            return Err(EngineError::ResourceExhausted(format!(
-                "session exceeds max {MAX_QUESTIONS_PER_SESSION} questions"
-            )));
-        }
-        let pin = UserQuestionPin {
-            id: format!("q-{}", Uuid::new_v4().simple()),
-            session_id: payload.session_id,
-            relative_path: payload.relative_path,
-            start_line: payload.start_line.max(1),
-            end_line: payload.end_line.max(payload.start_line.max(1)),
-            question: payload.question,
-            answer: None,
-            resolved: false,
-            created_unix_ms: now_unix_ms(),
-        };
-        let mut next = session.clone();
-        next.questions.push(pin.clone());
-        next.updated_unix_ms = pin.created_unix_ms;
-        ensure_session_size(&next)?;
-        *session = next;
-        Ok(pin)
-    }
-
-    pub fn list_user_questions(
-        &self,
-        session_id: Uuid,
-    ) -> Result<Vec<UserQuestionPin>, EngineError> {
-        self.sessions
-            .get(&session_id)
-            .map(|s| s.questions.clone())
-            .ok_or_else(|| EngineError::NotFound("reading session not found".into()))
-    }
-
-    pub fn resolve_user_question(
-        &mut self,
-        payload: ResolveUserQuestionPayload,
-    ) -> Result<UserQuestionPin, EngineError> {
-        let session = self
-            .sessions
-            .get_mut(&payload.session_id)
-            .ok_or_else(|| EngineError::NotFound("reading session not found".into()))?;
-        let Some(pin) = session
-            .questions
-            .iter_mut()
-            .find(|q| q.id == payload.question_id)
-        else {
-            return Err(EngineError::NotFound("question not found".into()));
-        };
-        pin.resolved = true;
-        if payload.answer.is_some() {
-            pin.answer = payload.answer;
-        }
-        let out = pin.clone();
-        session.updated_unix_ms = now_unix_ms();
-        Ok(out)
-    }
-
-    pub fn set_step_completed(
-        &mut self,
-        payload: SetStepCompletedPayload,
-    ) -> Result<ReadingSession, EngineError> {
-        let session = self
-            .sessions
-            .get_mut(&payload.session_id)
-            .ok_or_else(|| EngineError::NotFound("reading session not found".into()))?;
-        let Some(step) = session.steps.iter_mut().find(|s| s.id == payload.step_id) else {
-            return Err(EngineError::NotFound("step not found".into()));
-        };
-        step.completed = payload.completed;
-        session.updated_unix_ms = now_unix_ms();
-        Ok(session.clone())
     }
 
     fn verify_step(
@@ -624,7 +507,6 @@ mod tests {
                         },
                         secondary_targets: Vec::new(),
                         callouts: Vec::new(),
-                        completed: false,
                     }],
                 },
                 &files,
@@ -764,7 +646,6 @@ mod tests {
                     collapsed: false,
                 })
                 .collect(),
-            completed: false,
         };
 
         assert!(

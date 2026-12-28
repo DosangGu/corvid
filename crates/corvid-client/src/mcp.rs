@@ -37,8 +37,7 @@ are absent), proceed with a normal text response.
    edge cases -> tests).
 2. Call `create_walkthrough` with ordered steps and verified line anchors.
 3. Advance `focus_code` as you explain each step, and check `get_reader_context`
-   or `list_user_questions` if the user inspects another file or pins a
-   line-anchored question.
+   if the user inspects another file.
 "#;
 
 #[derive(Clone, Debug)]
