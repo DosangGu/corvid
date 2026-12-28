@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/corvid-tui.svg)](https://crates.io/crates/corvid-tui)
 [![GitHub Release](https://img.shields.io/github/v/release/DosangGu/corvid)](https://github.com/DosangGu/corvid/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20%2F%20GPL--3.0--or--later-blue.svg)](https://github.com/DosangGu/corvid/blob/main/README.md#license)
-[![Rust](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](https://github.com/DosangGu/corvid/blob/main/rust-toolchain.toml)
+[![Rust](https://img.shields.io/crates/msrv/corvid-tui.svg)](https://github.com/DosangGu/corvid/blob/main/Cargo.toml)
 
 Corvid is a terminal multiplexer for coding agents. A background daemon manages
 workspaces, tabs, and split panes and keeps shells running when clients detach.
