@@ -1,3 +1,4 @@
+pub mod builtin;
 pub mod native;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,15 +8,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub use native::{
-    LoadedNativeGrammar, MAX_GRAMMAR_NATIVE_BYTES, MAX_HIGHLIGHTS_QUERY_BYTES,
-    MAX_TREE_SITTER_PARSE_BYTES, NativeGrammarInfo, NativeGrammarSpec, confine_relative_path,
+    MAX_GRAMMAR_NATIVE_BYTES, MAX_HIGHLIGHTS_QUERY_BYTES, MAX_TREE_SITTER_PARSE_BYTES,
+    NativeGrammarInfo, NativeGrammarSpec, TreeSitterGrammar, confine_relative_path,
     default_symbol_for_language, load_native_grammar,
 };
 
 pub const ENV_GRAMMARS_DIR: &str = "CORVID_GRAMMARS_DIR";
 pub const MAX_GRAMMAR_JSON_BYTES: u64 = 256 * 1024;
-pub const MAX_GRAMMAR_WASM_BYTES: u64 = 8 * 1024 * 1024;
-const WASM_MAGIC: &[u8; 8] = b"\0asm\x01\0\0\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -169,27 +168,20 @@ pub struct DeclarativeGrammar {
     pub attribute_prefix: Option<String>,
 }
 
-/// Metadata for a user-installed Tree-sitter WASM grammar pack (`tree-sitter-<lang>.wasm`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WasmGrammarInfo {
-    pub language: String,
-    pub path: PathBuf,
-    pub size_bytes: u64,
-    pub has_highlights_query: bool,
-}
-
 #[derive(Default)]
 pub struct GrammarPackRegistry {
     declarative: BTreeMap<String, DeclarativeGrammar>,
-    native_loaded: BTreeMap<String, LoadedNativeGrammar>,
+    native_loaded: BTreeMap<String, TreeSitterGrammar>,
     native_info: BTreeMap<String, NativeGrammarInfo>,
-    ext_to_lang: BTreeMap<String, String>,
-    wasm_packs: BTreeMap<String, WasmGrammarInfo>,
+    builtin_loaded: BTreeMap<String, TreeSitterGrammar>,
+    ext_to_user_lang: BTreeMap<String, String>,
+    ext_to_builtin_lang: BTreeMap<String, String>,
 }
 
 impl GrammarPackRegistry {
     pub fn load_from_default_dirs() -> Self {
         let mut registry = Self::default();
+        registry.load_builtins();
         for dir in default_grammar_dirs() {
             registry.merge_from_dir(&dir);
         }
@@ -202,49 +194,49 @@ impl GrammarPackRegistry {
         registry
     }
 
-    pub fn native_grammars(&self) -> &BTreeMap<String, NativeGrammarInfo> {
-        &self.native_info
+    fn load_builtins(&mut self) {
+        for (lang, extensions, grammar) in builtin::load_builtin_grammars() {
+            for ext in extensions {
+                self.ext_to_builtin_lang
+                    .insert((*ext).to_owned(), lang.clone());
+            }
+            self.builtin_loaded.insert(lang, grammar);
+        }
     }
 
-    pub fn wasm_packs(&self) -> &BTreeMap<String, WasmGrammarInfo> {
-        &self.wasm_packs
+    pub fn native_grammars(&self) -> &BTreeMap<String, NativeGrammarInfo> {
+        &self.native_info
     }
 
     pub fn declarative_grammars(&self) -> &BTreeMap<String, DeclarativeGrammar> {
         &self.declarative
     }
 
-    pub fn badge_for_path(&self, path: &str) -> String {
-        if is_diff_path(path) {
-            return "diff".to_owned();
-        }
-        if let Some(ext) = extension_for_path(path) {
-            if let Some(lang) = self.ext_to_lang.get(&ext) {
-                if self.native_loaded.contains_key(lang) {
-                    return format!("{lang} (ts)");
-                }
-                if self.wasm_packs.contains_key(lang) {
-                    return format!("{lang} (wasm)");
-                }
-                return lang.clone();
-            }
-            if let Some(wasm) = self.wasm_packs.get(&ext) {
-                return format!("{} (wasm detected)", wasm.language);
-            }
-        }
-        "plain".to_owned()
-    }
-
     pub fn highlight_document(&self, path: &str, lines: &[String]) -> Vec<Vec<StyledSpan>> {
         if is_diff_path(path) {
             return lines.iter().map(|line| highlight_diff_line(line)).collect();
         }
-        if let Some(ext) = extension_for_path(path)
-            && let Some(lang) = self.ext_to_lang.get(&ext)
-            && let Some(native) = self.native_loaded.get(lang)
-            && let Some(spans) = native.highlight_lines(lines)
-        {
-            return spans;
+        if let Some(ext) = extension_for_path(path) {
+            // Precedence: User Dynamic Native > User Declarative JSON > Built-in Tree-sitter.
+            if let Some(lang) = self.ext_to_user_lang.get(&ext) {
+                if let Some(native) = self.native_loaded.get(lang)
+                    && let Some(spans) = native.highlight_lines(lines)
+                {
+                    return spans;
+                }
+                if let Some(grammar) = self.declarative.get(lang) {
+                    return lines
+                        .iter()
+                        .map(|line| tokenize_declarative(line, grammar))
+                        .collect();
+                }
+            }
+            if let Some(lang) = self.ext_to_builtin_lang.get(&ext)
+                && let Some(builtin) = self.builtin_loaded.get(lang)
+                && let Some(spans) = builtin.highlight_lines(lines)
+            {
+                return spans;
+            }
         }
         lines
             .iter()
@@ -259,7 +251,7 @@ impl GrammarPackRegistry {
         let Some(ext) = extension_for_path(path) else {
             return plain_span(line);
         };
-        let Some(lang) = self.ext_to_lang.get(&ext) else {
+        let Some(lang) = self.ext_to_user_lang.get(&ext) else {
             return plain_span(line);
         };
         let Some(grammar) = self.declarative.get(lang) else {
@@ -344,11 +336,13 @@ impl GrammarPackRegistry {
         let Ok(loaded) = load_native_grammar(&spec) else {
             return;
         };
-        let info = loaded.info().clone();
+        let Some(info) = loaded.info().cloned() else {
+            return;
+        };
         for item in &exts {
             let normalized = item.trim().trim_start_matches('.').to_ascii_lowercase();
             if !normalized.is_empty() && normalized.len() <= 16 {
-                self.ext_to_lang.insert(normalized, lang.clone());
+                self.ext_to_user_lang.insert(normalized, lang.clone());
             }
         }
         self.native_info.insert(lang.clone(), info);
@@ -447,7 +441,7 @@ impl GrammarPackRegistry {
             for item in &grammar.extensions {
                 let normalized = item.trim().trim_start_matches('.').to_ascii_lowercase();
                 if !normalized.is_empty() && normalized.len() <= 16 {
-                    self.ext_to_lang
+                    self.ext_to_user_lang
                         .entry(normalized)
                         .or_insert_with(|| lang.clone());
                 }
@@ -494,30 +488,6 @@ impl GrammarPackRegistry {
                 highlights_path,
                 extensions,
             });
-        } else if ext.eq_ignore_ascii_case("wasm") {
-            let Some(size) = validate_wasm_header(path, MAX_GRAMMAR_WASM_BYTES) else {
-                return;
-            };
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                return;
-            };
-            let lang = stem
-                .strip_prefix("tree-sitter-")
-                .unwrap_or(stem)
-                .to_ascii_lowercase();
-            if lang.is_empty() || lang.len() > 48 {
-                return;
-            }
-            let has_highlights_query = subdir_lang.is_some();
-            self.wasm_packs.insert(
-                lang.clone(),
-                WasmGrammarInfo {
-                    language: lang,
-                    path: path.to_path_buf(),
-                    size_bytes: size,
-                    has_highlights_query,
-                },
-            );
         }
     }
 }
@@ -599,18 +569,6 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     let mut buf = Vec::with_capacity(meta.len() as usize);
     file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
     (buf.len() as u64 <= max_bytes).then_some(buf)
-}
-
-fn validate_wasm_header(path: &Path, max_bytes: u64) -> Option<u64> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 8 || meta.len() > max_bytes
-    {
-        return None;
-    }
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut header = [0u8; 8];
-    file.read_exact(&mut header).ok()?;
-    (&header == WASM_MAGIC).then_some(meta.len())
 }
 
 fn extension_for_path(path: &str) -> Option<String> {
@@ -771,7 +729,6 @@ mod tests {
     #[test]
     fn defaults_to_plain_text_and_highlights_diffs() {
         let reg = GrammarPackRegistry::default();
-        assert_eq!(reg.badge_for_path("src/main.rs"), "plain");
         assert_eq!(
             reg.highlight_line("src/main.rs", "fn main() {}"),
             vec![StyledSpan {
@@ -780,7 +737,6 @@ mod tests {
                 kind: TokenKind::Plain
             }]
         );
-        assert_eq!(reg.badge_for_path("changes.diff"), "diff");
         assert_eq!(
             reg.highlight_line("changes.diff", "+added line")[0].kind,
             TokenKind::DiffAdd
@@ -796,7 +752,40 @@ mod tests {
     }
 
     #[test]
-    fn loads_declarative_and_validates_tree_sitter_wasm_packs_rejecting_symlinks() {
+    fn bundled_treesitter_grammars_highlight_common_languages() {
+        let reg = GrammarPackRegistry::load_from_default_dirs();
+        for (path, lines) in [
+            (
+                "src/main.rs",
+                vec!["fn main() { let x = \"hi\\n\"; }".to_owned()],
+            ),
+            (
+                "src/app.ts",
+                vec!["export function greet(name: string): number { return 1; }".to_owned()],
+            ),
+            (
+                "src/app.py",
+                vec!["def greet(name): return \"ok\"".to_owned()],
+            ),
+            (
+                "config.json",
+                vec!["{\"enabled\": true, \"count\": 42}".to_owned()],
+            ),
+            (
+                "Cargo.toml",
+                vec!["[package]\nname = \"corvid\"".to_owned()],
+            ),
+        ] {
+            let doc = reg.highlight_document(path, &lines);
+            assert!(
+                doc.iter().flatten().any(|s| s.kind != TokenKind::Plain),
+                "expected syntax highlighting for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn loads_declarative_and_overrides_builtins_while_rejecting_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let rs_dir = dir.path().join("rust");
         std::fs::create_dir_all(&rs_dir).unwrap();
@@ -812,13 +801,6 @@ mod tests {
             }"##,
         )
         .unwrap();
-        let mut valid_wasm = WASM_MAGIC.to_vec();
-        valid_wasm.extend_from_slice(&[0u8; 16]);
-        std::fs::write(rs_dir.join("tree-sitter-rust.wasm"), &valid_wasm).unwrap();
-        std::fs::write(rs_dir.join("highlights.scm"), "(identifier) @variable\n").unwrap();
-
-        // Invalid wasm header must be ignored.
-        std::fs::write(dir.path().join("tree-sitter-bad.wasm"), b"not-wasm-data").unwrap();
 
         #[cfg(unix)]
         {
@@ -832,15 +814,13 @@ mod tests {
             std::os::unix::fs::symlink(&ext_json, dir.path().join("ext.json")).unwrap();
         }
 
-        let reg = GrammarPackRegistry::load_from_dir(dir.path());
-        assert_eq!(reg.badge_for_path("src/main.rs"), "rust (wasm)");
-        assert!(reg.wasm_packs().contains_key("rust"));
-        assert!(reg.wasm_packs()["rust"].has_highlights_query);
-        assert!(!reg.wasm_packs().contains_key("bad"));
+        let mut reg = GrammarPackRegistry::default();
+        reg.load_builtins();
+        reg.merge_from_dir(dir.path());
         assert!(!reg.declarative_grammars().contains_key("ext"));
 
-        let spans = reg.highlight_line("src/main.rs", "fn foo() // comment");
-        assert!(spans.iter().any(|s| s.kind == TokenKind::Keyword));
-        assert!(spans.iter().any(|s| s.kind == TokenKind::Comment));
+        let spans = reg.highlight_document("src/main.rs", &["fn foo() // comment".to_owned()]);
+        assert!(spans[0].iter().any(|s| s.kind == TokenKind::Keyword));
+        assert!(spans[0].iter().any(|s| s.kind == TokenKind::Comment));
     }
 }
