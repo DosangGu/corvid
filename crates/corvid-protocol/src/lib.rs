@@ -93,6 +93,7 @@ pub const WORKSPACE_MEDIATION_CAPABILITY: &str = "corvid.workspace_mediation.v1"
 pub const REMOTE_SERVICE_BUS_CAPABILITY: &str = "corvid.remote_service_bus.v1";
 pub const REMOTE_SERVICE_EVENTS_CAPABILITY: &str = "remote_service_events.v1";
 pub const PLUGIN_PANES_CAPABILITY: &str = "plugin_panes.v1";
+pub const CONTROL_PLUGIN_PANES_CAPABILITY: &str = "control_plugin_panes.v1";
 pub use extension::{
     MAX_DYNAMIC_COMMANDS_PER_PLUGIN, MAX_GIT_OUTPUT_BYTES, MAX_HTTP_DOMAINS_PER_PLUGIN,
     MAX_LAUNCHER_ARGV_BYTES, MAX_LAUNCHER_ARGV_ITEMS, MAX_PLUGIN_PANE_CLIPBOARD_BYTES,

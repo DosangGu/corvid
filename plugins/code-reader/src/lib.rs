@@ -20,8 +20,7 @@ use uuid::Uuid;
 
 use crate::canvas::TextRenderer;
 use crate::reader::{
-    CODE_READER_VIEW_KIND, CodeReaderModel, CodeReaderPaneState, ContentView, ReaderAction,
-    call_guide_json,
+    CODE_READER_VIEW_KIND, CodeReaderModel, CodeReaderPaneState, ReaderAction, call_guide_json,
 };
 use crate::syntax::GrammarPackRegistry;
 
@@ -53,15 +52,6 @@ fn host_matches(event_host: Option<Uuid>, pane_host: Option<Uuid>) -> bool {
     event_host.is_none() || pane_host == event_host
 }
 
-fn file_pane_title(path: &str) -> String {
-    let file = path.rsplit('/').next().unwrap_or(path);
-    if file.is_empty() {
-        "Code Reader".to_owned()
-    } else {
-        format!("Code Reader · {file}")
-    }
-}
-
 pub struct CodeReaderApp {
     client: HostClient,
     events: HostEventReceiver,
@@ -70,7 +60,6 @@ pub struct CodeReaderApp {
     mounted: HashMap<Uuid, MountedPane>,
     subscribed_guide_hosts: BTreeSet<Option<Uuid>>,
     cached_guides: HashMap<(Option<Uuid>, Uuid), CachedGuideState>,
-    auto_open_in_flight: BTreeSet<(Option<Uuid>, Uuid)>,
 }
 
 impl CodeReaderApp {
@@ -87,7 +76,6 @@ impl CodeReaderApp {
             mounted: HashMap::new(),
             subscribed_guide_hosts: BTreeSet::new(),
             cached_guides: HashMap::new(),
-            auto_open_in_flight: BTreeSet::new(),
         }
     }
 
@@ -121,6 +109,7 @@ impl CodeReaderApp {
                 if action_id == "open_code_reader" || action_id == "open_file_viewer" =>
             {
                 let _ = self.client.open_plugin_pane(OpenPluginPaneRequest {
+                    target_plugin_id: None,
                     view_kind: CODE_READER_VIEW_KIND.to_owned(),
                     title: Some("Code Reader".to_owned()),
                     state_json: None,
@@ -251,42 +240,6 @@ impl CodeReaderApp {
             .map(|entry| entry.workspace_id)
     }
 
-    fn maybe_auto_open(
-        &mut self,
-        host_id: Option<Uuid>,
-        workspace_id: Uuid,
-        source_pane_id: Option<Uuid>,
-        title: Option<String>,
-    ) {
-        if self.auto_open_in_flight.contains(&(host_id, workspace_id)) {
-            return;
-        }
-        let Ok(state_json) = serde_json::to_string(&CodeReaderPaneState {
-            host_id,
-            workspace_id,
-            session_id: None,
-            view: ContentView::Code,
-        }) else {
-            return;
-        };
-        if self
-            .client
-            .open_plugin_pane(OpenPluginPaneRequest {
-                view_kind: CODE_READER_VIEW_KIND.to_owned(),
-                title,
-                state_json: Some(state_json),
-                target: PaneOpenTarget::ReuseOrSplit,
-                host_id,
-                workspace_id: Some(workspace_id),
-                focus: false,
-                source_pane_id,
-            })
-            .is_ok()
-        {
-            self.auto_open_in_flight.insert((host_id, workspace_id));
-        }
-    }
-
     fn handle_guide_event(&mut self, host_id: Option<Uuid>, topic: &str, payload: &[u8]) {
         let mut to_present = Vec::new();
         match topic {
@@ -313,22 +266,6 @@ impl CodeReaderApp {
                         entry.dirty = true;
                         to_present.push(id);
                     }
-                }
-                if to_present.is_empty() {
-                    let title = session
-                        .spotlight
-                        .as_ref()
-                        .map(|s| file_pane_title(&s.target.relative_path))
-                        .or_else(|| {
-                            (!session.title.trim().is_empty())
-                                .then(|| format!("Code Reader · {}", session.title.trim()))
-                        });
-                    self.maybe_auto_open(
-                        host_id,
-                        session.workspace_id,
-                        session.source_pane_id,
-                        title,
-                    );
                 }
             }
             TOPIC_SPOTLIGHT_CHANGED => {
@@ -382,16 +319,6 @@ impl CodeReaderApp {
                     entry.model.sync_pane_title(id, &self.client);
                     entry.dirty = true;
                     to_present.push(id);
-                }
-                if to_present.is_empty()
-                    && let Some(ws) = ws_id
-                {
-                    self.maybe_auto_open(
-                        host_id,
-                        ws,
-                        spot.source_pane_id,
-                        Some(file_pane_title(&spot.target.relative_path)),
-                    );
                 }
             }
             _ => {}
@@ -596,8 +523,6 @@ impl CodeReaderApp {
             .or_else(|| reader_state.as_ref().map(|s| s.workspace_id))
             .unwrap_or(info.workspace_id);
 
-        self.auto_open_in_flight.remove(&(host_opt, ws_id));
-        self.auto_open_in_flight.remove(&(None, ws_id));
         self.ensure_guide_subscription(None);
         if host_opt.is_some() {
             self.ensure_guide_subscription(host_opt);
@@ -904,24 +829,20 @@ mod tests {
             TOPIC_SPOTLIGHT_CHANGED,
             &serde_json::to_vec(&bg_spot).unwrap(),
         );
-        {
-            let opened = mediator.opened_panes.lock().unwrap();
-            assert_eq!(opened.len(), 1);
-            assert_eq!(opened[0].0, CODE_READER_PLUGIN_ID);
-            assert_eq!(opened[0].1.view_kind, CODE_READER_VIEW_KIND);
-            assert_eq!(
-                opened[0].1.target,
-                corvid_protocol::wire::PaneOpenTarget::ReuseOrSplit as i32
-            );
-            assert!(!opened[0].1.focus);
-            assert_eq!(
-                opened[0].1.source_pane_id.as_deref(),
-                Some(caller_pane.to_string().as_str())
-            );
-        }
+        assert!(
+            mediator.opened_panes.lock().unwrap().is_empty(),
+            "code-reader no longer auto-opens panes; code-guide owns pane opening"
+        );
 
-        // Attaching the newly opened pane consumes the cached standalone spotlight.
+        // Attaching a pane opened for that workspace consumes the cached standalone spotlight.
         let bg_instance = Uuid::new_v4();
+        let bg_state_json = serde_json::to_string(&CodeReaderPaneState {
+            host_id: Some(host_id),
+            workspace_id: bg_ws,
+            session_id: None,
+            view: crate::reader::ContentView::Code,
+        })
+        .unwrap();
         handle
             .attach_plugin_pane(
                 CODE_READER_PLUGIN_ID,
@@ -933,7 +854,7 @@ mod tests {
                     pane_id: Uuid::new_v4().to_string(),
                     view_kind: CODE_READER_VIEW_KIND.into(),
                     title: None,
-                    state_json: Some(opened_state_json(&mediator)),
+                    state_json: Some(bg_state_json),
                     theme: Some(PaneThemePalette {
                         background_rgb: 0x18181b,
                         surface_rgb: 0x222228,
@@ -1289,14 +1210,6 @@ mod tests {
         drop(app);
         drop(stop_tx);
         server_thread.join().unwrap().unwrap();
-    }
-
-    fn opened_state_json(mediator: &MockMediator) -> String {
-        mediator.opened_panes.lock().unwrap()[0]
-            .1
-            .state_json
-            .clone()
-            .expect("auto-open includes state_json")
     }
 
     fn recv_frame_for(

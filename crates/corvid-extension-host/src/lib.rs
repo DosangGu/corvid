@@ -36,9 +36,10 @@ pub use installer::{
     uninstall_plugin, validate_sha256_hex,
 };
 pub use manifest::{
-    CommandContribution, MAX_MANIFEST_BYTES, MAX_PANES_PER_PLUGIN_MANIFEST, MAX_PLUGINS,
-    PaneContribution, PluginContributions, PluginEntrypoint, PluginKind, PluginManifest,
-    PluginScope, PluginTrust, SCHEMA_VERSION, SandboxConfig, SandboxProfile, SettingsContribution,
+    CommandContribution, CompanionPaneTarget, MAX_MANIFEST_BYTES, MAX_PANES_PER_PLUGIN_MANIFEST,
+    MAX_PLUGINS, PaneContribution, PluginContributions, PluginEntrypoint, PluginKind,
+    PluginManifest, PluginScope, PluginTrust, SCHEMA_VERSION, SandboxConfig, SandboxProfile,
+    SettingsContribution,
 };
 pub use permissions::{CapabilityBoundary, PermissionTargetScope, PluginPermission};
 #[cfg(feature = "plugin-runtime")]

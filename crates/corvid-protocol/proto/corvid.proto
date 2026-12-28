@@ -161,6 +161,9 @@ message Envelope {
     // Host-mediated workspace SCM (gh) queries (tags 293..=294)
     WorkspaceScmQueryRequest workspace_scm_query_request = 293;
     WorkspaceScmQueryResponse workspace_scm_query_response = 294;
+
+    // Daemon-authoritative plugin pane placement over control.sock (tag 295)
+    ControlOpenPluginPane control_open_plugin_pane = 295;
   }
 }
 
@@ -1467,6 +1470,19 @@ message OpenPluginPane {
   optional string workspace_id = 6;
   bool focus = 7;
   optional string source_pane_id = 8;
+  optional string target_plugin_id = 9;
+}
+
+message ControlOpenPluginPane {
+  string plugin_id = 1;
+  string view_kind = 2;
+  optional string title = 3;
+  optional string state_json = 4;
+  PaneOpenTarget target = 5;
+  optional string host_id = 6;
+  string workspace_id = 7;
+  optional string source_pane_id = 8;
+  SplitAxis split_axis = 9;
 }
 
 message PluginPaneOpened {

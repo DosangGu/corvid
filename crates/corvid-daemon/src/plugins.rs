@@ -393,7 +393,11 @@ impl DaemonPlugins {
             host_id,
             epoch,
         )?;
-        ext_handle.set_mediator(Arc::new(DaemonMediator { host_id, metadata }));
+        ext_handle.set_mediator(Arc::new(DaemonMediator {
+            host_id,
+            metadata,
+            workspaces: Arc::clone(&workspaces),
+        }));
         ext_handle.set_hub(hub_handle.clone(), Arc::new(UnavailableActions));
 
         let (hub_stop, hub_stop_rx) = async_channel::bounded(1);
@@ -641,9 +645,63 @@ fn host_label() -> String {
 struct DaemonMediator {
     host_id: Uuid,
     metadata: MetadataView,
+    workspaces: Arc<Workspaces>,
 }
 
 impl ExtensionHostMediator for DaemonMediator {
+    fn open_plugin_pane(
+        &self,
+        caller_plugin_id: &str,
+        req: corvid_protocol::wire::OpenPluginPane,
+    ) -> Result<corvid_protocol::wire::PluginPaneOpened, ProtocolFault> {
+        if let Some(raw_host) = req.host_id.as_deref() {
+            let requested = Uuid::parse_str(raw_host)
+                .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid host_id"))?;
+            if requested != self.host_id {
+                return Err(ProtocolFault::new(
+                    "HostMismatch",
+                    &format!(
+                        "target host '{requested}' does not match daemon host '{}'",
+                        self.host_id
+                    ),
+                ));
+            }
+        }
+        let workspace_raw = req
+            .workspace_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ProtocolFault::new("InvalidArgument", "workspace_id is required"))?;
+        let workspace_id = Uuid::parse_str(workspace_raw)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid workspace_id"))?;
+        let source_pane_id = req
+            .source_pane_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid source_pane_id"))?;
+        let target = corvid_protocol::wire::PaneOpenTarget::try_from(req.target)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid target"))?;
+        let loc =
+            self.workspaces
+                .open_plugin_pane_blocking(crate::workspaces::OpenPluginPaneSpec {
+                    plugin_id: caller_plugin_id.to_owned(),
+                    view_kind: req.view_kind,
+                    title: req.title,
+                    state_json: req.state_json,
+                    workspace_id,
+                    source_pane_id,
+                    target,
+                    split_axis: corvid_core::layout::Axis::Horizontal,
+                })?;
+        Ok(corvid_protocol::wire::PluginPaneOpened {
+            pane_id: loc.pane.to_string(),
+            tab_id: loc.tab.to_string(),
+            workspace_id: loc.workspace.to_string(),
+            host_id: self.host_id.to_string(),
+        })
+    }
     fn workspace_host(&self, workspace_id: &str) -> Option<Uuid> {
         crate::workspaces::io::resolve_workspace_root(&self.metadata, workspace_id)
             .ok()

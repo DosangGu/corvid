@@ -339,6 +339,23 @@ impl WorkspaceView {
         }
     }
 
+    pub(crate) fn focus_plugin_pane_selection(
+        &mut self,
+        target: ViewSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_overlays(cx);
+        window.activate_window();
+        let selected_matches =
+            self.session.as_ref().and_then(|s| s.ui().selected).as_ref() == Some(&target);
+        if !selected_matches {
+            self.select(target, false, window, cx);
+        } else {
+            self.focus_terminal(window, cx);
+        }
+    }
+
     pub(in crate::workspace) fn run_mcp_setup(
         &mut self,
         agent: &'static str,
@@ -488,6 +505,7 @@ impl WorkspaceView {
                 workspace_id: Some(workspace_id.to_string()),
                 focus: true,
                 source_pane_id: Some(selected.pane_id.clone()),
+                target_plugin_id: None,
             },
             reply_tx,
             window,

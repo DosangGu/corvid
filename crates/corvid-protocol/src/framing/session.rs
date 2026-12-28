@@ -341,7 +341,8 @@ impl Session {
                 | Body::WorkspaceScmQueryRequest(_)
                 | Body::CallService(_)
                 | Body::SubscribeRemoteService(_)
-                | Body::UnsubscribeRemoteService(_),
+                | Body::UnsubscribeRemoteService(_)
+                | Body::ControlOpenPluginPane(_),
             ) => Ok(body),
             (PeerRole::Tui, Body::Attach(attach)) => {
                 match AttachRole::try_from(attach.requested_role) {

@@ -307,7 +307,30 @@ fn workspaces_local_hostname() -> Option<&'static str> {
         .as_deref()
 }
 
+pub(crate) struct OpenPluginPaneSpec {
+    pub(crate) plugin_id: String,
+    pub(crate) view_kind: String,
+    pub(crate) title: Option<String>,
+    pub(crate) state_json: Option<String>,
+    pub(crate) workspace_id: Uuid,
+    pub(crate) source_pane_id: Option<Uuid>,
+    pub(crate) target: corvid_protocol::wire::PaneOpenTarget,
+    pub(crate) split_axis: corvid_core::layout::Axis,
+}
+
 impl Workspaces {
+    pub(crate) async fn open_plugin_pane(&self, spec: OpenPluginPaneSpec) -> Reply<Location> {
+        self.registry
+            .request(move |registry| apply_open_plugin_pane(registry, spec))
+            .await
+    }
+
+    pub(crate) fn open_plugin_pane_blocking(&self, spec: OpenPluginPaneSpec) -> Reply<Location> {
+        self.registry
+            .request_blocking(move |registry| apply_open_plugin_pane(registry, spec))
+            .unwrap_or_else(|| Err(ProtocolFault::new("Offline", "workspace registry stopped")))
+    }
+
     pub(crate) async fn rename_tab(&self, active: &Active, name: String) -> Reply<()> {
         let tab = active.view().location.tab;
         self.rename_tab_at(active, tab, name).await
@@ -2589,6 +2612,209 @@ fn invalid_layout() -> ProtocolFault {
         "InvalidMessage",
         "invalid workspace label, tab label, or layout size",
     )
+}
+
+fn find_pane_in_node(node: &corvid_core::layout::Node, target_pane: Uuid) -> Option<Uuid> {
+    match node {
+        corvid_core::layout::Node::Pane { id, .. } => (*id == target_pane).then_some(*id),
+        corvid_core::layout::Node::Split { children, .. } => children
+            .iter()
+            .find_map(|child| find_pane_in_node(child, target_pane)),
+    }
+}
+
+fn find_pane_in_workspace(
+    workspace: &corvid_core::layout::Workspace,
+    pane_id: Uuid,
+) -> Option<Location> {
+    workspace.tabs.iter().find_map(|tab| {
+        find_pane_in_node(&tab.root, pane_id).map(|pane| Location {
+            workspace: workspace.id,
+            tab: tab.id,
+            pane,
+        })
+    })
+}
+
+fn find_plugin_pane_in_node(
+    node: &corvid_core::layout::Node,
+    plugin_id: &str,
+    view_kind: &str,
+) -> Option<Uuid> {
+    match node {
+        corvid_core::layout::Node::Pane {
+            id,
+            content: corvid_core::layout::PaneContent::Plugin(spec),
+            ..
+        } if spec.plugin_id == plugin_id && spec.view_kind == view_kind => Some(*id),
+        corvid_core::layout::Node::Pane { .. } => None,
+        corvid_core::layout::Node::Split { children, .. } => children
+            .iter()
+            .find_map(|child| find_plugin_pane_in_node(child, plugin_id, view_kind)),
+    }
+}
+
+fn find_plugin_pane_in_tab(
+    workspace_id: Uuid,
+    tab: &corvid_core::layout::Tab,
+    plugin_id: &str,
+    view_kind: &str,
+) -> Option<Location> {
+    find_plugin_pane_in_node(&tab.root, plugin_id, view_kind).map(|pane| Location {
+        workspace: workspace_id,
+        tab: tab.id,
+        pane,
+    })
+}
+
+fn first_pane_in_node(node: &corvid_core::layout::Node) -> Option<Uuid> {
+    match node {
+        corvid_core::layout::Node::Pane { id, .. } => Some(*id),
+        corvid_core::layout::Node::Split { children, .. } => {
+            children.iter().find_map(first_pane_in_node)
+        }
+    }
+}
+
+fn first_pane_in_workspace(workspace: &corvid_core::layout::Workspace) -> Option<Location> {
+    workspace.tabs.iter().find_map(|tab| {
+        first_pane_in_node(&tab.root).map(|pane| Location {
+            workspace: workspace.id,
+            tab: tab.id,
+            pane,
+        })
+    })
+}
+
+fn apply_open_plugin_pane(registry: &mut Registry, spec: OpenPluginPaneSpec) -> Reply<Location> {
+    if !corvid_protocol::valid_plugin_id(&spec.plugin_id)
+        || !corvid_protocol::valid_view_kind(&spec.view_kind)
+        || spec
+            .title
+            .as_deref()
+            .is_some_and(|t| !corvid_protocol::valid_plugin_pane_title(t))
+        || spec
+            .state_json
+            .as_deref()
+            .is_some_and(|s| !corvid_protocol::valid_plugin_pane_state_json(s))
+    {
+        return Err(ProtocolFault::new(
+            "InvalidArgument",
+            "invalid plugin pane open fields",
+        ));
+    }
+
+    let mut layout = registry.metadata.layout();
+    let workspace = layout
+        .workspaces
+        .iter()
+        .find(|ws| ws.id == spec.workspace_id)
+        .ok_or_else(|| ProtocolFault::new("NotFound", "target workspace does not exist"))?;
+
+    let pane_spec = corvid_core::layout::PluginPaneSpec {
+        plugin_id: spec.plugin_id.clone(),
+        view_kind: spec.view_kind.clone(),
+        title: spec.title.clone(),
+        state_json: spec.state_json.clone(),
+        status_summary: None,
+    };
+
+    let map_layout_err = |_| {
+        ProtocolFault::new(
+            "InvalidArgument",
+            "could not update workspace layout for plugin pane",
+        )
+    };
+
+    match spec.target {
+        corvid_protocol::wire::PaneOpenTarget::NewTab => {
+            let tab_label = spec.title.clone().unwrap_or_else(|| spec.view_kind.clone());
+            let loc = Arc::make_mut(&mut layout)
+                .add_plugin_tab(spec.workspace_id, tab_label, None, pane_spec)
+                .map_err(map_layout_err)?;
+            registry.publish_layout(layout, Vec::new());
+            Ok(loc)
+        }
+        corvid_protocol::wire::PaneOpenTarget::SplitHorizontal
+        | corvid_protocol::wire::PaneOpenTarget::SplitVertical
+        | corvid_protocol::wire::PaneOpenTarget::Unspecified => {
+            let axis = if matches!(
+                spec.target,
+                corvid_protocol::wire::PaneOpenTarget::SplitVertical
+            ) {
+                corvid_core::layout::Axis::Vertical
+            } else {
+                corvid_core::layout::Axis::Horizontal
+            };
+            let anchor = spec
+                .source_pane_id
+                .and_then(|pane_id| find_pane_in_workspace(workspace, pane_id))
+                .or_else(|| first_pane_in_workspace(workspace))
+                .ok_or_else(|| ProtocolFault::new("NotFound", "workspace has no panes to split"))?;
+            let loc = Arc::make_mut(&mut layout)
+                .split_plugin_pane(anchor, axis, pane_spec)
+                .map_err(map_layout_err)?;
+            registry.publish_layout(layout, Vec::new());
+            Ok(loc)
+        }
+        corvid_protocol::wire::PaneOpenTarget::ReuseOrSplit => {
+            if let Some(source_id) = spec.source_pane_id
+                && let Some(source_loc) = find_pane_in_workspace(workspace, source_id)
+            {
+                if let Some(tab) = workspace.tabs.iter().find(|t| t.id == source_loc.tab)
+                    && let Some(existing_loc) = find_plugin_pane_in_tab(
+                        spec.workspace_id,
+                        tab,
+                        &spec.plugin_id,
+                        &spec.view_kind,
+                    )
+                {
+                    if spec.title.is_some() || spec.state_json.is_some() {
+                        Arc::make_mut(&mut layout)
+                            .update_plugin_pane(
+                                existing_loc,
+                                spec.title.map(Some),
+                                spec.state_json.map(Some),
+                                None,
+                            )
+                            .map_err(map_layout_err)?;
+                        registry.publish_layout(layout, Vec::new());
+                    }
+                    return Ok(existing_loc);
+                }
+                let loc = Arc::make_mut(&mut layout)
+                    .split_plugin_pane(source_loc, spec.split_axis, pane_spec)
+                    .map_err(map_layout_err)?;
+                registry.publish_layout(layout, Vec::new());
+                return Ok(loc);
+            }
+
+            if let Some(existing_loc) = workspace.tabs.iter().find_map(|tab| {
+                find_plugin_pane_in_tab(spec.workspace_id, tab, &spec.plugin_id, &spec.view_kind)
+            }) {
+                if spec.title.is_some() || spec.state_json.is_some() {
+                    Arc::make_mut(&mut layout)
+                        .update_plugin_pane(
+                            existing_loc,
+                            spec.title.map(Some),
+                            spec.state_json.map(Some),
+                            None,
+                        )
+                        .map_err(map_layout_err)?;
+                    registry.publish_layout(layout, Vec::new());
+                }
+                return Ok(existing_loc);
+            }
+
+            let anchor = first_pane_in_workspace(workspace)
+                .ok_or_else(|| ProtocolFault::new("NotFound", "workspace has no panes to split"))?;
+            let loc = Arc::make_mut(&mut layout)
+                .split_plugin_pane(anchor, spec.split_axis, pane_spec)
+                .map_err(map_layout_err)?;
+            registry.publish_layout(layout, Vec::new());
+            Ok(loc)
+        }
+    }
 }
 
 async fn shutdown_workers(workers: Vec<Task>, limit: Duration) -> Result<()> {
