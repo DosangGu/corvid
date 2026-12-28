@@ -78,6 +78,12 @@ pub struct PaneContribution {
     pub handles_file_links: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionPaneTarget {
+    pub plugin_id: String,
+    pub view_kind: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginContributions {
     #[serde(default)]
@@ -86,6 +92,8 @@ pub struct PluginContributions {
     pub commands: Vec<CommandContribution>,
     #[serde(default)]
     pub panes: Vec<PaneContribution>,
+    #[serde(default)]
+    pub companion_panes: Vec<CompanionPaneTarget>,
     #[serde(default)]
     pub mcp_services: BTreeSet<String>,
 }
@@ -431,6 +439,33 @@ impl PluginManifest {
             if let Some(icon) = &pane.icon {
                 ensure!(valid_item_id(icon), "invalid pane contribution icon id");
             }
+        }
+
+        ensure!(
+            self.contributions.companion_panes.len() <= MAX_PANES_PER_PLUGIN_MANIFEST,
+            "too many companion_panes contributions (max {MAX_PANES_PER_PLUGIN_MANIFEST})"
+        );
+        if !self.contributions.companion_panes.is_empty() {
+            ensure!(
+                self.trust == PluginTrust::Bundled,
+                "only bundled plugins may declare companion_panes"
+            );
+            ensure!(
+                self.permissions.contains(&PluginPermission::UiPane),
+                "companion_panes contributions require ui.pane permission"
+            );
+        }
+        for companion in &self.contributions.companion_panes {
+            ensure!(
+                valid_plugin_id(&companion.plugin_id),
+                "invalid companion pane plugin_id '{}'",
+                companion.plugin_id
+            );
+            ensure!(
+                valid_view_kind(&companion.view_kind),
+                "invalid companion pane view_kind '{}'",
+                companion.view_kind
+            );
         }
 
         ensure!(

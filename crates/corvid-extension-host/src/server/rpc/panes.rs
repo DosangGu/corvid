@@ -319,6 +319,27 @@ fn plugin_allows_view_kind(
         })
 }
 
+fn plugin_allows_companion_pane(
+    registry: &crate::host::ExtensionRegistry,
+    caller_plugin_id: &str,
+    target_plugin_id: &str,
+    view_kind: &str,
+) -> bool {
+    registry
+        .plugins()
+        .iter()
+        .find(|p| p.manifest.id == caller_plugin_id)
+        .is_some_and(|plugin| {
+            plugin.manifest.trust == crate::manifest::PluginTrust::Bundled
+                && plugin
+                    .manifest
+                    .contributions
+                    .companion_panes
+                    .iter()
+                    .any(|c| c.plugin_id == target_plugin_id && c.view_kind == view_kind)
+        })
+}
+
 pub(super) fn open_plugin_pane(ctx: &RpcContext<'_>, req: OpenPluginPane) -> Option<Body> {
     if let Err(body) = ctx.require_permission(
         PluginPermission::UiPane,
@@ -354,7 +375,8 @@ pub(super) fn open_plugin_pane(ctx: &RpcContext<'_>, req: OpenPluginPane) -> Opt
 
     let pid = ctx.plugin_id.to_owned();
     let view_kind = req.view_kind.clone();
-    let mediator_or_err = ctx.handle.with_state(move |inner| {
+    let target_plugin_id = req.target_plugin_id.clone();
+    let resolved_or_err = ctx.handle.with_state(move |inner| {
         if !inner
             .registry
             .has_permission(&pid, PluginPermission::UiPane)
@@ -364,22 +386,35 @@ pub(super) fn open_plugin_pane(ctx: &RpcContext<'_>, req: OpenPluginPane) -> Opt
                 "plugin lacks ui.pane permission",
             ));
         }
-        if !plugin_allows_view_kind(&inner.registry, &pid, &view_kind) {
-            return Err(err_body(
-                "InvalidArgument",
-                "view_kind is not contributed by this plugin",
-            ));
-        }
-        Ok(Arc::clone(&inner.mediator))
+        let target_pid = match target_plugin_id.as_deref() {
+            Some(target) if target != pid => {
+                if !plugin_allows_companion_pane(&inner.registry, &pid, target, &view_kind) {
+                    return Err(err_body(
+                        "PermissionDenied",
+                        "plugin is not authorized to open companion pane",
+                    ));
+                }
+                target.to_owned()
+            }
+            _ => {
+                if !plugin_allows_view_kind(&inner.registry, &pid, &view_kind) {
+                    return Err(err_body(
+                        "InvalidArgument",
+                        "view_kind is not contributed by this plugin",
+                    ));
+                }
+                pid
+            }
+        };
+        Ok((target_pid, Arc::clone(&inner.mediator)))
     });
-    let mediator = match mediator_or_err {
-        Ok(mediator) => mediator,
+    let (target_pid, mediator) = match resolved_or_err {
+        Ok(res) => res,
         Err(body) => return Some(*body),
     };
-    let pid = ctx.plugin_id.to_owned();
     ctx.spawn_bg("corvid-ext-open-pane", move || {
         mediator
-            .open_plugin_pane(&pid, req)
+            .open_plugin_pane(&target_pid, req)
             .map(Body::PluginPaneOpened)
     })
 }
@@ -611,4 +646,121 @@ pub(super) fn pane_host_request(ctx: &RpcContext<'_>, req: PaneHostRequest) -> O
     });
     err.map(|b| *b)
         .or(Some(Body::PaneHostResponse(PaneHostResponse {})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::DiscoveredPlugin;
+    use crate::host::ExtensionRegistry;
+    use crate::manifest::{PluginManifest, PluginTrust};
+
+    fn load_test_plugin(dir: &std::path::Path, trust: PluginTrust, json: &str) -> DiscoveredPlugin {
+        std::fs::create_dir_all(dir).unwrap();
+        let manifest_path = dir.join("plugin.json");
+        std::fs::write(&manifest_path, json).unwrap();
+        let manifest = PluginManifest::load_from_file(&manifest_path, trust).unwrap();
+        DiscoveredPlugin {
+            manifest,
+            root_dir: dir.to_path_buf(),
+            executable: None,
+        }
+    }
+
+    #[test]
+    fn companion_pane_authorization_requires_bundled_trust_and_declared_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled_guide = load_test_plugin(
+            &dir.path().join("guide"),
+            PluginTrust::Bundled,
+            r#"{
+                "schema_version": 1,
+                "id": "corvid.code-guide",
+                "name": "Code Guide",
+                "version": "0.1.0",
+                "publisher": "corvid",
+                "trust": "bundled",
+                "kind": ["background-service"],
+                "scope": ["local", "remote"],
+                "min_corvid_version": "0.23.0",
+                "entrypoint": { "unix": "corvid-code-guide" },
+                "permissions": ["service.provide", "ui.pane"],
+                "contributions": {
+                    "companion_panes": [
+                        { "plugin_id": "corvid.code-reader", "view_kind": "code_reader" }
+                    ]
+                }
+            }"#,
+        );
+        let user_plugin = load_test_plugin(
+            &dir.path().join("user"),
+            PluginTrust::User,
+            r#"{
+                "schema_version": 1,
+                "id": "community.helper",
+                "name": "Helper",
+                "version": "0.1.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["pane"],
+                "scope": ["local"],
+                "min_corvid_version": "0.23.0",
+                "entrypoint": { "unix": "helper" },
+                "permissions": ["ui.pane"],
+                "contributions": {
+                    "panes": [
+                        { "view_kind": "helper_view", "title": "Helper" }
+                    ]
+                }
+            }"#,
+        );
+        let registry = ExtensionRegistry::from_discovered(vec![bundled_guide, user_plugin]);
+
+        assert!(plugin_allows_companion_pane(
+            &registry,
+            "corvid.code-guide",
+            "corvid.code-reader",
+            "code_reader",
+        ));
+        assert!(!plugin_allows_companion_pane(
+            &registry,
+            "corvid.code-guide",
+            "corvid.code-reader",
+            "other_view",
+        ));
+        assert!(!plugin_allows_companion_pane(
+            &registry,
+            "community.helper",
+            "corvid.code-reader",
+            "code_reader",
+        ));
+
+        // User manifests declaring companion_panes are rejected at load time.
+        let user_with_companion = dir.path().join("user-companion");
+        std::fs::create_dir_all(&user_with_companion).unwrap();
+        let bad_manifest = user_with_companion.join("plugin.json");
+        std::fs::write(
+            &bad_manifest,
+            r#"{
+                "schema_version": 1,
+                "id": "community.bad",
+                "name": "Bad",
+                "version": "0.1.0",
+                "publisher": "community",
+                "trust": "user",
+                "kind": ["background-service"],
+                "scope": ["local"],
+                "min_corvid_version": "0.23.0",
+                "entrypoint": { "unix": "bad" },
+                "permissions": ["ui.pane"],
+                "contributions": {
+                    "companion_panes": [
+                        { "plugin_id": "corvid.code-reader", "view_kind": "code_reader" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(PluginManifest::load_from_file(&bad_manifest, PluginTrust::User).is_err());
+    }
 }

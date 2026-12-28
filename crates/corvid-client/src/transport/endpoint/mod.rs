@@ -424,6 +424,25 @@ impl ControlEndpoint {
         }
     }
 
+    pub async fn open_plugin_pane(
+        &self,
+        req: corvid_protocol::wire::ControlOpenPluginPane,
+    ) -> Result<corvid_protocol::wire::PluginPaneOpened> {
+        match self
+            .request_control_exchange(
+                corvid_protocol::CONTROL_PLUGIN_PANES_CAPABILITY,
+                "target host daemon does not support daemon-authoritative plugin panes",
+                COMMAND_TIMEOUT,
+                None,
+                Body::ControlOpenPluginPane(req),
+            )
+            .await?
+        {
+            Body::PluginPaneOpened(resp) => Ok(resp),
+            _ => bail!("unexpected response to ControlOpenPluginPane"),
+        }
+    }
+
     pub async fn subscribe_remote_service_stream(
         &self,
         caller_plugin_id: Option<&str>,

@@ -42,6 +42,15 @@ impl RegistryActor {
         result.await.expect("workspace registry stopped")
     }
 
+    pub(super) fn request_blocking<T: Send + 'static>(
+        &self,
+        apply: impl FnOnce(&mut Registry) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (operation, result) = operation(apply);
+        self.0.send_blocking(operation).ok()?;
+        result.blocking_recv().ok()
+    }
+
     pub(super) fn defer(&self, apply: impl FnOnce(&mut Registry) + Send + 'static) {
         if let Err(mpsc::error::TrySendError::Full(operation)) = self.0.try_send(Box::new(apply)) {
             if compio::runtime::Runtime::try_current().is_none() {

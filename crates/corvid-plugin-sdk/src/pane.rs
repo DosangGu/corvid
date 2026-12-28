@@ -50,6 +50,8 @@ pub struct OpenPluginPaneRequest {
     pub focus: bool,
     #[serde(default)]
     pub source_pane_id: Option<Uuid>,
+    #[serde(default)]
+    pub target_plugin_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,6 +454,7 @@ impl HostClient {
             workspace_id: request.workspace_id.map(|id| id.to_string()),
             focus: request.focus,
             source_pane_id: request.source_pane_id.map(|id| id.to_string()),
+            target_plugin_id: request.target_plugin_id,
         })
     }
 

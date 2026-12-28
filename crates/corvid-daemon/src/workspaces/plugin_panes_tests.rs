@@ -774,3 +774,111 @@ async fn tui_server_plugin_pane_wire_flow_renders_fallback_and_rejects_stale_inp
     done_rx.await.expect("serve result").expect("serve ok");
     workspaces.shutdown().await.expect("shutdown");
 }
+
+#[compio::test]
+async fn daemon_open_plugin_pane_opens_non_active_workspace_without_moving_attached_client() {
+    use super::OpenPluginPaneSpec;
+
+    let mut layout = Layout::empty_terminal();
+    let ws1_primary = layout.primary().unwrap();
+    let ws2_loc = layout
+        .add_workspace("Background".into(), "bg".into())
+        .expect("add second workspace");
+    let ws2_id = ws2_loc.workspace;
+    let ws2_primary = ws2_loc.pane;
+
+    let metadata = MetadataUpdates::in_memory(layout);
+    let workspaces = Workspaces::new(metadata.clone());
+    let client_id = Uuid::new_v4();
+    let active_ws1 = workspaces
+        .attach(client_id, target(true, true), None)
+        .await
+        .expect("attach to ws1");
+    assert_eq!(active_ws1.location.workspace, ws1_primary.workspace);
+
+    // Open a Code Reader pane in non-active Workspace 2 via daemon-authoritative RPC.
+    let opened = workspaces
+        .open_plugin_pane(OpenPluginPaneSpec {
+            plugin_id: "corvid.code-reader".to_owned(),
+            view_kind: "code_reader".to_owned(),
+            title: Some("Code Reader · lib.rs".to_owned()),
+            state_json: Some(r#"{"path":"src/lib.rs"}"#.to_owned()),
+            workspace_id: ws2_id,
+            source_pane_id: Some(ws2_primary),
+            target: corvid_protocol::wire::PaneOpenTarget::ReuseOrSplit,
+            split_axis: Axis::Horizontal,
+        })
+        .await
+        .expect("open plugin pane in background workspace");
+    assert_eq!(opened.workspace, ws2_id);
+    assert_ne!(opened.pane, ws2_primary);
+
+    // Attached client in Workspace 1 keeps its active selection/writer view untouched.
+    let clients = workspaces.clients().await.clients;
+    assert_eq!(clients.len(), 1);
+    let view = clients[0].pane_writer_view.as_ref().expect("writer view");
+    let sel = view.selection.as_ref().expect("writer selection");
+    assert_eq!(sel.workspace_id, ws1_primary.workspace.to_string());
+    assert_eq!(sel.pane_id, ws1_primary.pane.to_string());
+
+    // Calling ReuseOrSplit again on Workspace 2 reuses the same pane and updates state_json.
+    let reused = workspaces
+        .open_plugin_pane(OpenPluginPaneSpec {
+            plugin_id: "corvid.code-reader".to_owned(),
+            view_kind: "code_reader".to_owned(),
+            title: Some("Code Reader · main.rs".to_owned()),
+            state_json: Some(r#"{"path":"src/main.rs"}"#.to_owned()),
+            workspace_id: ws2_id,
+            source_pane_id: Some(ws2_primary),
+            target: corvid_protocol::wire::PaneOpenTarget::ReuseOrSplit,
+            split_axis: Axis::Horizontal,
+        })
+        .await
+        .expect("reuse plugin pane in background workspace");
+    assert_eq!(reused, opened);
+    let spec = metadata
+        .layout()
+        .plugin_pane(reused)
+        .cloned()
+        .expect("plugin pane persisted");
+    assert_eq!(spec.title.as_deref(), Some("Code Reader · main.rs"));
+    assert_eq!(
+        spec.state_json.as_deref(),
+        Some(r#"{"path":"src/main.rs"}"#)
+    );
+
+    drop(active_ws1);
+    workspaces.release(client_id).await;
+    workspaces.shutdown().await.expect("shutdown");
+}
+
+#[compio::test]
+async fn daemon_open_plugin_pane_blocking_works_with_zero_attached_clients() {
+    use super::OpenPluginPaneSpec;
+
+    let layout = Layout::empty_terminal();
+    let ws_id = layout.primary().unwrap().workspace;
+    let metadata = MetadataUpdates::in_memory(layout);
+    let workspaces = Workspaces::new(metadata.clone());
+
+    let ws_bg = workspaces.clone();
+    let opened = crate::runtime::executor::blocking(move || {
+        ws_bg
+            .open_plugin_pane_blocking(OpenPluginPaneSpec {
+                plugin_id: "corvid.code-reader".to_owned(),
+                view_kind: "code_reader".to_owned(),
+                title: Some("Code Reader".to_owned()),
+                state_json: None,
+                workspace_id: ws_id,
+                source_pane_id: None,
+                target: corvid_protocol::wire::PaneOpenTarget::NewTab,
+                split_axis: Axis::Horizontal,
+            })
+            .expect("open plugin pane with zero clients")
+    })
+    .await
+    .unwrap();
+
+    assert!(metadata.layout().is_plugin_pane(opened));
+    workspaces.shutdown().await.expect("shutdown");
+}

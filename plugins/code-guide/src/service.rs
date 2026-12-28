@@ -1,7 +1,7 @@
 use anyhow::Result;
 use corvid_plugin_sdk::{
-    HostClient, HostEvent, HostEventReceiver, PluginPermission, ServiceCall,
-    WorkspaceReadFileRequest,
+    HostClient, HostEvent, HostEventReceiver, OpenPluginPaneRequest, PaneOpenTarget,
+    PluginPermission, ServiceCall, WorkspaceReadFileRequest,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -19,6 +19,7 @@ pub const CODE_GUIDE_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::ServiceProvide,
     PluginPermission::ReadWorkspaceFiles,
     PluginPermission::ReadWorkspaceGit,
+    PluginPermission::UiPane,
 ];
 
 struct SdkFileReader<'a>(&'a HostClient);
@@ -147,6 +148,57 @@ pub fn handle_service_call(
     }
 }
 
+fn file_pane_title(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let raw = if file.is_empty() {
+        "Code Reader".to_owned()
+    } else {
+        format!("Code Reader · {file}")
+    };
+    truncate_pane_title(raw)
+}
+
+fn truncate_pane_title(raw: String) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 120 {
+        return trimmed.to_owned();
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > 120 {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn open_code_reader_pane(
+    client: &HostClient,
+    workspace_id: Uuid,
+    session_id: Uuid,
+    source_pane_id: Option<Uuid>,
+    title: Option<String>,
+) {
+    let state_json = serde_json::json!({
+        "workspace_id": workspace_id,
+        "session_id": session_id,
+        "view": "code",
+    })
+    .to_string();
+    let _ = client.open_plugin_pane(OpenPluginPaneRequest {
+        target_plugin_id: Some("corvid.code-reader".to_owned()),
+        view_kind: "code_reader".to_owned(),
+        title: title.map(truncate_pane_title).filter(|t| !t.is_empty()),
+        state_json: Some(state_json),
+        target: PaneOpenTarget::ReuseOrSplit,
+        host_id: None,
+        workspace_id: Some(workspace_id),
+        focus: false,
+        source_pane_id,
+    });
+}
+
 fn dispatch_guide_method(
     client: &HostClient,
     engine: &mut CodeGuideEngine,
@@ -176,6 +228,21 @@ fn dispatch_guide_method(
                             spot,
                         );
                     }
+                    let title = session
+                        .spotlight
+                        .as_ref()
+                        .map(|spot| file_pane_title(&spot.target.relative_path))
+                        .or_else(|| {
+                            (!session.title.trim().is_empty())
+                                .then(|| format!("Code Reader · {}", session.title.trim()))
+                        });
+                    open_code_reader_pane(
+                        client,
+                        session.workspace_id,
+                        session.session_id,
+                        session.source_pane_id,
+                        title,
+                    );
                     respond_json(client, call_id, &session)
                 }
                 Err(err) => respond_engine_err(client, call_id, err),
@@ -218,6 +285,24 @@ fn dispatch_guide_method(
                         TOPIC_SPOTLIGHT_CHANGED,
                         &outcome.spotlight,
                     );
+                    let workspace_id = outcome
+                        .spotlight
+                        .workspace_id
+                        .or_else(|| outcome.updated_session.as_ref().map(|s| s.workspace_id))
+                        .or_else(|| {
+                            engine
+                                .get_session(outcome.spotlight.session_id)
+                                .map(|s| s.workspace_id)
+                        });
+                    if let Some(workspace_id) = workspace_id {
+                        open_code_reader_pane(
+                            client,
+                            workspace_id,
+                            outcome.spotlight.session_id,
+                            outcome.spotlight.source_pane_id,
+                            Some(file_pane_title(&outcome.spotlight.target.relative_path)),
+                        );
+                    }
                     respond_json(client, call_id, &outcome.spotlight)
                 }
                 Err(err) => respond_engine_err(client, call_id, err),

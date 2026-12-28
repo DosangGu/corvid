@@ -16,8 +16,8 @@ use corvid_protocol::wire::{
     WorkspaceInfo, WorkspaceList,
 };
 use corvid_protocol::{
-    CAPABILITY_QUERY, COLD_SNAPSHOT_CAPABILITY, COMMAND_TIMEOUT, FrameRole,
-    MAX_REMOTE_SERVICE_SUBSCRIPTIONS, MIN_COMPATIBLE_CLIENT_VERSION, PROTOCOL_MAJOR,
+    CAPABILITY_QUERY, COLD_SNAPSHOT_CAPABILITY, COMMAND_TIMEOUT, CONTROL_PLUGIN_PANES_CAPABILITY,
+    FrameRole, MAX_REMOTE_SERVICE_SUBSCRIPTIONS, MIN_COMPATIBLE_CLIENT_VERSION, PROTOCOL_MAJOR,
     PROTOCOL_MINOR, PeerRole, ProtocolFault, REMOTE_SERVICE_BUS_CAPABILITY,
     REMOTE_SERVICE_EVENTS_CAPABILITY, Session, WORKSPACE_MEDIATION_CAPABILITY,
     accept_hello_with_compatibility,
@@ -38,6 +38,7 @@ const CAPABILITIES: &[&str] = &[
     WORKSPACE_MEDIATION_CAPABILITY,
     REMOTE_SERVICE_BUS_CAPABILITY,
     REMOTE_SERVICE_EVENTS_CAPABILITY,
+    CONTROL_PLUGIN_PANES_CAPABILITY,
 ];
 
 #[derive(Clone, Copy)]
@@ -45,6 +46,7 @@ struct ControlNegotiated {
     mediation: bool,
     remote_service_bus: bool,
     remote_service_events: bool,
+    control_plugin_panes: bool,
 }
 
 pub(crate) async fn serve(
@@ -354,6 +356,36 @@ impl Control<'_> {
                         .await
                     {
                         Ok(resp) => Body::ServiceResponse(resp),
+                        Err(fault) => Body::Error(fault.into_wire()),
+                    }
+                }
+            }
+            Ok(Body::ControlOpenPluginPane(req)) => {
+                if !self.negotiated.control_plugin_panes {
+                    Body::Error(
+                        ProtocolFault::new(
+                            "UnsupportedCapability",
+                            "daemon-authoritative plugin panes were not negotiated",
+                        )
+                        .into_wire(),
+                    )
+                } else if let Err(fault) =
+                    validate_optional_host_id(req.host_id.as_deref(), &self.session.host_id)
+                {
+                    Body::Error(fault.into_wire())
+                } else {
+                    match parse_control_open_plugin_pane(req) {
+                        Ok(spec) => match self.workspaces.open_plugin_pane(spec).await {
+                            Ok(loc) => {
+                                Body::PluginPaneOpened(corvid_protocol::wire::PluginPaneOpened {
+                                    pane_id: loc.pane.to_string(),
+                                    tab_id: loc.tab.to_string(),
+                                    workspace_id: loc.workspace.to_string(),
+                                    host_id: self.session.host_id.clone(),
+                                })
+                            }
+                            Err(fault) => Body::Error(fault.into_wire()),
+                        },
                         Err(fault) => Body::Error(fault.into_wire()),
                     }
                 }
@@ -741,7 +773,39 @@ fn negotiated_capabilities(request: &Envelope) -> ControlNegotiated {
         mediation: requests_capability(request, WORKSPACE_MEDIATION_CAPABILITY),
         remote_service_bus: requests_capability(request, REMOTE_SERVICE_BUS_CAPABILITY),
         remote_service_events: requests_capability(request, REMOTE_SERVICE_EVENTS_CAPABILITY),
+        control_plugin_panes: requests_capability(request, CONTROL_PLUGIN_PANES_CAPABILITY),
     }
+}
+
+fn parse_control_open_plugin_pane(
+    req: &corvid_protocol::wire::ControlOpenPluginPane,
+) -> std::result::Result<crate::workspaces::OpenPluginPaneSpec, ProtocolFault> {
+    let workspace_id = uuid::Uuid::parse_str(&req.workspace_id)
+        .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid workspace_id"))?;
+    let source_pane_id = req
+        .source_pane_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+        .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid source_pane_id"))?;
+    let target = corvid_protocol::wire::PaneOpenTarget::try_from(req.target)
+        .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid target"))?;
+    let split_axis = if req.split_axis == corvid_protocol::wire::SplitAxis::Vertical as i32 {
+        corvid_core::layout::Axis::Vertical
+    } else {
+        corvid_core::layout::Axis::Horizontal
+    };
+    Ok(crate::workspaces::OpenPluginPaneSpec {
+        plugin_id: req.plugin_id.clone(),
+        view_kind: req.view_kind.clone(),
+        title: req.title.clone(),
+        state_json: req.state_json.clone(),
+        workspace_id,
+        source_pane_id,
+        target,
+        split_axis,
+    })
 }
 
 fn validate_optional_host_id(raw: Option<&str>, daemon_host_id: &str) -> Result<(), ProtocolFault> {
@@ -1459,5 +1523,101 @@ mod tests {
         let cwd_val: serde_json::Value = serde_json::from_slice(&by_cwd.payload_json).unwrap();
         assert_eq!(cwd_val["workspace_id"], ws2.to_string());
         assert_eq!(cwd_val["pane_id"], pane_agy_2.to_string());
+    }
+
+    #[cfg(unix)]
+    #[compio::test]
+    async fn control_open_plugin_pane_opens_and_reuses_pane_via_control_endpoint() {
+        use corvid_protocol::wire::{ControlOpenPluginPane, PaneOpenTarget, SplitAxis};
+        use std::sync::Arc;
+
+        assert!(CAPABILITIES.contains(&CONTROL_PLUGIN_PANES_CAPABILITY));
+
+        let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        let runtime_dir = root.path().join("runtime");
+        let state_dir = root.path().join("state");
+        let state = corvid_protocol::unix::RuntimeDir::create_all(&state_dir).unwrap();
+        let identity = Identity::load(&state).unwrap();
+        let lock = state.lock_storage().unwrap();
+        let (view, metadata, store_task) = crate::sync::metadata::start(state, lock).unwrap();
+        let primary = metadata.layout().primary().unwrap();
+        let workspaces = Arc::new(Workspaces::new(metadata.clone()));
+
+        let (ready_tx, ready_rx) = corvid_async::oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
+        let ctl_runtime = runtime_dir.clone();
+        let ctl_host_id = identity.host_id.clone();
+        let ctl_epoch = identity.epoch.clone();
+        let view_clone = view.clone();
+        let ws_clone = Arc::clone(&workspaces);
+        let server = compio::runtime::spawn(async move {
+            let runtime_sock_dir = corvid_protocol::unix::RuntimeDir::create(&ctl_runtime).unwrap();
+            let instance = runtime_sock_dir.lock_instance().unwrap();
+            let listener = crate::runtime::platform::bind(
+                &instance,
+                corvid_protocol::unix::SocketRole::Control,
+            )
+            .await
+            .unwrap();
+            let _ = ready_tx.send(());
+            loop {
+                let accept = std::pin::pin!(listener.accept());
+                let stop = std::pin::pin!(stop_rx.recv());
+                match corvid_async::select! {
+                    res = accept => res,
+                    _ = stop => break,
+                } {
+                    Ok(Some(stream)) => {
+                        let id = Identity {
+                            host_id: ctl_host_id.clone(),
+                            epoch: ctl_epoch.clone(),
+                        };
+                        let view = view_clone.clone();
+                        let ws = Arc::clone(&ws_clone);
+                        compio::runtime::spawn(async move {
+                            let _ = serve(stream, &id, &view, &ws).await;
+                        })
+                        .detach();
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        });
+
+        ready_rx.await.unwrap();
+        let endpoint = corvid_client::ControlEndpoint::Local(runtime_dir);
+        let opened = endpoint
+            .open_plugin_pane(ControlOpenPluginPane {
+                plugin_id: "corvid.code-reader".to_owned(),
+                view_kind: "code_reader".to_owned(),
+                title: Some("Code Reader".to_owned()),
+                state_json: Some(r#"{"view":"code"}"#.to_owned()),
+                target: PaneOpenTarget::ReuseOrSplit as i32,
+                host_id: Some(identity.host_id.clone()),
+                workspace_id: primary.workspace.to_string(),
+                source_pane_id: Some(primary.pane.to_string()),
+                split_axis: SplitAxis::Horizontal as i32,
+            })
+            .await
+            .expect("ControlOpenPluginPane succeeds");
+
+        assert_eq!(opened.host_id, identity.host_id);
+        assert_eq!(opened.workspace_id, primary.workspace.to_string());
+        assert_eq!(opened.tab_id, primary.tab.to_string());
+
+        let loc = corvid_core::layout::Location {
+            workspace: uuid::Uuid::parse_str(&opened.workspace_id).unwrap(),
+            tab: uuid::Uuid::parse_str(&opened.tab_id).unwrap(),
+            pane: uuid::Uuid::parse_str(&opened.pane_id).unwrap(),
+        };
+        assert!(metadata.layout().is_plugin_pane(loc));
+
+        let _ = stop_tx.send(()).await;
+        let _ = server.await;
+        workspaces.shutdown().await.unwrap();
+        drop(workspaces);
+        drop(view);
+        drop(metadata);
+        let _ = store_task.finish().await;
     }
 }

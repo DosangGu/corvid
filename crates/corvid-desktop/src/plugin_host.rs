@@ -63,6 +63,7 @@ impl DesktopWindows {
         let ext_runtime_dir = corvid_protocol::paths::desktop_extension_runtime(None)?.prepare()?;
 
         let (focus_tx, mut focus_rx) = mpsc::channel::<(Uuid, Uuid, Uuid)>(8);
+        let (focus_pane_tx, mut focus_pane_rx) = mpsc::channel::<PluginPaneOpened>(8);
         let (open_pane_tx, mut open_pane_rx) = mpsc::channel::<OpenPluginPaneRequest>(8);
         let host_router = self.0.host_router.clone();
         let actions = std::sync::Arc::new(DesktopHubActions { focus_tx });
@@ -112,6 +113,7 @@ impl DesktopWindows {
             host_router: host_router.clone(),
             remote_service_events: remote_service_events.clone(),
             open_pane_tx,
+            focus_pane_tx,
         }));
         let (extension_stop, ext_stop_rx) = async_channel::bounded(1);
         let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
@@ -294,6 +296,14 @@ impl DesktopWindows {
         cx.spawn(async move |cx| {
             while let Some(request) = open_pane_rx.recv().await {
                 cx.update(|cx| windows.handle_open_plugin_pane(request, cx));
+            }
+        })
+        .detach();
+
+        let windows = self.clone();
+        cx.spawn(async move |cx| {
+            while let Some(opened) = focus_pane_rx.recv().await {
+                cx.update(|cx| windows.focus_opened_plugin_pane(opened, cx));
             }
         })
         .detach();
@@ -546,6 +556,33 @@ impl DesktopWindows {
             services.pending_spawns.push(plugin);
         }
         Ok(())
+    }
+
+    fn focus_opened_plugin_pane(&self, opened: PluginPaneOpened, cx: &mut App) {
+        let handles: Vec<_> = self
+            .0
+            .entries
+            .borrow()
+            .values()
+            .map(|entry| entry.handle)
+            .collect();
+        let target = handles.into_iter().find(|handle| {
+            handle
+                .read_with(cx, |view, _| {
+                    view.matches_plugin_target(Some(&opened.host_id), Some(&opened.workspace_id))
+                })
+                .unwrap_or(false)
+        });
+        if let Some(handle) = target {
+            let selection = corvid_protocol::wire::ViewSelection {
+                workspace_id: opened.workspace_id,
+                tab_id: opened.tab_id,
+                pane_id: opened.pane_id,
+            };
+            let _ = handle.update(cx, |view, window, cx| {
+                view.focus_plugin_pane_selection(selection, window, cx);
+            });
+        }
     }
 
     fn handle_open_plugin_pane(&self, request: OpenPluginPaneRequest, cx: &mut App) {
@@ -924,6 +961,7 @@ struct DesktopMediator {
     host_router: HostRouter,
     remote_service_events: crate::remote_service_events::RemoteServiceEventHub,
     open_pane_tx: mpsc::Sender<OpenPluginPaneRequest>,
+    focus_pane_tx: mpsc::Sender<PluginPaneOpened>,
 }
 
 impl DesktopMediator {
@@ -1090,6 +1128,41 @@ impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
         caller_plugin_id: &str,
         req: OpenPluginPane,
     ) -> Result<PluginPaneOpened, ProtocolFault> {
+        if let Some(ws_str) = req.workspace_id.as_deref().filter(|s| !s.is_empty()) {
+            let expected_host = Self::parse_expected_host(req.host_id.as_deref())?;
+            let ws_uuid = Uuid::parse_str(ws_str)
+                .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid workspace_id"))?;
+            match self
+                .host_router
+                .endpoint_for_workspace_with_host(ws_uuid, expected_host)
+            {
+                Ok(endpoint) => {
+                    let control_req = corvid_protocol::wire::ControlOpenPluginPane {
+                        plugin_id: caller_plugin_id.to_owned(),
+                        view_kind: req.view_kind,
+                        title: req.title,
+                        state_json: req.state_json,
+                        target: req.target,
+                        host_id: req.host_id,
+                        workspace_id: ws_str.to_owned(),
+                        source_pane_id: req.source_pane_id,
+                        split_axis: corvid_protocol::wire::SplitAxis::Horizontal as i32,
+                    };
+                    let opened = self.run_on_endpoint(move || async move {
+                        endpoint.open_plugin_pane(control_req).await
+                    })?;
+                    if req.focus {
+                        let _ = self.focus_pane_tx.try_send(opened.clone());
+                    }
+                    return Ok(opened);
+                }
+                Err(fault) if fault.code == "InvalidArgument" || fault.code == "HostMismatch" => {
+                    return Err(fault);
+                }
+                Err(_) => {}
+            }
+        }
+
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         self.open_pane_tx
             .try_send(OpenPluginPaneRequest {

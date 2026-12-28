@@ -18,11 +18,18 @@
   },
   "provides": ["code.guide.v1", "scm.pr.v1"],
   "contributions": {
-    "mcp_services": ["code.guide.v1"]
+    "mcp_services": ["code.guide.v1"],
+    "companion_panes": [
+      {
+        "plugin_id": "corvid.code-reader",
+        "view_kind": "code_reader"
+      }
+    ]
   },
   "permissions": [
     "service.provide",
     "read.workspace_files",
-    "read.workspace_git"
+    "read.workspace_git",
+    "ui.pane"
   ]
 }
