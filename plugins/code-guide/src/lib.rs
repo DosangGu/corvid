@@ -6,8 +6,8 @@ pub mod service;
 
 pub use engine::{CodeGuideEngine, EngineError, WorkspaceFileReader, snap_line_anchor};
 pub use protocol::{
-    CODE_GUIDE_PLUGIN_ID, CODE_GUIDE_SERVICE_ID, ReadingRequest, ReadingScope, ReadingSession,
-    TOPIC_QUESTIONS_UPDATED, TOPIC_REQUEST_UPDATED, TOPIC_SESSION_UPDATED, TOPIC_SPOTLIGHT_CHANGED,
+    CODE_GUIDE_PLUGIN_ID, CODE_GUIDE_SERVICE_ID, ReadingScope, ReadingSession,
+    TOPIC_SESSION_UPDATED, TOPIC_SPOTLIGHT_CHANGED,
 };
 pub use scm::{
     CiRollupStatus, PrCheckItem, PrChecksResponse, PrDiffResponse, PrListQuery, PrListResponse,
@@ -194,7 +194,6 @@ mod tests {
                         },
                         secondary_targets: Vec::new(),
                         callouts: Vec::new(),
-                        completed: false,
                     }],
                 },
             )

@@ -8,10 +8,8 @@ use uuid::Uuid;
 
 use crate::engine::{CodeGuideEngine, EngineError, WorkspaceFileReader};
 use crate::protocol::{
-    AddUserQuestionPayload, CODE_GUIDE_SERVICE_ID, CreateWalkthroughPayload, FocusCodePayload,
-    QuestionListResponse, ResolveUserQuestionPayload, SessionListResponse, SessionQuery,
-    SetReadingRequestPayload, SetStepCompletedPayload, TOPIC_QUESTIONS_UPDATED,
-    TOPIC_REQUEST_UPDATED, TOPIC_SESSION_UPDATED, TOPIC_SPOTLIGHT_CHANGED, UpsertStepPayload,
+    CODE_GUIDE_SERVICE_ID, CreateWalkthroughPayload, FocusCodePayload, SessionListResponse,
+    SessionQuery, TOPIC_SESSION_UPDATED, TOPIC_SPOTLIGHT_CHANGED, UpsertStepPayload,
     UserReadingContext, WorkspaceQuery,
 };
 
@@ -158,31 +156,6 @@ fn dispatch_guide_method(
 ) -> Result<()> {
     let reader = SdkFileReader(client);
     match method {
-        "set_reading_request" => {
-            let Some(payload) =
-                parse_arg_bytes::<SetReadingRequestPayload>(client, call_id, payload_json)?
-            else {
-                return Ok(());
-            };
-            match engine.set_reading_request(payload) {
-                Ok(req) => {
-                    let _ = client.publish_service_event_json(
-                        CODE_GUIDE_SERVICE_ID,
-                        TOPIC_REQUEST_UPDATED,
-                        &req,
-                    );
-                    respond_json(client, call_id, &req)
-                }
-                Err(err) => respond_engine_err(client, call_id, err),
-            }
-        }
-        "get_reading_request" => {
-            let Some(q) = parse_arg_bytes::<WorkspaceQuery>(client, call_id, payload_json)? else {
-                return Ok(());
-            };
-            let req = engine.get_reading_request(q.workspace_id);
-            respond_json(client, call_id, &req)
-        }
         "create_walkthrough" => {
             let Some(payload) =
                 parse_arg_bytes::<CreateWalkthroughPayload>(client, call_id, payload_json)?
@@ -281,79 +254,6 @@ fn dispatch_guide_method(
                 return Ok(());
             };
             respond_json(client, call_id, &engine.get_reader_context(q.workspace_id))
-        }
-        "add_user_question" => {
-            let Some(payload) =
-                parse_arg_bytes::<AddUserQuestionPayload>(client, call_id, payload_json)?
-            else {
-                return Ok(());
-            };
-            match engine.add_user_question(payload) {
-                Ok(pin) => {
-                    if let Ok(questions) = engine.list_user_questions(pin.session_id) {
-                        let _ = client.publish_service_event_json(
-                            CODE_GUIDE_SERVICE_ID,
-                            TOPIC_QUESTIONS_UPDATED,
-                            &serde_json::json!({
-                                "session_id": pin.session_id,
-                                "questions": questions,
-                            }),
-                        );
-                    }
-                    respond_json(client, call_id, &pin)
-                }
-                Err(err) => respond_engine_err(client, call_id, err),
-            }
-        }
-        "list_user_questions" => {
-            let Some(q) = parse_arg_bytes::<SessionQuery>(client, call_id, payload_json)? else {
-                return Ok(());
-            };
-            match engine.list_user_questions(q.session_id) {
-                Ok(questions) => respond_json(client, call_id, &QuestionListResponse { questions }),
-                Err(err) => respond_engine_err(client, call_id, err),
-            }
-        }
-        "resolve_user_question" => {
-            let Some(payload) =
-                parse_arg_bytes::<ResolveUserQuestionPayload>(client, call_id, payload_json)?
-            else {
-                return Ok(());
-            };
-            match engine.resolve_user_question(payload) {
-                Ok(pin) => {
-                    if let Ok(questions) = engine.list_user_questions(pin.session_id) {
-                        let _ = client.publish_service_event_json(
-                            CODE_GUIDE_SERVICE_ID,
-                            TOPIC_QUESTIONS_UPDATED,
-                            &serde_json::json!({
-                                "session_id": pin.session_id,
-                                "questions": questions,
-                            }),
-                        );
-                    }
-                    respond_json(client, call_id, &pin)
-                }
-                Err(err) => respond_engine_err(client, call_id, err),
-            }
-        }
-        "set_step_completed" => {
-            let Some(payload) =
-                parse_arg_bytes::<SetStepCompletedPayload>(client, call_id, payload_json)?
-            else {
-                return Ok(());
-            };
-            match engine.set_step_completed(payload) {
-                Ok(session) => {
-                    let _ = client.publish_service_event_json(
-                        CODE_GUIDE_SERVICE_ID,
-                        TOPIC_SESSION_UPDATED,
-                        &session,
-                    );
-                    respond_json(client, call_id, &session)
-                }
-                Err(err) => respond_engine_err(client, call_id, err),
-            }
         }
         other => {
             client.respond_service_error(

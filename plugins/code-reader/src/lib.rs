@@ -1,5 +1,4 @@
 pub mod canvas;
-pub mod markdown;
 pub mod reader;
 pub mod syntax;
 pub mod ui;
@@ -9,21 +8,19 @@ use std::collections::{BTreeSet, HashMap};
 
 use anyhow::Result;
 use corvid_code_guide::protocol::{
-    CODE_GUIDE_SERVICE_ID, CodeSpotlight, ReadingSession, SessionListResponse,
-    TOPIC_QUESTIONS_UPDATED, TOPIC_SESSION_UPDATED, TOPIC_SPOTLIGHT_CHANGED, UserQuestionPin,
-    WorkspaceQuery,
+    CODE_GUIDE_SERVICE_ID, CodeSpotlight, ReadingSession, SessionListResponse, SessionQuery,
+    TOPIC_SESSION_UPDATED, TOPIC_SPOTLIGHT_CHANGED, WorkspaceQuery,
 };
 use corvid_plugin_sdk::{
     FILE_VIEWER_VIEW_KIND, FileViewerState, HostClient, HostConnection, HostEvent,
     HostEventReceiver, HubEvent, HubTopic, OpenPluginPaneRequest, PaneAttachInfo, PaneHostEvent,
     PaneOpenTarget, PaneSurface, PaneTabArrangeAction, PluginPermission,
 };
-use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::canvas::TextRenderer;
 use crate::reader::{
-    CODE_READER_VIEW_KIND, CodeReaderModel, CodeReaderPaneState, ReaderAction, ReaderMode,
+    CODE_READER_VIEW_KIND, CodeReaderModel, CodeReaderPaneState, ContentView, ReaderAction,
     call_guide_json,
 };
 use crate::syntax::GrammarPackRegistry;
@@ -149,10 +146,39 @@ impl CodeReaderApp {
                 if available {
                     self.ensure_guide_subscription(host_id);
                 }
+                let mounted_targets: Vec<(Uuid, Option<Uuid>, Uuid, Option<Uuid>)> = self
+                    .mounted
+                    .iter()
+                    .filter(|(_, entry)| host_matches(host_id, entry.host_id))
+                    .map(|(&id, entry)| {
+                        (
+                            id,
+                            entry.host_id,
+                            entry.workspace_id,
+                            entry
+                                .model
+                                .session
+                                .as_ref()
+                                .map(|s| s.session_id)
+                                .or_else(|| {
+                                    entry.model.active_spotlight.as_ref().map(|s| s.session_id)
+                                }),
+                        )
+                    })
+                    .collect();
                 let mut to_present = Vec::new();
-                for (&id, entry) in &mut self.mounted {
-                    if host_matches(host_id, entry.host_id) {
+                for (id, pane_host, ws_id, preferred_sid) in mounted_targets {
+                    let hydrated = if available {
+                        self.hydrate_session(pane_host, ws_id, preferred_sid)
+                    } else {
+                        None
+                    };
+                    if let Some(entry) = self.mounted.get_mut(&id) {
                         entry.model.guide_available = available;
+                        if let Some(session) = hydrated {
+                            entry.model.apply_session(session, Some(&self.client));
+                            entry.model.sync_pane_title(id, &self.client);
+                        }
                         entry.dirty = true;
                         to_present.push(id);
                     }
@@ -185,11 +211,7 @@ impl CodeReaderApp {
         if self.subscribed_guide_hosts.contains(&host_id) {
             return;
         }
-        let topics = &[
-            TOPIC_SESSION_UPDATED,
-            TOPIC_SPOTLIGHT_CHANGED,
-            TOPIC_QUESTIONS_UPDATED,
-        ];
+        let topics = &[TOPIC_SESSION_UPDATED, TOPIC_SPOTLIGHT_CHANGED];
         let res = match host_id {
             Some(target) => {
                 self.client
@@ -243,7 +265,7 @@ impl CodeReaderApp {
             host_id,
             workspace_id,
             session_id: None,
-            mode: ReaderMode::Walkthrough,
+            view: ContentView::Code,
         }) else {
             return;
         };
@@ -316,10 +338,23 @@ impl CodeReaderApp {
                 let ws_id = spot
                     .workspace_id
                     .or_else(|| self.resolve_workspace_for_session(host_id, spot.session_id));
-                if let Some(ws) = ws_id {
+                let hydrated = if let Some(ws) = ws_id {
+                    let needs_hydrate = self
+                        .cached_guides
+                        .get(&(host_id, ws))
+                        .and_then(|c| c.session.as_ref())
+                        .is_none_or(|s| s.session_id != spot.session_id);
+                    let fetched = if needs_hydrate {
+                        self.hydrate_session(host_id, ws, Some(spot.session_id))
+                    } else {
+                        None
+                    };
                     let cache = self.cached_guides.entry((host_id, ws)).or_default();
                     cache.spotlight = Some(spot.clone());
-                }
+                    fetched
+                } else {
+                    None
+                };
                 for (&id, entry) in &mut self.mounted {
                     let session_matches = entry
                         .model
@@ -331,6 +366,15 @@ impl CodeReaderApp {
                     });
                     if !session_matches && !workspace_matches {
                         continue;
+                    }
+                    if let Some(session) = hydrated.clone()
+                        && entry
+                            .model
+                            .session
+                            .as_ref()
+                            .is_none_or(|s| s.session_id != session.session_id)
+                    {
+                        entry.model.apply_session(session, Some(&self.client));
                     }
                     entry
                         .model
@@ -348,40 +392,6 @@ impl CodeReaderApp {
                         spot.source_pane_id,
                         Some(file_pane_title(&spot.target.relative_path)),
                     );
-                }
-            }
-            TOPIC_QUESTIONS_UPDATED => {
-                #[derive(Deserialize)]
-                struct QuestionsEvent {
-                    session_id: Uuid,
-                    questions: Vec<UserQuestionPin>,
-                }
-                let Ok(ev) = serde_json::from_slice::<QuestionsEvent>(payload) else {
-                    return;
-                };
-                for cache in self.cached_guides.values_mut() {
-                    if let Some(session) = &mut cache.session
-                        && session.session_id == ev.session_id
-                    {
-                        session.questions = ev.questions.clone();
-                    }
-                }
-                for (&id, entry) in &mut self.mounted {
-                    if !host_matches(host_id, entry.host_id) {
-                        continue;
-                    }
-                    if entry
-                        .model
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.session_id == ev.session_id)
-                    {
-                        entry
-                            .model
-                            .apply_questions(ev.session_id, ev.questions.clone());
-                        entry.dirty = true;
-                        to_present.push(id);
-                    }
                 }
             }
             _ => {}
@@ -440,10 +450,6 @@ impl CodeReaderApp {
                         entry.model.load_git_diff(&self.client);
                         self.mark_dirty_and_present(instance_id);
                     }
-                    ReaderAction::SubmitQuestion => {
-                        entry.model.submit_question(&self.client);
-                        self.mark_dirty_and_present(instance_id);
-                    }
                     ReaderAction::SyncContext => {
                         entry.model.sync_context(&self.client);
                         self.mark_dirty_and_present(instance_id);
@@ -460,12 +466,6 @@ impl CodeReaderApp {
                             .arrange_pane_tab(instance_id, PaneTabArrangeAction::SwapPanes);
                         self.mark_dirty_and_present(instance_id);
                     }
-                    ReaderAction::ToggleStepCompleted { step_id, completed } => {
-                        entry
-                            .model
-                            .toggle_step_completed(&self.client, &step_id, completed);
-                        self.mark_dirty_and_present(instance_id);
-                    }
                 }
             }
             PaneHostEvent::Detached { instance_id } => {
@@ -474,54 +474,105 @@ impl CodeReaderApp {
         }
     }
 
+    fn hydrate_session(
+        &mut self,
+        host_opt: Option<Uuid>,
+        ws_id: Uuid,
+        preferred_session_id: Option<Uuid>,
+    ) -> Option<ReadingSession> {
+        let fetched = if let Some(sid) = preferred_session_id {
+            let query = SessionQuery { session_id: sid };
+            call_guide_json::<_, Option<ReadingSession>>(
+                &self.client,
+                host_opt,
+                "get_session",
+                &query,
+            )
+            .ok()
+            .flatten()
+            .or_else(|| {
+                host_opt.and_then(|_| {
+                    call_guide_json::<_, Option<ReadingSession>>(
+                        &self.client,
+                        None,
+                        "get_session",
+                        &query,
+                    )
+                    .ok()
+                    .flatten()
+                })
+            })
+        } else {
+            None
+        }
+        .or_else(|| {
+            let query = WorkspaceQuery {
+                workspace_id: ws_id,
+            };
+            let list = call_guide_json::<_, SessionListResponse>(
+                &self.client,
+                host_opt,
+                "list_sessions",
+                &query,
+            )
+            .or_else(|_| {
+                if host_opt.is_some() {
+                    call_guide_json::<_, SessionListResponse>(
+                        &self.client,
+                        None,
+                        "list_sessions",
+                        &query,
+                    )
+                } else {
+                    Err("list_sessions unavailable".to_owned())
+                }
+            })
+            .ok()?;
+            if let Some(sid) = preferred_session_id
+                && let Some(matched) = list.sessions.iter().find(|s| s.session_id == sid)
+            {
+                return Some(matched.clone());
+            }
+            list.sessions
+                .into_iter()
+                .max_by_key(|session| session.updated_unix_ms)
+        });
+
+        if let Some(session) = &fetched {
+            let cache = self.cached_guides.entry((host_opt, ws_id)).or_default();
+            cache.session = Some(session.clone());
+        }
+        fetched
+    }
+
     fn apply_initial_guide_state(
-        &self,
+        &mut self,
         model: &mut CodeReaderModel,
         host_opt: Option<Uuid>,
         ws_id: Uuid,
+        preferred_session_id: Option<Uuid>,
     ) {
-        if let Some(cache) = self
+        let cache = self
             .cached_guides
             .get(&(host_opt, ws_id))
             .or_else(|| self.cached_guides.get(&(None, ws_id)))
-            .cloned()
-        {
-            if let Some(session) = cache.session {
-                model.apply_session(session, Some(&self.client));
-            }
-            if let Some(spot) = cache.spotlight {
-                model.apply_spotlight(spot, Some(&self.client));
-            }
-            return;
-        }
-        let query = WorkspaceQuery {
-            workspace_id: ws_id,
-        };
-        let resp = call_guide_json::<_, SessionListResponse>(
-            &self.client,
-            host_opt,
-            "list_sessions",
-            &query,
-        )
-        .or_else(|_| {
-            if host_opt.is_some() {
-                call_guide_json::<_, SessionListResponse>(
-                    &self.client,
-                    None,
-                    "list_sessions",
-                    &query,
-                )
-            } else {
-                Err("list_sessions unavailable".to_owned())
-            }
+            .cloned();
+        let wanted_sid = preferred_session_id.or_else(|| {
+            cache
+                .as_ref()
+                .and_then(|c| c.spotlight.as_ref().map(|s| s.session_id))
         });
-        if let Ok(list) = resp
-            && let Some(latest) = list
-                .sessions
-                .into_iter()
-                .max_by_key(|session| session.updated_unix_ms)
-        {
-            model.apply_session(latest, Some(&self.client));
+
+        let cached_session = cache
+            .as_ref()
+            .and_then(|c| c.session.clone())
+            .filter(|s| wanted_sid.is_none_or(|sid| s.session_id == sid));
+        let session = cached_session.or_else(|| self.hydrate_session(host_opt, ws_id, wanted_sid));
+        if let Some(session) = session {
+            model.apply_session(session, Some(&self.client));
+        }
+        if let Some(spot) = cache.and_then(|c| c.spotlight) {
+            model.apply_spotlight(spot, Some(&self.client));
         }
     }
 
@@ -565,7 +616,7 @@ impl CodeReaderApp {
                 entry.model.apply_file_state(state, Some(&self.client));
                 entry.model.sync_pane_title(id, &self.client);
             } else if let Some(rs) = reader_state {
-                entry.model.mode = rs.mode;
+                entry.model.view = rs.view;
             }
             entry.dirty = true;
             self.try_present(id);
@@ -586,10 +637,11 @@ impl CodeReaderApp {
         if let Some(state) = file_state {
             model.apply_file_state(state, Some(&self.client));
         } else {
+            let preferred_sid = reader_state.as_ref().and_then(|rs| rs.session_id);
             if let Some(rs) = reader_state {
-                model.mode = rs.mode;
+                model.view = rs.view;
             }
-            self.apply_initial_guide_state(&mut model, host_opt, ws_id);
+            self.apply_initial_guide_state(&mut model, host_opt, ws_id, preferred_sid);
         }
         model.sync_pane_title(id, &self.client);
         self.mounted.insert(
@@ -653,6 +705,7 @@ mod tests {
     struct MockMediator {
         files: Mutex<HashMap<String, WorkspaceReadFileResponse>>,
         opened_panes: Mutex<Vec<(String, OpenPluginPane)>>,
+        remote_sessions: Mutex<HashMap<Uuid, ReadingSession>>,
     }
 
     impl MockMediator {
@@ -660,6 +713,7 @@ mod tests {
             Self {
                 files: Mutex::new(files),
                 opened_panes: Mutex::new(Vec::new()),
+                remote_sessions: Mutex::new(HashMap::new()),
             }
         }
     }
@@ -709,6 +763,51 @@ mod tests {
             &self,
             _req: WorkspaceGitQueryRequest,
         ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
+            Err(ProtocolFault::new("UnsupportedCapability", "unused"))
+        }
+
+        fn call_remote_service(
+            &self,
+            _caller_plugin_id: &str,
+            _host_id: Uuid,
+            service_id: &str,
+            method: &str,
+            payload_json: Vec<u8>,
+        ) -> Result<corvid_protocol::wire::ServiceResponse, ProtocolFault> {
+            if service_id == CODE_GUIDE_SERVICE_ID && method == "get_session" {
+                let req: SessionQuery = serde_json::from_slice(&payload_json).unwrap();
+                let session = self
+                    .remote_sessions
+                    .lock()
+                    .unwrap()
+                    .get(&req.session_id)
+                    .cloned();
+                return Ok(corvid_protocol::wire::ServiceResponse {
+                    call_id: String::new(),
+                    ok: true,
+                    payload_json: serde_json::to_vec(&session).unwrap(),
+                    error_code: None,
+                    error_message: None,
+                });
+            }
+            if service_id == CODE_GUIDE_SERVICE_ID && method == "list_sessions" {
+                let req: WorkspaceQuery = serde_json::from_slice(&payload_json).unwrap();
+                let sessions: Vec<ReadingSession> = self
+                    .remote_sessions
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|s| s.workspace_id == req.workspace_id)
+                    .cloned()
+                    .collect();
+                return Ok(corvid_protocol::wire::ServiceResponse {
+                    call_id: String::new(),
+                    ok: true,
+                    payload_json: serde_json::to_vec(&SessionListResponse { sessions }).unwrap(),
+                    error_code: None,
+                    error_message: None,
+                });
+            }
             Err(ProtocolFault::new("UnsupportedCapability", "unused"))
         }
     }
@@ -1024,10 +1123,8 @@ mod tests {
                 },
                 secondary_targets: Vec::new(),
                 callouts: Vec::new(),
-                completed: false,
             }],
             spotlight: None,
-            questions: Vec::new(),
             updated_unix_ms: 1,
         };
         handle.deliver_remote_service_events(
@@ -1050,7 +1147,143 @@ mod tests {
         let r_frame2 = recv_frame_for(&server_events, instance_id);
         assert_eq!(
             r_frame2.status_summary.as_deref(),
-            Some("Alpha Tour (0/1, follow)")
+            Some("Alpha Tour (1/1, follow)")
+        );
+
+        // 4. Spotlight-only cache on attach hydrates session via get_session and renders < 1/2 > stepper.
+        let hyd_host = Uuid::new_v4();
+        let hyd_ws = Uuid::new_v4();
+        let hyd_sid = Uuid::new_v4();
+        let hyd_session = ReadingSession {
+            session_id: hyd_sid,
+            workspace_id: hyd_ws,
+            source_pane_id: None,
+            title: "Hydrated Tour".into(),
+            scope: ReadingScope::Topic {
+                query: "hydrate".into(),
+            },
+            summary: None,
+            steps: vec![
+                WalkthroughStep {
+                    id: "h1".into(),
+                    order: 1,
+                    chapter: None,
+                    title: "One".into(),
+                    markdown: String::new(),
+                    primary_target: CodePointer {
+                        relative_path: "src/main.rs".into(),
+                        start_line: 1,
+                        end_line: 1,
+                        anchor_text: None,
+                        label: None,
+                        git_ref: None,
+                        drifted: false,
+                        snap_delta: 0,
+                        file_modified: false,
+                    },
+                    secondary_targets: Vec::new(),
+                    callouts: Vec::new(),
+                },
+                WalkthroughStep {
+                    id: "h2".into(),
+                    order: 2,
+                    chapter: None,
+                    title: "Two".into(),
+                    markdown: String::new(),
+                    primary_target: CodePointer {
+                        relative_path: "src/main.rs".into(),
+                        start_line: 2,
+                        end_line: 3,
+                        anchor_text: None,
+                        label: None,
+                        git_ref: None,
+                        drifted: false,
+                        snap_delta: 0,
+                        file_modified: false,
+                    },
+                    secondary_targets: Vec::new(),
+                    callouts: Vec::new(),
+                },
+            ],
+            spotlight: None,
+            updated_unix_ms: 2,
+        };
+        mediator
+            .remote_sessions
+            .lock()
+            .unwrap()
+            .insert(hyd_sid, hyd_session.clone());
+        app.cached_guides.insert(
+            (Some(hyd_host), hyd_ws),
+            CachedGuideState {
+                session: None,
+                spotlight: Some(CodeSpotlight {
+                    session_id: hyd_sid,
+                    workspace_id: Some(hyd_ws),
+                    source_pane_id: None,
+                    step_id: Some("h2".into()),
+                    target: hyd_session.steps[1].primary_target.clone(),
+                    explanation: Some("Step two".into()),
+                    dim_surrounding: true,
+                    updated_unix_ms: 3,
+                }),
+            },
+        );
+        let hyd_instance = Uuid::new_v4();
+        let mut hyd_model = CodeReaderModel::new(
+            Some(hyd_host),
+            hyd_ws,
+            corvid_plugin_sdk::PaneThemePalette {
+                background_rgb: 0x18181b,
+                surface_rgb: 0x222228,
+                foreground_rgb: 0xe4e4e7,
+                muted_rgb: 0x9ca3af,
+                accent_rgb: 0x60a5fa,
+                border_rgb: 0x3f3f46,
+                dark: true,
+            },
+            640,
+            400,
+            1.0,
+        );
+        app.apply_initial_guide_state(&mut hyd_model, Some(hyd_host), hyd_ws, None);
+        assert_eq!(hyd_model.step_position(), Some((2, 2)));
+        assert_eq!(hyd_model.status_summary(), "Hydrated Tour (2/2, follow)");
+
+        // 5. ServiceProviderChanged { available: true } re-hydrates mounted panes.
+        let mut updated_session = hyd_session.clone();
+        updated_session.title = "Rehydrated Tour".into();
+        mediator
+            .remote_sessions
+            .lock()
+            .unwrap()
+            .insert(hyd_sid, updated_session);
+        app.mounted.insert(
+            hyd_instance,
+            MountedPane {
+                host_id: Some(hyd_host),
+                workspace_id: hyd_ws,
+                surface: PaneSurface::new(hyd_instance),
+                model: Box::new(hyd_model),
+                dirty: false,
+            },
+        );
+        assert!(
+            app.handle_event(HostEvent::ServiceProviderChanged {
+                service_id: CODE_GUIDE_SERVICE_ID.into(),
+                available: true,
+                provider_plugin_id: Some("corvid.code-guide".into()),
+                host_id: Some(hyd_host),
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            app.mounted[&hyd_instance]
+                .model
+                .session
+                .as_ref()
+                .map(|s| s.title.as_str()),
+            Some("Rehydrated Tour")
         );
 
         drop(app);

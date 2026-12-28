@@ -96,14 +96,6 @@ pub fn mcp_tools_list() -> Value {
     json!({
         "tools": [
             {
-                "name": "get_reading_request",
-                "description": "Read the user's active reading request (scope & instruction) for the current workspace.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": { "workspace_id": { "type": "string" } }
-                }
-            },
-            {
                 "name": "create_walkthrough",
                 "description": "Create a multi-step guided walkthrough session containing pointer-only steps (never copy raw source code). Auto-opens Corvid's side-by-side Code Reader pane; for single-location highlights call focus_code directly.",
                 "inputSchema": {
@@ -155,28 +147,6 @@ pub fn mcp_tools_list() -> Value {
                     "type": "object",
                     "properties": { "workspace_id": { "type": "string" } }
                 }
-            },
-            {
-                "name": "list_user_questions",
-                "description": "List line-anchored question pins submitted by the user in the Code Reader.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["session_id"],
-                    "properties": { "session_id": { "type": "string" } }
-                }
-            },
-            {
-                "name": "resolve_user_question",
-                "description": "Mark a user question pin as resolved with an optional answer summary.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["session_id", "question_id"],
-                    "properties": {
-                        "session_id": { "type": "string" },
-                        "question_id": { "type": "string" },
-                        "answer": { "type": "string" }
-                    }
-                }
             }
         ]
     })
@@ -191,7 +161,7 @@ pub fn inject_tool_context(
     if let Some(obj) = args.as_object_mut() {
         if matches!(
             tool,
-            "get_reading_request" | "create_walkthrough" | "focus_code" | "get_reader_context"
+            "create_walkthrough" | "focus_code" | "get_reader_context"
         ) && !obj.contains_key("workspace_id")
             && let Some(ws) = default_workspace
         {
@@ -245,20 +215,16 @@ pub fn handle_mcp_message(
                 .unwrap_or_else(|| json!({}));
             let args = inject_tool_context(tool, raw_args, default_workspace, default_pane);
             match tool {
-                "get_reading_request"
-                | "create_walkthrough"
-                | "upsert_step"
-                | "focus_code"
-                | "get_reader_context"
-                | "list_user_questions"
-                | "resolve_user_question" => transport.call(tool, args).map(|value| {
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&value).unwrap_or_default()
-                        }]
+                "create_walkthrough" | "upsert_step" | "focus_code" | "get_reader_context" => {
+                    transport.call(tool, args).map(|value| {
+                        json!({
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&value).unwrap_or_default()
+                            }]
+                        })
                     })
-                }),
+                }
                 other => Err(anyhow::anyhow!("unknown MCP tool '{other}'")),
             }
         }
@@ -335,7 +301,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_reading_request","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_reader_context","arguments":{}}}),
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"focus_code","arguments":{"target":{"relative_path":"src/lib.rs","start_line":10,"end_line":20},"explanation":"Entry"}}}),
         );
         let mut out = Vec::new();
@@ -348,12 +314,12 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0]["id"], 1);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "corvid-guide");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 4);
         assert_eq!(lines[2]["id"], 3);
         assert_eq!(lines[3]["id"], 4);
         let calls = transport.0.borrow();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].0, "get_reading_request");
+        assert_eq!(calls[0].0, "get_reader_context");
         assert_eq!(calls[0].1["workspace_id"], ws.to_string());
         assert_eq!(calls[1].0, "focus_code");
         assert_eq!(calls[1].1["workspace_id"], ws.to_string());
