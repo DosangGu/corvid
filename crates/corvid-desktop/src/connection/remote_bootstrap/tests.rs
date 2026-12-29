@@ -338,3 +338,103 @@ fn reads_verifies_and_installs_remote_plugin_bundles() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn remote_code_guide_bundle_installs_and_discovers_with_implied_permissions() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (target, bin_name) = if cfg!(windows) {
+        ("x86_64-pc-windows-msvc", "corvid-code-guide.exe")
+    } else {
+        ("x86_64-unknown-linux-musl", "corvid-code-guide")
+    };
+    let dir = temp.path().join("daemon").join(target);
+    let plugins_dir_bundle = dir.join("plugins");
+    std::fs::create_dir_all(&plugins_dir_bundle)?;
+
+    let mut tar_buf = Vec::new();
+    {
+        let gz = flate2::write::GzEncoder::new(&mut tar_buf, flate2::Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        let manifest_bytes = include_bytes!("../../../../../plugins/code-guide/plugin.json");
+        let mut h1 = tar::Header::new_gnu();
+        h1.set_size(manifest_bytes.len() as u64);
+        h1.set_mode(0o644);
+        h1.set_cksum();
+        tar.append_data(&mut h1, "plugin.json", &manifest_bytes[..])?;
+
+        let bin_bytes = b"#!/bin/sh\necho corvid-code-guide\n";
+        let mut h2 = tar::Header::new_gnu();
+        h2.set_size(bin_bytes.len() as u64);
+        h2.set_mode(0o755);
+        h2.set_cksum();
+        tar.append_data(&mut h2, bin_name, &bin_bytes[..])?;
+        tar.into_inner()?.finish()?;
+    }
+
+    let archive_name = "corvid.code-guide.tar.gz";
+    std::fs::write(plugins_dir_bundle.join(archive_name), &tar_buf)?;
+    let sha256 = hex::encode(Sha256::digest(&tar_buf));
+    std::fs::write(
+        plugins_dir_bundle.join("manifest.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "target": target,
+            "version": env!("CARGO_PKG_VERSION"),
+            "source_revision": "0".repeat(40),
+            "plugins": [{
+                "id": "corvid.code-guide",
+                "archive": archive_name,
+                "size": tar_buf.len(),
+                "sha256": sha256,
+            }]
+        }))?,
+    )?;
+
+    let bundles = read_remote_plugin_bundles_for_target(&dir, target)?;
+    assert_eq!(bundles.len(), 1);
+    assert_eq!(bundles[0].id, "corvid.code-guide");
+
+    let remote_plugins_dir = temp.path().join("remote-plugins");
+    let record = corvid_extension_host::install_verified_archive(
+        &bundles[0].archive,
+        &bundles[0].sha256,
+        &[],
+        &remote_plugins_dir,
+        Some("corvid.code-guide"),
+    )?;
+    assert_eq!(record.id, "corvid.code-guide");
+
+    let registry = corvid_extension_host::ExtensionRegistry::discover_in_dirs_for_scope(
+        &[],
+        std::slice::from_ref(&remote_plugins_dir),
+        Some(&remote_plugins_dir),
+        corvid_extension_host::PluginScope::Remote,
+    );
+    let guide = registry
+        .plugins()
+        .iter()
+        .find(|plugin| plugin.manifest.id == "corvid.code-guide")
+        .expect("corvid.code-guide should be discovered in remote scope");
+    assert!(
+        guide
+            .manifest
+            .permissions
+            .contains(&corvid_extension_host::PluginPermission::ServiceProvide)
+    );
+    assert!(
+        guide
+            .manifest
+            .permissions
+            .contains(&corvid_extension_host::PluginPermission::UiPane)
+    );
+    assert!(
+        guide
+            .manifest
+            .contributions
+            .companion_panes
+            .iter()
+            .any(|c| c.plugin_id == "corvid.code-reader" && c.view_kind == "code_reader")
+    );
+
+    Ok(())
+}

@@ -17,10 +17,11 @@ pub const MAX_PLUGINS: usize = 32;
 pub const MAX_READ_CONFIG_SUBDIRS: usize = 8;
 pub const MAX_PANES_PER_PLUGIN_MANIFEST: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginTrust {
     Bundled,
+    #[default]
     User,
 }
 
@@ -124,6 +125,7 @@ pub struct PluginManifest {
     pub name: String,
     pub version: String,
     pub publisher: String,
+    #[serde(default)]
     pub trust: PluginTrust,
     pub kind: Vec<PluginKind>,
     #[serde(default)]
@@ -160,6 +162,33 @@ impl PluginManifest {
         }
     }
 
+    /// Populates structural permissions that are directly implied by `kind`,
+    /// `provides`, `requires`, and `contributions` so manifests do not have to
+    /// repeat them manually.
+    pub fn normalize_implied_permissions(&mut self) {
+        if !self.provides.is_empty() {
+            self.permissions.insert(PluginPermission::ServiceProvide);
+        }
+        if !self.requires.is_empty() {
+            self.permissions.insert(PluginPermission::ServiceConsume);
+        }
+        if self.contributions.settings.is_some() {
+            self.permissions.insert(PluginPermission::UiSettings);
+        }
+        if !self.contributions.commands.is_empty() {
+            self.permissions.insert(PluginPermission::UiCommands);
+        }
+        if self.kind.contains(&PluginKind::UiSurface) {
+            self.permissions.insert(PluginPermission::UiSurface);
+        }
+        if self.kind.contains(&PluginKind::Pane)
+            || !self.contributions.panes.is_empty()
+            || !self.contributions.companion_panes.is_empty()
+        {
+            self.permissions.insert(PluginPermission::UiPane);
+        }
+    }
+
     pub fn load_from_file(path: &Path, expected_trust: PluginTrust) -> Result<Self> {
         use std::io::Read as _;
 
@@ -193,6 +222,7 @@ impl PluginManifest {
             .with_context(|| format!("invalid plugin manifest JSON in {}", path.display()))?;
         // Never allow a user-installed manifest to elevate itself to Bundled trust.
         manifest.trust = expected_trust;
+        manifest.normalize_implied_permissions();
         manifest.validate()?;
         Ok(manifest)
     }
@@ -225,18 +255,6 @@ impl PluginManifest {
             env!("CARGO_PKG_VERSION")
         );
         ensure!(!self.kind.is_empty(), "plugin kind must not be empty");
-        if self.kind.contains(&PluginKind::UiSurface) {
-            ensure!(
-                self.permissions.contains(&PluginPermission::UiSurface),
-                "ui-surface plugin must request ui.surface permission"
-            );
-        }
-        if self.kind.contains(&PluginKind::Pane) {
-            ensure!(
-                self.permissions.contains(&PluginPermission::UiPane),
-                "pane plugin must request ui.pane permission"
-            );
-        }
 
         self.validate_entrypoint()?;
         self.validate_sandbox()?;
@@ -303,12 +321,6 @@ impl PluginManifest {
             self.provides.len() <= MAX_SERVICES_PER_PLUGIN,
             "too many provided services"
         );
-        if !self.provides.is_empty() {
-            ensure!(
-                self.permissions.contains(&PluginPermission::ServiceProvide),
-                "providing services requires service.provide permission"
-            );
-        }
         for service in &self.provides {
             ensure!(
                 valid_service_id(service),
@@ -321,12 +333,6 @@ impl PluginManifest {
             self.requires.len() <= MAX_SERVICES_PER_PLUGIN,
             "too many required services"
         );
-        if !self.requires.is_empty() {
-            ensure!(
-                self.permissions.contains(&PluginPermission::ServiceConsume),
-                "requiring services requires service.consume permission"
-            );
-        }
         for service in &self.requires {
             ensure!(
                 valid_service_id(service),
@@ -371,10 +377,6 @@ impl PluginManifest {
     fn validate_contributions(&self) -> Result<()> {
         if let Some(settings) = &self.contributions.settings {
             ensure!(
-                self.permissions.contains(&PluginPermission::UiSettings),
-                "settings contribution requires ui.settings permission"
-            );
-            ensure!(
                 valid_bounded_text(&settings.category, 64),
                 "invalid settings category"
             );
@@ -395,12 +397,6 @@ impl PluginManifest {
             self.contributions.commands.len() <= 16,
             "too many command contributions"
         );
-        if !self.contributions.commands.is_empty() {
-            ensure!(
-                self.permissions.contains(&PluginPermission::UiCommands),
-                "command contributions require ui.commands permission"
-            );
-        }
         for cmd in &self.contributions.commands {
             ensure!(valid_command_id(&cmd.id), "invalid command id");
             ensure!(valid_command_title(&cmd.title), "invalid command title");
@@ -415,9 +411,8 @@ impl PluginManifest {
         );
         if !self.contributions.panes.is_empty() {
             ensure!(
-                self.kind.contains(&PluginKind::Pane)
-                    && self.permissions.contains(&PluginPermission::UiPane),
-                "pane contributions require pane kind and ui.pane permission"
+                self.kind.contains(&PluginKind::Pane),
+                "pane contributions require pane kind"
             );
         }
         let mut seen_view_kinds = BTreeSet::new();
@@ -445,16 +440,6 @@ impl PluginManifest {
             self.contributions.companion_panes.len() <= MAX_PANES_PER_PLUGIN_MANIFEST,
             "too many companion_panes contributions (max {MAX_PANES_PER_PLUGIN_MANIFEST})"
         );
-        if !self.contributions.companion_panes.is_empty() {
-            ensure!(
-                self.trust == PluginTrust::Bundled,
-                "only bundled plugins may declare companion_panes"
-            );
-            ensure!(
-                self.permissions.contains(&PluginPermission::UiPane),
-                "companion_panes contributions require ui.pane permission"
-            );
-        }
         for companion in &self.contributions.companion_panes {
             ensure!(
                 valid_plugin_id(&companion.plugin_id),
@@ -577,7 +562,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rejects_forbidden_permissions_path_traversal_and_missing_ui_permission() {
+    fn rejects_forbidden_permissions_and_path_traversal_while_implying_ui_permissions() {
         let dir = tempfile::tempdir().unwrap();
 
         let forbidden = sample_agent_deck_json().replace(r#""ui.surface""#, r#""pty.write""#);
@@ -590,10 +575,22 @@ pub(crate) mod tests {
         std::fs::write(&p2, traversal).unwrap();
         assert!(PluginManifest::load_from_file(&p2, PluginTrust::User).is_err());
 
-        let missing_perm = sample_agent_deck_json().replace(r#""ui.settings","#, "");
-        let p3 = dir.path().join("missing-perm.json");
-        std::fs::write(&p3, missing_perm).unwrap();
-        assert!(PluginManifest::load_from_file(&p3, PluginTrust::User).is_err());
+        let omitted_trust_and_ui = sample_agent_deck_json()
+            .replace(r#""trust": "bundled","#, "")
+            .replace(
+                r#""ui.settings",
+                "ui.commands",
+                "ui.surface""#,
+                "",
+            )
+            .replace(r#""action.focus","#, r#""action.focus""#);
+        let p3 = dir.path().join("implied-ui.json");
+        std::fs::write(&p3, omitted_trust_and_ui).unwrap();
+        let loaded = PluginManifest::load_from_file(&p3, PluginTrust::User).unwrap();
+        assert_eq!(loaded.trust, PluginTrust::User);
+        assert!(loaded.permissions.contains(&PluginPermission::UiSettings));
+        assert!(loaded.permissions.contains(&PluginPermission::UiCommands));
+        assert!(loaded.permissions.contains(&PluginPermission::UiSurface));
     }
 
     #[test]
@@ -660,36 +657,37 @@ pub(crate) mod tests {
             .is_err()
         );
 
-        // Missing service.provide permission.
+        // Omitting service.provide implies it from `provides`.
+        let implied_provider = write(
+            "implied-provide-perm.json",
+            &valid_provider.replace(r#""service.provide", "#, ""),
+        )
+        .unwrap();
         assert!(
-            write(
-                "missing-provide-perm.json",
-                &valid_provider.replace(r#""service.provide", "#, ""),
-            )
-            .is_err()
+            implied_provider
+                .permissions
+                .contains(&PluginPermission::ServiceProvide)
         );
 
-        // Missing service.consume permission.
+        // Omitting service.consume implies it from `requires`.
         let valid_consumer = r#"{
             "schema_version": 1,
             "id": "corvid.consumer",
             "name": "Consumer",
             "version": "0.1.0",
             "publisher": "corvid",
-            "trust": "user",
             "kind": ["background-service"],
             "min_corvid_version": "0.15.0",
             "entrypoint": { "unix": "consumer" },
             "requires": ["ai.agents.v1"],
-            "permissions": ["service.consume"]
+            "permissions": []
         }"#;
-        assert!(write("valid-consumer.json", valid_consumer).is_ok());
+        let parsed_consumer = write("valid-consumer.json", valid_consumer).unwrap();
+        assert_eq!(parsed_consumer.trust, PluginTrust::User);
         assert!(
-            write(
-                "missing-consume-perm.json",
-                &valid_consumer.replace(r#""service.consume""#, r#""read.hosts""#),
-            )
-            .is_err()
+            parsed_consumer
+                .permissions
+                .contains(&PluginPermission::ServiceConsume)
         );
 
         // Self-dependency rejected.
@@ -715,8 +713,8 @@ pub(crate) mod tests {
                 write(
                     &format!("forbidden-{forbidden}.json"),
                     &valid_consumer.replace(
-                        r#""service.consume""#,
-                        &format!(r#""service.consume", "{forbidden}""#)
+                        r#""permissions": []"#,
+                        &format!(r#""permissions": ["{forbidden}"]"#)
                     ),
                 )
                 .is_err()
@@ -725,29 +723,27 @@ pub(crate) mod tests {
 
         // Sandbox validation: ui-surface profile requires ui-surface kind.
         let strict_ui_mismatch = valid_consumer.replace(
-            r#""permissions": ["service.consume"]"#,
-            r#""permissions": ["service.consume"], "sandbox": { "profile": "ui-surface" }"#,
+            r#""permissions": []"#,
+            r#""permissions": [], "sandbox": { "profile": "ui-surface" }"#,
         );
         assert!(write("ui-profile-mismatch.json", &strict_ui_mismatch).is_err());
 
         // Sandbox validation: net.http requires non-empty allow_http_domains.
-        let missing_domains = valid_consumer.replace(
-            r#""permissions": ["service.consume"]"#,
-            r#""permissions": ["service.consume", "net.http"]"#,
-        );
+        let missing_domains =
+            valid_consumer.replace(r#""permissions": []"#, r#""permissions": ["net.http"]"#);
         assert!(write("missing-http-domains.json", &missing_domains).is_err());
 
         // Sandbox validation: allow_http_domains requires net.http permission.
         let extra_domains = valid_consumer.replace(
-            r#""permissions": ["service.consume"]"#,
-            r#""permissions": ["service.consume"], "sandbox": { "allow_http_domains": ["api.github.com"] }"#,
+            r#""permissions": []"#,
+            r#""permissions": [], "sandbox": { "allow_http_domains": ["api.github.com"] }"#,
         );
         assert!(write("extra-http-domains.json", &extra_domains).is_err());
 
         // Sandbox validation: valid net.http + allow_http_domains succeeds.
         let valid_http = valid_consumer.replace(
-            r#""permissions": ["service.consume"]"#,
-            r#""permissions": ["service.consume", "net.http"], "sandbox": { "allow_http_domains": ["api.github.com"] }"#,
+            r#""permissions": []"#,
+            r#""permissions": ["net.http"], "sandbox": { "allow_http_domains": ["api.github.com"] }"#,
         );
         let parsed = write("valid-http.json", &valid_http).unwrap();
         assert_eq!(parsed.effective_sandbox_profile(), SandboxProfile::Strict);
@@ -756,9 +752,9 @@ pub(crate) mod tests {
         // Sandbox validation: > MAX_HTTP_DOMAINS_PER_PLUGIN rejected.
         let nine_domains: Vec<String> = (0..9).map(|i| format!(r#""d{i}.example.com""#)).collect();
         let too_many_domains = valid_consumer.replace(
-            r#""permissions": ["service.consume"]"#,
+            r#""permissions": []"#,
             &format!(
-                r#""permissions": ["service.consume", "net.http"], "sandbox": {{ "allow_http_domains": [{}] }}"#,
+                r#""permissions": ["net.http"], "sandbox": {{ "allow_http_domains": [{}] }}"#,
                 nine_domains.join(", ")
             ),
         );
@@ -817,9 +813,49 @@ pub(crate) mod tests {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../plugins/{folder}/plugin.json"));
             if path.is_file() {
-                let loaded = PluginManifest::load_from_file(&path, PluginTrust::Bundled)
+                let bundled = PluginManifest::load_from_file(&path, PluginTrust::Bundled)
                     .unwrap_or_else(|e| panic!("failed to load {}: {e:#}", path.display()));
-                assert_eq!(loaded.trust, PluginTrust::Bundled);
+                assert_eq!(bundled.trust, PluginTrust::Bundled);
+                let user = PluginManifest::load_from_file(&path, PluginTrust::User)
+                    .unwrap_or_else(|e| panic!("failed to load {} as user: {e:#}", path.display()));
+                assert_eq!(user.trust, PluginTrust::User);
+                match folder {
+                    "agent-deck" => {
+                        assert!(
+                            bundled
+                                .permissions
+                                .contains(&PluginPermission::ServiceConsume)
+                        );
+                        assert!(bundled.permissions.contains(&PluginPermission::UiSettings));
+                        assert!(bundled.permissions.contains(&PluginPermission::UiCommands));
+                        assert!(bundled.permissions.contains(&PluginPermission::UiSurface));
+                    }
+                    "ai-agents" => {
+                        assert!(
+                            bundled
+                                .permissions
+                                .contains(&PluginPermission::ServiceProvide)
+                        );
+                    }
+                    "code-guide" => {
+                        assert!(
+                            bundled
+                                .permissions
+                                .contains(&PluginPermission::ServiceProvide)
+                        );
+                        assert!(bundled.permissions.contains(&PluginPermission::UiPane));
+                    }
+                    "code-reader" => {
+                        assert!(bundled.permissions.contains(&PluginPermission::UiPane));
+                        assert!(bundled.permissions.contains(&PluginPermission::UiCommands));
+                        assert!(
+                            bundled
+                                .permissions
+                                .contains(&PluginPermission::ServiceConsume)
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -839,11 +875,10 @@ pub(crate) mod tests {
             "name": "Code Reader",
             "version": "0.23.3",
             "publisher": "corvid",
-            "trust": "user",
             "kind": ["pane"],
             "min_corvid_version": "0.15.0",
             "entrypoint": { "unix": "code-reader" },
-            "permissions": ["ui.pane"],
+            "permissions": [],
             "contributions": {
                 "panes": [{ "view_kind": "code_reader", "title": "Code Reader", "icon": "book-open" }]
             }
@@ -853,9 +888,33 @@ pub(crate) mod tests {
             parsed.effective_sandbox_profile(),
             SandboxProfile::OffscreenPane
         );
+        assert!(parsed.permissions.contains(&PluginPermission::UiPane));
 
-        let missing_perm = valid.replace(r#""permissions": ["ui.pane"]"#, r#""permissions": []"#);
-        assert!(write("missing-perm.json", &missing_perm).is_err());
+        let companion_user = r#"{
+            "schema_version": 1,
+            "id": "community.guide",
+            "name": "Guide",
+            "version": "0.24.4",
+            "publisher": "community",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.23.0",
+            "entrypoint": { "unix": "guide" },
+            "permissions": [],
+            "contributions": {
+                "companion_panes": [{ "plugin_id": "corvid.code-reader", "view_kind": "code_reader" }]
+            }
+        }"#;
+        let parsed_companion = write("companion-user.json", companion_user).unwrap();
+        assert_eq!(parsed_companion.trust, PluginTrust::User);
+        assert!(
+            parsed_companion
+                .permissions
+                .contains(&PluginPermission::UiPane)
+        );
+
+        let missing_pane_kind =
+            valid.replace(r#""kind": ["pane"]"#, r#""kind": ["background-service"]"#);
+        assert!(write("missing-pane-kind.json", &missing_pane_kind).is_err());
 
         let bad_profile = valid.replace(
             r#""kind": ["pane"]"#,

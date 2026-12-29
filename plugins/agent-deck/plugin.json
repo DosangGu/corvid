@@ -4,7 +4,6 @@
   "name": "Agent Deck",
   "version": "0.24.4",
   "publisher": "corvid",
-  "trust": "bundled",
   "kind": ["ui-surface"],
   "scope": ["local"],
   "min_corvid_version": "0.18.0",
@@ -18,11 +17,7 @@
     "ai.agents.v1"
   ],
   "permissions": [
-    "service.consume",
-    "action.focus",
-    "ui.settings",
-    "ui.commands",
-    "ui.surface"
+    "action.focus"
   ],
   "contributions": {
     "settings": {

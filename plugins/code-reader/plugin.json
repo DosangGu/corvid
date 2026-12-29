@@ -4,7 +4,6 @@
   "name": "Code Reader",
   "version": "0.24.4",
   "publisher": "corvid",
-  "trust": "bundled",
   "kind": ["pane", "background-service"],
   "scope": ["local"],
   "min_corvid_version": "0.23.0",
@@ -21,12 +20,9 @@
     "code.guide.v1"
   ],
   "permissions": [
-    "ui.pane",
-    "ui.commands",
     "read.workspace_files",
     "read.workspace_git",
-    "read.hosts",
-    "service.consume"
+    "read.hosts"
   ],
   "contributions": {
     "panes": [

@@ -4,7 +4,6 @@
   "name": "Code Guide",
   "version": "0.24.4",
   "publisher": "corvid",
-  "trust": "bundled",
   "kind": ["background-service"],
   "scope": ["local", "remote"],
   "min_corvid_version": "0.23.0",
@@ -27,9 +26,7 @@
     ]
   },
   "permissions": [
-    "service.provide",
     "read.workspace_files",
-    "read.workspace_git",
-    "ui.pane"
+    "read.workspace_git"
   ]
 }

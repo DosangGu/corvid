@@ -9,7 +9,7 @@ use corvid_extension_host::{
     ActionOrigin, BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL,
     ExtensionHostEvent, ExtensionHostMediator, ExtensionRegistry, ExtensionServer,
     ExtensionServerHandle, PluginKind, PluginPaneLaunchState, PluginPermission, PluginScope,
-    PluginSupervisor, PluginTrust, ReconcileMode, default_plugin_dirs, primary_user_plugins_dir,
+    PluginSupervisor, ReconcileMode, default_plugin_dirs, primary_user_plugins_dir,
     retire_and_shutdown, run_watch_reconcile_loop, store_fingerprint,
 };
 use corvid_hub::{HubHandle, HubServer, UnavailableActions, extract_host_snapshot_from_entities};
@@ -89,9 +89,7 @@ impl PluginBridge {
                     .plugins()
                     .iter()
                     .find(|plugin| plugin.manifest.id == cmd.plugin_id)?;
-                if plugin.manifest.trust == PluginTrust::User
-                    && plugin.manifest.kind.contains(&PluginKind::UiSurface)
-                {
+                if plugin.manifest.kind.contains(&PluginKind::UiSurface) {
                     return None;
                 }
                 let runnable =
@@ -139,9 +137,7 @@ impl PluginBridge {
             .iter()
             .find(|plugin| plugin.manifest.id == plugin_id)
             .ok_or_else(|| format!("Plugin '{plugin_id}' is unavailable."))?;
-        if plugin.manifest.trust == PluginTrust::User
-            && plugin.manifest.kind.contains(&PluginKind::UiSurface)
-        {
+        if plugin.manifest.kind.contains(&PluginKind::UiSurface) {
             return Err(format!(
                 "Plugin '{plugin_id}' is a ui-surface plugin and cannot run in remote daemon scope."
             ));
