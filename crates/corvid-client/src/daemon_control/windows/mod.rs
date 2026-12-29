@@ -36,6 +36,7 @@ pub async fn upgrade(
         || state_path(None),
         |target| Ok(target.state_directory.clone()),
     )?;
+    let managed = executable.starts_with(state.join("daemon-bin"));
     start_daemon(
         runtime,
         &directory,
@@ -46,7 +47,11 @@ pub async fn upgrade(
         Instant::now() + STARTUP_TIMEOUT,
     )
     .await?;
-    verify_replacement(runtime, target.as_ref()).await
+    verify_replacement(runtime, target.as_ref()).await?;
+    if managed {
+        let _ = corvid_update::daemon::prune_older_versions(&state, env!("CARGO_PKG_VERSION"));
+    }
+    Ok(())
 }
 
 pub async fn daemon_image(runtime: &Path) -> Result<PathBuf> {
@@ -251,6 +256,7 @@ pub async fn upgrade_managed(
         ssh,
     };
     run_managed_upgrade(&mut ops, expected_host, &state_dir).await?;
+    let _ = corvid_update::daemon::prune_older_versions(&state_dir, own_version);
     Ok(())
 }
 
