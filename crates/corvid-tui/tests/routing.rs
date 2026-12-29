@@ -3,7 +3,7 @@
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use compio::io::{AsyncWrite, AsyncWriteExt, util::Splittable};
@@ -2637,6 +2637,168 @@ async fn assert_watch_disconnected(watch: &mut ControlWire) {
     }).await.unwrap();
 }
 
+fn setup_mock_claude_launcher_plugin(fixture: &Path, runtime: &Path) -> (PathBuf, PathBuf) {
+    let plugins_dir = fixture.join("plugins");
+    let plugin_dir = plugins_dir.join("test-launcher");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let token_file = runtime
+        .join("plugin-data")
+        .join("test.claude-launcher")
+        .join("token");
+    let script = plugin_dir.join("run.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s' \"$CORVID_PLUGIN_AUTH_TOKEN\" > \"$CORVID_PLUGIN_DATA_DIR/token\"\nexec sleep 60\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{
+  "schema_version": 1,
+  "id": "test.claude-launcher",
+  "name": "Test Claude Launcher",
+  "version": "0.1.0",
+  "publisher": "corvid-test",
+  "kind": ["background-service"],
+  "scope": ["local", "remote"],
+  "min_corvid_version": "0.14.0",
+  "entrypoint": { "unix": "run.sh" },
+  "permissions": ["ui.commands", "action.launch_pane"]
+}"#,
+    )
+    .unwrap();
+    (plugins_dir, token_file)
+}
+
+fn spawn_mock_claude_launcher(
+    runtime: &Path,
+    token_file: &Path,
+) -> compio::runtime::JoinHandle<()> {
+    let ext_dir = runtime.join("ext");
+    let token_file = token_file.to_path_buf();
+    compio::runtime::spawn(async move {
+        use corvid_protocol::local::{LocalRole, connect_runtime};
+        use corvid_protocol::wire::{
+            LaunchPluginPane, PluginCommandContribution, PluginLaunchTarget, Pong, RegisterPlugin,
+            RegisterPluginCommands,
+        };
+
+        let mut auth_token = None;
+        for _ in 0..80 {
+            if let Ok(token) = std::fs::read_to_string(&token_file)
+                && !token.is_empty()
+            {
+                auth_token = Some(token);
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        let Some(auth_token) = auth_token else {
+            return;
+        };
+
+        let stream = connect_runtime(&ext_dir, LocalRole::Extension)
+            .await
+            .expect("connect mock launcher extension");
+        let (read, write) = stream.split();
+        let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+        let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+            .await
+            .unwrap();
+
+        let greeting = hello(
+            "hello-mock-launcher".into(),
+            Some("test.claude-launcher".into()),
+            vec![corvid_protocol::EXTENSION_HOST_CAPABILITY.into()],
+        );
+        writer.envelope(&greeting).await.unwrap();
+        let reply = reader.next_envelope().await.unwrap().expect("hello reply");
+        let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+
+        writer
+            .envelope(&session.envelope(
+                Some("reg-mock-launcher".into()),
+                Body::RegisterPlugin(RegisterPlugin {
+                    plugin_id: "test.claude-launcher".into(),
+                    plugin_version: "0.1.0".into(),
+                    requested_permissions: vec!["ui.commands".into(), "action.launch_pane".into()],
+                    auth_token: Some(auth_token),
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().and_then(|e| e.body),
+            Some(Body::PluginRegistered(_))
+        ));
+
+        writer
+            .envelope(&session.envelope(
+                Some("reg-mock-cmds".into()),
+                Body::RegisterPluginCommands(RegisterPluginCommands {
+                    plugin_id: "test.claude-launcher".into(),
+                    commands: vec![PluginCommandContribution {
+                        id: "launch-claude".into(),
+                        title: "Launch Claude Code".into(),
+                        action_id: Some("launch-claude".into()),
+                    }],
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.next_envelope().await.unwrap().and_then(|e| e.body),
+            Some(Body::Pong(_))
+        ));
+
+        while let Ok(Some(env)) = reader.next_envelope().await {
+            match env.body {
+                Some(Body::InvokePluginAction(action)) => {
+                    assert_eq!(action.action_id, "launch-claude");
+                    if writer
+                        .envelope(&session.envelope(env.request_id, Body::Pong(Pong {})))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if writer
+                        .envelope(&session.envelope(
+                            Some("launch-claude-pane".into()),
+                            Body::LaunchPluginPane(LaunchPluginPane {
+                                plugin_id: "test.claude-launcher".into(),
+                                label: "Claude Code".into(),
+                                argv: vec!["claude".into()],
+                                target: PluginLaunchTarget::NewTab as i32,
+                                host_id: None,
+                                workspace_id: None,
+                            }),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Some(Body::Ping(_)) => {
+                    if writer
+                        .envelope(&session.envelope(env.request_id, Body::Pong(Pong {})))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+}
+
 async fn launch_from_command_palette(
     tui: &mut Tui,
     output: &mut Vec<u8>,
@@ -2688,9 +2850,11 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
     .unwrap();
     std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
 
+    let (plugins_dir, token_file) = setup_mock_claude_launcher_plugin(fixture.path(), &runtime);
     let mut daemon_command = command(&runtime);
     daemon_command
         .env("HOME", fixture.path())
+        .env("CORVID_PLUGINS_DIR", &plugins_dir)
         .env(
             "PATH",
             std::env::join_paths([&bin, Path::new("/usr/bin"), Path::new("/bin")]).unwrap(),
@@ -2698,6 +2862,7 @@ async fn agent_launcher_focuses_new_tab_and_rolls_back_failed_launch() {
         .env("SHELL", "/bin/sh")
         .env("CORVID_FIXTURE_BINARY", env!("CARGO_BIN_EXE_corvid"));
     let _daemon = start_daemon(daemon_command, &runtime, &fixture.path().join("state")).await;
+    let _launcher = spawn_mock_claude_launcher(&runtime, &token_file);
 
     timeout(WAIT, async {
         // 1. Desktop CreateView path focuses the newly created agent tab.
@@ -2866,12 +3031,15 @@ async fn agent_launcher_resolves_home_local_bin_and_propagates_shell_env() {
     .unwrap();
     std::fs::set_permissions(&mock_shell, std::fs::Permissions::from_mode(0o700)).unwrap();
 
+    let (plugins_dir, token_file) = setup_mock_claude_launcher_plugin(fixture.path(), &runtime);
     let mut daemon_command = command(&runtime);
     daemon_command
         .env("HOME", fixture.path())
+        .env("CORVID_PLUGINS_DIR", &plugins_dir)
         .env("PATH", "/usr/bin:/bin")
         .env("SHELL", &mock_shell);
     let _daemon = start_daemon(daemon_command, &runtime, &fixture.path().join("state")).await;
+    let _launcher = spawn_mock_claude_launcher(&runtime, &token_file);
 
     timeout(WAIT, async {
         let mut tui = Tui::attach_target(
@@ -3077,9 +3245,11 @@ async fn command_palette_and_launch_clean_exit_auto_close_and_switch_back() {
         "#!/bin/sh\nprintf '\\033]7501;state=idle:app=claude\\007READY-claude\\n'\nIFS= read -r _\nexit 0\n",
     );
 
+    let (plugins_dir, token_file) = setup_mock_claude_launcher_plugin(fixture.path(), &runtime);
     let mut daemon_command = command(&runtime);
     daemon_command
         .env("HOME", fixture.path())
+        .env("CORVID_PLUGINS_DIR", &plugins_dir)
         .env(
             "PATH",
             std::env::join_paths([&bin, Path::new("/usr/bin"), Path::new("/bin")]).unwrap(),
@@ -3087,6 +3257,7 @@ async fn command_palette_and_launch_clean_exit_auto_close_and_switch_back() {
         .env("SHELL", "/bin/sh")
         .env("CORVID_FIXTURE_BINARY", env!("CARGO_BIN_EXE_corvid"));
     let _daemon = start_daemon(daemon_command, &runtime, &fixture.path().join("state")).await;
+    let _launcher = spawn_mock_claude_launcher(&runtime, &token_file);
 
     timeout(WAIT, async {
         let mut tui = Tui::attach_target(
