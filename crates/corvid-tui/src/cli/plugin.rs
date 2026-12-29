@@ -1,12 +1,15 @@
+use std::collections::BTreeSet;
 use std::io::Read;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use corvid_extension_host::{
-    MAX_PLUGIN_ARCHIVE_BYTES, PluginInventoryRecord, PluginStoreState, current_plugin_target,
-    default_plugin_dirs, download_and_verify_release, enabled_dependents_of,
-    install_verified_archive, list_installed_plugins, primary_user_plugins_dir, uninstall_plugin,
-    validate_sha256_hex,
+    AvailablePluginUpdate, CatalogPluginEntry, MAX_PLUGIN_ARCHIVE_BYTES, PluginInventoryRecord,
+    PluginOrigin, PluginPermission, PluginStoreState, PreparedPluginPackage, check_plugin_update,
+    current_plugin_target, default_plugin_dirs, download_and_verify_catalog_release,
+    download_and_verify_release, effective_registry_url, enabled_dependents_of, fetch_registry,
+    install_verified_archive_with_metadata, list_installed_plugins, primary_user_plugins_dir,
+    resolve_catalog_dependencies, uninstall_plugin, validate_registry_url, validate_sha256_hex,
 };
 use corvid_protocol::valid_plugin_id;
 
@@ -23,16 +26,36 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Download, verify SHA-256, and install a plugin from GitHub Releases.
+    /// Download, verify SHA-256, and install a plugin from a registry or GitHub Releases.
     Install {
-        /// First-party GitHub repository (DosangGu/<repo> or GitHub URL).
-        repo: String,
+        /// Plugin ID (from a configured registry), GitHub repository (owner/repo), or GitHub URL.
+        #[arg(required_unless_present = "recommended")]
+        target: Option<String>,
+        /// Install all recommended first-party plugins from the official registry.
+        #[arg(long, conflicts_with = "target")]
+        recommended: bool,
         #[arg(long)]
         version: Option<String>,
         #[arg(long)]
         yes: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Update one or all installed plugins from their recorded install sources.
+    Update {
+        #[arg(required_unless_present = "all")]
+        plugin_id: Option<String>,
+        #[arg(long, conflicts_with = "plugin_id")]
+        all: bool,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage configured plugin registry URLs.
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommand,
     },
     /// Install a SHA-256 verified plugin archive read from stdin.
     #[command(hide = true)]
@@ -68,6 +91,19 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum RegistryCommand {
+    /// List configured plugin registries (official default + custom).
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a custom HTTPS plugin registry URL.
+    Add { url: String },
+    /// Remove a custom plugin registry URL.
+    Remove { url: String },
+}
+
 pub fn run(options: Options) -> Result<u32> {
     match options.command {
         Command::List { json } => {
@@ -80,56 +116,19 @@ pub fn run(options: Options) -> Result<u32> {
             Ok(0)
         }
         Command::Install {
-            repo,
+            target,
+            recommended,
             version,
             yes,
             json,
-        } => {
-            let target = current_plugin_target()?;
-            let prepared = download_and_verify_release(&repo, version.as_deref(), target)?;
-            if !yes {
-                eprintln!(
-                    "Plugin '{}' ({}) v{} from {}",
-                    prepared.manifest.name,
-                    prepared.manifest.id,
-                    prepared.manifest.version,
-                    prepared.repo
-                );
-                eprintln!("SHA-256: {}", prepared.sha256);
-                let perms: Vec<&str> = prepared
-                    .manifest
-                    .permissions
-                    .iter()
-                    .map(|p| p.as_str())
-                    .collect();
-                eprintln!("Permissions: {}", perms.join(", "));
-                eprint!("Install this plugin? [y/N]: ");
-                let mut answer = String::new();
-                std::io::stdin().read_line(&mut answer)?;
-                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                    bail!("plugin installation cancelled");
-                }
-            }
-            let exe = std::env::current_exe().ok();
-            let (bundled, _) = default_plugin_dirs(exe.as_deref());
-            let user_dir = primary_user_plugins_dir()?;
-            let record = install_verified_archive(
-                &prepared.archive_bytes,
-                &prepared.sha256,
-                &bundled,
-                &user_dir,
-                Some(&prepared.manifest.id),
-            )?;
-            if json {
-                println!("{}", serde_json::to_string(&record)?);
-            } else {
-                println!(
-                    "Installed {} ({}) v{}",
-                    record.name, record.id, record.version
-                );
-            }
-            Ok(0)
-        }
+        } => run_install(target, recommended, version, yes, json),
+        Command::Update {
+            plugin_id,
+            all,
+            yes,
+            json,
+        } => run_update(plugin_id, all, yes, json),
+        Command::Registry { command } => run_registry(command),
         Command::InstallStdin { sha256, id, json } => {
             validate_sha256_hex(&sha256.to_ascii_lowercase())?;
             if let Some(plugin_id) = id.as_deref() {
@@ -153,12 +152,13 @@ pub fn run(options: Options) -> Result<u32> {
             let exe = std::env::current_exe().ok();
             let (bundled, _) = default_plugin_dirs(exe.as_deref());
             let user_dir = primary_user_plugins_dir()?;
-            let record = install_verified_archive(
+            let record = install_verified_archive_with_metadata(
                 &archive_bytes,
                 &sha256,
                 &bundled,
                 &user_dir,
                 id.as_deref(),
+                None,
             )?;
             if json {
                 println!("{}", serde_json::to_string(&record)?);
@@ -275,11 +275,344 @@ fn print_records(records: &[PluginInventoryRecord]) {
     }
 }
 
+fn confirm_prompt(prompt: &str) -> Result<bool> {
+    eprint!("{prompt}");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn confirm_package_install(prepared: &PreparedPluginPackage) -> Result<()> {
+    eprintln!(
+        "Plugin '{}' ({}) v{} [{}]",
+        prepared.manifest.name,
+        prepared.manifest.id,
+        prepared.manifest.version,
+        prepared.origin.label(),
+    );
+    eprintln!("Source: {} ({})", prepared.repo, prepared.tag_name);
+    eprintln!("SHA-256: {}", prepared.sha256);
+    let perms: Vec<&str> = prepared
+        .manifest
+        .permissions
+        .iter()
+        .map(|p| p.as_str())
+        .collect();
+    eprintln!(
+        "Permissions: {}",
+        if perms.is_empty() {
+            "none".to_owned()
+        } else {
+            perms.join(", ")
+        }
+    );
+    if prepared.origin == PluginOrigin::External {
+        eprintln!(
+            "Notice: Third-party plugins are not audited or warranted by Corvid. Install only from sources you trust."
+        );
+    }
+    if !confirm_prompt("Install this plugin? [y/N]: ")? {
+        bail!("plugin installation cancelled");
+    }
+    Ok(())
+}
+
+fn configured_registries(state: &PluginStoreState) -> Vec<String> {
+    let mut urls = vec![effective_registry_url(None)];
+    for custom in state.registries() {
+        if !urls.contains(custom) {
+            urls.push(custom.clone());
+        }
+    }
+    urls
+}
+
+fn install_prepared_package(
+    prepared: &PreparedPluginPackage,
+    bundled: &[std::path::PathBuf],
+    user_dir: &std::path::Path,
+) -> Result<PluginInventoryRecord> {
+    install_verified_archive_with_metadata(
+        &prepared.archive_bytes,
+        &prepared.sha256,
+        bundled,
+        user_dir,
+        Some(&prepared.manifest.id),
+        Some(prepared.source.clone()),
+    )
+}
+
+fn find_catalog_entry<'a>(
+    registries: &'a [(String, corvid_extension_host::RegistryIndex)],
+    plugin_id: &str,
+) -> Option<(&'a str, &'a CatalogPluginEntry)> {
+    for (url, index) in registries {
+        if let Some(entry) = index.plugins.iter().find(|p| p.id == plugin_id) {
+            return Some((url.as_str(), entry));
+        }
+    }
+    None
+}
+
+fn run_install(
+    target: Option<String>,
+    recommended: bool,
+    version: Option<String>,
+    yes: bool,
+    json: bool,
+) -> Result<u32> {
+    let target_triple = current_plugin_target()?;
+    let exe = std::env::current_exe().ok();
+    let (bundled, _) = default_plugin_dirs(exe.as_deref());
+    let user_dir = primary_user_plugins_dir()?;
+    let state = PluginStoreState::load(&user_dir)?;
+    let existing = list_installed_plugins(&bundled, &user_dir)?;
+    let installed_provides: BTreeSet<String> = existing
+        .iter()
+        .filter(|p| p.enabled)
+        .flat_map(|p| p.provides.iter().cloned())
+        .collect();
+
+    if recommended {
+        let reg_url = effective_registry_url(None);
+        let index = fetch_registry(Some(&reg_url))?;
+        let mut plan_ids = Vec::new();
+        for entry in index.plugins.iter().filter(|e| e.recommended) {
+            for dep in resolve_catalog_dependencies(&index, &entry.id, &installed_provides) {
+                if !plan_ids.contains(&dep.id) {
+                    plan_ids.push(dep.id.clone());
+                }
+            }
+        }
+        ensure!(
+            !plan_ids.is_empty(),
+            "official registry at {reg_url} lists no recommended plugins yet"
+        );
+        let mut installed_records = Vec::new();
+        for id in plan_ids {
+            let entry = index
+                .plugins
+                .iter()
+                .find(|e| e.id == id)
+                .context("missing recommended entry")?;
+            let prepared = download_and_verify_catalog_release(
+                &reg_url,
+                entry,
+                env!("CARGO_PKG_VERSION"),
+                target_triple,
+            )?;
+            if !yes {
+                confirm_package_install(&prepared)?;
+            }
+            installed_records.push(install_prepared_package(&prepared, &bundled, &user_dir)?);
+        }
+        if json {
+            println!("{}", serde_json::to_string(&installed_records)?);
+        } else {
+            for record in &installed_records {
+                println!(
+                    "Installed {} ({}) v{}",
+                    record.name, record.id, record.version
+                );
+            }
+        }
+        return Ok(0);
+    }
+
+    let raw_target = target.context("specify a plugin ID, GitHub repo, or --recommended")?;
+    let looks_like_plugin_id = valid_plugin_id(&raw_target) && !raw_target.contains('/');
+    if looks_like_plugin_id && version.is_none() {
+        let mut loaded = Vec::new();
+        for url in configured_registries(&state) {
+            if let Ok(index) = fetch_registry(Some(&url)) {
+                loaded.push((url, index));
+            }
+        }
+        if let Some((reg_url, _)) = find_catalog_entry(&loaded, &raw_target) {
+            let reg_url = reg_url.to_owned();
+            let index = &loaded
+                .iter()
+                .find(|(u, _)| u == &reg_url)
+                .expect("just found")
+                .1;
+            let entries = resolve_catalog_dependencies(index, &raw_target, &installed_provides);
+            let mut installed_records = Vec::new();
+            for entry in entries {
+                let prepared = download_and_verify_catalog_release(
+                    &reg_url,
+                    entry,
+                    env!("CARGO_PKG_VERSION"),
+                    target_triple,
+                )?;
+                if !yes {
+                    confirm_package_install(&prepared)?;
+                }
+                installed_records.push(install_prepared_package(&prepared, &bundled, &user_dir)?);
+            }
+            if json {
+                if installed_records.len() == 1 {
+                    println!("{}", serde_json::to_string(&installed_records[0])?);
+                } else {
+                    println!("{}", serde_json::to_string(&installed_records)?);
+                }
+            } else {
+                for record in &installed_records {
+                    println!(
+                        "Installed {} ({}) v{}",
+                        record.name, record.id, record.version
+                    );
+                }
+            }
+            return Ok(0);
+        }
+    }
+
+    let prepared = download_and_verify_release(&raw_target, version.as_deref(), target_triple)?;
+    if !yes {
+        confirm_package_install(&prepared)?;
+    }
+    let record = install_prepared_package(&prepared, &bundled, &user_dir)?;
+    if json {
+        println!("{}", serde_json::to_string(&record)?);
+    } else {
+        println!(
+            "Installed {} ({}) v{}",
+            record.name, record.id, record.version
+        );
+    }
+    Ok(0)
+}
+
+fn confirm_update_escalation(
+    update: &AvailablePluginUpdate,
+    added_perms: &BTreeSet<PluginPermission>,
+) -> Result<()> {
+    if added_perms.is_empty() {
+        return Ok(());
+    }
+    let added: Vec<&str> = added_perms.iter().map(|p| p.as_str()).collect();
+    eprintln!(
+        "Plugin '{}' ({} -> {}) requests new permissions: {}",
+        update.plugin_id,
+        update.current_version,
+        update.next_version,
+        added.join(", "),
+    );
+    if !confirm_prompt("Approve new permissions and update? [y/N]: ")? {
+        bail!("plugin update cancelled");
+    }
+    Ok(())
+}
+
+fn run_update(plugin_id: Option<String>, all: bool, yes: bool, json: bool) -> Result<u32> {
+    let target_triple = current_plugin_target()?;
+    let exe = std::env::current_exe().ok();
+    let (bundled, _) = default_plugin_dirs(exe.as_deref());
+    let user_dir = primary_user_plugins_dir()?;
+    let state = PluginStoreState::load(&user_dir)?;
+    let installed = list_installed_plugins(&bundled, &user_dir)?;
+
+    let targets: Vec<&PluginInventoryRecord> = if all {
+        installed.iter().collect()
+    } else {
+        let id = plugin_id.context("specify a plugin ID or --all")?;
+        ensure!(valid_plugin_id(&id), "invalid plugin id '{id}'");
+        let rec = installed
+            .iter()
+            .find(|r| r.id == id)
+            .with_context(|| format!("plugin '{id}' is not installed"))?;
+        vec![rec]
+    };
+
+    let mut updated = Vec::new();
+    for rec in targets {
+        let Some(source) = state.source(&rec.id) else {
+            if !all {
+                bail!(
+                    "plugin '{}' has no recorded install source; reinstall from a registry or GitHub repo",
+                    rec.id
+                );
+            }
+            continue;
+        };
+        let Some(update) = check_plugin_update(
+            &rec.id,
+            &rec.version,
+            source,
+            env!("CARGO_PKG_VERSION"),
+            target_triple,
+        )?
+        else {
+            continue;
+        };
+        let added = state.newly_added_permissions(&rec.id, &update.prepared.manifest.permissions);
+        if !yes {
+            confirm_update_escalation(&update, &added)?;
+        }
+        let record = install_prepared_package(&update.prepared, &bundled, &user_dir)?;
+        updated.push(record);
+    }
+
+    if json {
+        println!("{}", serde_json::to_string(&updated)?);
+    } else if updated.is_empty() {
+        println!("All checked plugins are up to date.");
+    } else {
+        for record in &updated {
+            println!(
+                "Updated {} ({}) to v{}",
+                record.name, record.id, record.version
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn run_registry(command: RegistryCommand) -> Result<u32> {
+    let user_dir = primary_user_plugins_dir()?;
+    let mut state = PluginStoreState::load(&user_dir)?;
+    match command {
+        RegistryCommand::List { json } => {
+            let urls = configured_registries(&state);
+            if json {
+                println!("{}", serde_json::to_string(&urls)?);
+            } else {
+                for url in urls {
+                    println!("{url}");
+                }
+            }
+        }
+        RegistryCommand::Add { url } => {
+            let trimmed = url.trim().to_owned();
+            validate_registry_url(&trimmed)?;
+            if state.add_registry(trimmed.clone()) {
+                state.save(&user_dir)?;
+                println!("Added registry {trimmed}");
+            } else {
+                println!("Registry already configured: {trimmed}");
+            }
+        }
+        RegistryCommand::Remove { url } => {
+            let trimmed = url.trim();
+            if state.remove_registry(trimmed) {
+                state.save(&user_dir)?;
+                println!("Removed registry {trimmed}");
+            } else {
+                println!("Registry was not configured: {trimmed}");
+            }
+        }
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
-    use corvid_extension_host::{PluginScope, sha256_hex};
+    use corvid_extension_host::{PluginScope, install_verified_archive, sha256_hex};
 
     use super::*;
 

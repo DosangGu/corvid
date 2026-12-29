@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::discovery::{discover_in_dirs, resolve_entrypoint};
 use crate::manifest::{PluginKind, PluginManifest, PluginScope, PluginTrust};
 use crate::permissions::PluginPermission;
-use crate::state::PluginStoreState;
+use crate::state::{PluginInstallSource, PluginStoreState};
 
 pub const MAX_PLUGIN_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ARCHIVE_FILES: usize = 512;
@@ -130,6 +130,24 @@ pub fn install_verified_archive(
     user_plugins_dir: &Path,
     expected_plugin_id: Option<&str>,
 ) -> Result<PluginInventoryRecord> {
+    install_verified_archive_with_metadata(
+        archive_bytes,
+        expected_sha256,
+        bundled_dirs,
+        user_plugins_dir,
+        expected_plugin_id,
+        None,
+    )
+}
+
+pub fn install_verified_archive_with_metadata(
+    archive_bytes: &[u8],
+    expected_sha256: &str,
+    bundled_dirs: &[PathBuf],
+    user_plugins_dir: &Path,
+    expected_plugin_id: Option<&str>,
+    source: Option<PluginInstallSource>,
+) -> Result<PluginInventoryRecord> {
     verify_archive_bytes(archive_bytes, expected_sha256)?;
     fs::create_dir_all(user_plugins_dir).with_context(|| {
         format!(
@@ -209,6 +227,10 @@ pub fn install_verified_archive(
 
     let mut state = PluginStoreState::load(user_plugins_dir)?;
     state.set_enabled(&manifest.id, true);
+    state.set_approved_permissions(&manifest.id, manifest.permissions.clone());
+    if let Some(install_source) = source {
+        state.set_source(&manifest.id, install_source);
+    }
     state.save(user_plugins_dir)?;
 
     Ok(PluginInventoryRecord {
@@ -258,7 +280,7 @@ pub fn uninstall_plugin(
     fs::remove_dir_all(&target)?;
 
     let mut state = PluginStoreState::load(user_plugins_dir)?;
-    if state.set_enabled(plugin_id, true) {
+    if state.remove_plugin_metadata(plugin_id) {
         state.save(user_plugins_dir)?;
     }
     Ok(true)
