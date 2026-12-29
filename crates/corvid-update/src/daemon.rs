@@ -148,6 +148,54 @@ pub fn install(state: &Path, client_version: &str) -> Result<PathBuf> {
     }
 }
 
+/// Remove private SemVer daemon directories under `state/daemon-bin` that are
+/// strictly older than `keep_version`.
+///
+/// Symlinks, non-SemVer entries, untrusted directories, and versions equal to
+/// or newer than `keep_version` are left untouched. Individual deletion errors
+/// (for example, an in-use executable on Windows) are ignored best-effort.
+pub fn prune_older_versions(state: &Path, keep_version: &str) -> Result<usize> {
+    let keep = version(keep_version)?;
+    let root = state.join("daemon-bin");
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {
+            let _private = StateDirectory::open(&root)?;
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error).context("locating installed Corvid daemons"),
+    }
+
+    let mut removed = 0;
+    for entry in fs::read_dir(&root).context("reading installed Corvid daemon versions")? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(candidate_version) = version(&name) else {
+            continue;
+        };
+        if candidate_version.cmp_precedence(&keep).is_ge() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if StateDirectory::open(&path).is_err() {
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 pub fn install_directory(state: &Path, client_version: &str) -> Result<PathBuf> {
     Ok(state
         .join("daemon-bin")
@@ -229,6 +277,51 @@ mod tests {
         // Upgrade lookup passes target_version as the floor, skipping older compatible daemons.
         assert_eq!(find_compatible(&client, &state, "0.11.0", "0.11.0")?, None);
         assert!(v015.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn prune_older_versions_removes_only_strictly_older_private_semver_dirs() -> Result<()> {
+        let temp = tempfile::tempdir_in(std::env::home_dir().context("locating home directory")?)?;
+        let state = temp.path().join("state");
+        assert_eq!(prune_older_versions(&state, "0.24.4")?, 0);
+
+        let root = state.join("daemon-bin");
+        let _private = StateDirectory::create_all(&root)?;
+        write_fake_daemon(&state, "0.8.2")?;
+        write_fake_daemon(&state, "0.24.3")?;
+        write_fake_daemon(&state, "0.24.4")?;
+        write_fake_daemon(&state, "0.25.0")?;
+
+        let non_semver = root.join("not-a-version");
+        fs::create_dir_all(&non_semver)?;
+        let marker = root.join("marker");
+        fs::write(&marker, b"keep")?;
+
+        #[cfg(unix)]
+        let (current_link, external_target, symlink_ver) = {
+            let current_link = root.join("current");
+            std::os::unix::fs::symlink("0.24.4/x86_64-unknown-linux-musl/corvidd", &current_link)?;
+            let external_target = temp.path().join("external");
+            fs::create_dir_all(&external_target)?;
+            let symlink_ver = root.join("0.7.0");
+            std::os::unix::fs::symlink(&external_target, &symlink_ver)?;
+            (current_link, external_target, symlink_ver)
+        };
+
+        assert_eq!(prune_older_versions(&state, "0.24.4")?, 2);
+        assert!(!root.join("0.8.2").exists());
+        assert!(!root.join("0.24.3").exists());
+        assert!(root.join("0.24.4").exists());
+        assert!(root.join("0.25.0").exists());
+        assert!(non_semver.exists());
+        assert!(marker.exists());
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(&current_link).is_ok());
+            assert!(fs::symlink_metadata(&symlink_ver).is_ok());
+            assert!(external_target.exists());
+        }
         Ok(())
     }
 }

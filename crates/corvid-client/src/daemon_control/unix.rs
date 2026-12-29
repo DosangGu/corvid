@@ -53,7 +53,13 @@ pub async fn upgrade(
     let _startup = upgrade_lock(&runtime).await?;
     let executable = resolve(&runtime)?;
     let target = stop_for_upgrade(&runtime, None).await?;
-    finish_upgrade(&runtime, target.as_ref(), &executable).await
+    finish_upgrade(&runtime, target.as_ref(), &executable).await?;
+    if let Ok(state) = super::state_path(None)
+        && executable.starts_with(state.join("daemon-bin"))
+    {
+        let _ = corvid_update::daemon::prune_older_versions(&state, env!("CARGO_PKG_VERSION"));
+    }
+    Ok(())
 }
 
 pub async fn desktop_handoff(
@@ -183,6 +189,7 @@ pub async fn upgrade_managed(
     };
     run_managed_upgrade(&mut ops, expected_host, &state).await?;
     let _ = crate::mcp::update_managed_current_link(&installed_for_link);
+    let _ = corvid_update::daemon::prune_older_versions(&state, own_version);
     Ok(())
 }
 
