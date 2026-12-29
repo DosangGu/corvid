@@ -2,11 +2,11 @@
   "schema_version": 1,
   "id": "corvid.agent-deck",
   "name": "Agent Deck",
-  "version": "0.24.4",
+  "version": "0.24.5",
   "publisher": "corvid",
   "kind": ["ui-surface"],
   "scope": ["local"],
-  "min_corvid_version": "0.18.0",
+  "min_corvid_version": "0.24.5",
   "entrypoint": {
     "unix": "corvid-agent-deck",
     "windows": "corvid-agent-deck.exe",
