@@ -1,9 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[cfg(windows)]
 use corvid_client::WslDistribution;
 use corvid_client::{DaemonInstallation, HostPlatform, RemoteHost, SshAlias};
-use corvid_extension_host::{CatalogPluginEntry, PluginInventoryRecord, PluginKind, RegistryIndex};
+use corvid_extension_host::{
+    AvailablePluginUpdate, CatalogPluginEntry, PluginInstallSource, PluginInventoryRecord,
+    PluginKind, RegistryIndex,
+};
 use gpui::{
     App, AppContext, Context, FocusHandle, IntoElement, KeyDownEvent, Render, Subscription, Task,
     Window,
@@ -66,10 +69,13 @@ pub(crate) struct PluginsState {
     pub(super) target: PluginTargetHost,
     pub(super) remote_info: Option<(HostPlatform, DaemonInstallation, String)>,
     pub(super) installed: Vec<PluginInventoryRecord>,
+    pub(super) installed_sources: HashMap<String, PluginInstallSource>,
+    pub(super) updates: HashMap<String, AvailablePluginUpdate>,
+    pub(super) updates_checking: bool,
     pub(super) installed_loading: bool,
     pub(super) installed_error: Option<String>,
     pub(super) expanded_plugins: HashSet<String>,
-    pub(super) catalog: Option<RegistryIndex>,
+    pub(super) catalogs: Vec<(String, RegistryIndex)>,
     pub(super) catalog_loading: bool,
     pub(super) catalog_error: Option<String>,
     pub(super) github_results: Vec<CatalogPluginEntry>,
@@ -78,6 +84,7 @@ pub(crate) struct PluginsState {
     pub(super) status_message: Option<String>,
     pub(super) busy: bool,
     pub(super) installed_task: Option<Task<()>>,
+    pub(super) updates_task: Option<Task<()>>,
     pub(super) catalog_task: Option<Task<()>>,
     pub(super) github_search_task: Option<Task<()>>,
     pub(super) action_task: Option<Task<()>>,
@@ -90,10 +97,13 @@ impl Default for PluginsState {
             target: PluginTargetHost::Local,
             remote_info: None,
             installed: Vec::new(),
+            installed_sources: HashMap::new(),
+            updates: HashMap::new(),
+            updates_checking: false,
             installed_loading: false,
             installed_error: None,
             expanded_plugins: HashSet::new(),
-            catalog: None,
+            catalogs: Vec::new(),
             catalog_loading: false,
             catalog_error: None,
             github_results: Vec::new(),
@@ -102,6 +112,7 @@ impl Default for PluginsState {
             status_message: None,
             busy: false,
             installed_task: None,
+            updates_task: None,
             catalog_task: None,
             github_search_task: None,
             action_task: None,
@@ -133,7 +144,7 @@ impl PluginsView {
         let search_input = cx.new(|cx| {
             TextInput::new(
                 TextInputOptions {
-                    placeholder: "Search first-party plugins or paste DosangGu/<repo> URL…".into(),
+                    placeholder: "Search plugins or paste GitHub owner/repo URL…".into(),
                     max_bytes: MAX_SEARCH_INPUT_BYTES,
                     filter: InputFilter::NoControl,
                     trim_on_paste: true,

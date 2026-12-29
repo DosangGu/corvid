@@ -8,11 +8,15 @@ pub mod surface_shm;
 
 #[cfg(feature = "installer")]
 pub use catalog::{
-    CatalogPluginEntry, DEFAULT_REGISTRY_URL, ENV_REGISTRY_URL, FIRST_PARTY_GITHUB_OWNER,
-    GitHubRelease, ParsedGitHubRepo, PreparedPluginPackage, RegistryIndex, ReleaseAsset,
-    current_plugin_target, download_and_verify_release, ensure_first_party_github_repo,
-    ensure_first_party_registry_url, fetch_github_release, fetch_registry,
-    is_first_party_github_owner, parse_github_repo, search_github_plugins, select_release_asset,
+    AvailablePluginUpdate, CatalogPluginEntry, CatalogReleaseAsset, CatalogReleaseEntry,
+    DEFAULT_REGISTRY_URL, ENV_REGISTRY_URL, FIRST_PARTY_GITHUB_OWNER, GitHubRelease,
+    ParsedGitHubRepo, PluginOrigin, PreparedPluginPackage, RegistryIndex, ReleaseAsset,
+    check_plugin_update, classify_github_owner, current_plugin_target,
+    download_and_verify_catalog_release, download_and_verify_release, effective_registry_url,
+    ensure_first_party_github_repo, ensure_first_party_registry_url, fetch_github_release,
+    fetch_registry, is_first_party_github_owner, is_first_party_registry_url, parse_github_repo,
+    resolve_catalog_dependencies, search_github_plugins, select_compatible_release,
+    select_release_asset, validate_registry_url,
 };
 #[cfg(feature = "plugin-runtime")]
 pub use corvid_sandbox::{SandboxEnforceMode, SandboxStatus};
@@ -32,8 +36,8 @@ pub use host::{
 pub use installer::{
     ArchiveFormat, MAX_ARCHIVE_FILES, MAX_EXTRACTED_BYTES, MAX_PLUGIN_ARCHIVE_BYTES,
     PluginInventoryRecord, detect_archive_format, enabled_dependents_of, inspect_archive_manifest,
-    install_verified_archive, list_installed_plugins, parse_sha256sums, sha256_hex,
-    uninstall_plugin, validate_sha256_hex,
+    install_verified_archive, install_verified_archive_with_metadata, list_installed_plugins,
+    parse_sha256sums, sha256_hex, uninstall_plugin, validate_sha256_hex,
 };
 pub use manifest::{
     CommandContribution, CompanionPaneTarget, MAX_MANIFEST_BYTES, MAX_PANES_PER_PLUGIN_MANIFEST,
@@ -58,7 +62,7 @@ pub use server::{
 #[cfg(feature = "plugin-runtime")]
 pub use server::{http_proxy, storage};
 pub use spec::{FILE_VIEWER_VIEW_KIND, FileViewerState, env, manifest, permissions};
-pub use state::{PluginGrantScope, PluginStoreState, STATE_SCHEMA_VERSION};
+pub use state::{PluginGrantScope, PluginInstallSource, PluginStoreState, STATE_SCHEMA_VERSION};
 #[cfg(feature = "plugin-runtime")]
 pub use supervisor::{
     BlockingRunner, DEFAULT_GRACEFUL_STOP_TIMEOUT, DEFAULT_RECONCILE_INTERVAL,

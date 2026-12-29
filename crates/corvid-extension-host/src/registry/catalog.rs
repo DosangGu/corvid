@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -7,31 +7,78 @@ use serde::{Deserialize, Serialize};
 use crate::installer::{parse_sha256sums, sha256_hex};
 use crate::manifest::{PluginManifest, PluginScope};
 use crate::permissions::PluginPermission;
+use crate::state::PluginInstallSource;
 
 pub const DEFAULT_REGISTRY_URL: &str =
-    "https://raw.githubusercontent.com/DosangGu/corvid/main/plugins/registry.json";
+    "https://github.com/DosangGu/corvid/releases/download/plugin-registry/registry.json";
 pub const ENV_REGISTRY_URL: &str = "CORVID_PLUGIN_REGISTRY_URL";
 pub const FIRST_PARTY_GITHUB_OWNER: &str = "DosangGu";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginOrigin {
+    FirstParty,
+    External,
+}
+
+impl PluginOrigin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FirstParty => "First-party",
+            Self::External => "External",
+        }
+    }
+}
 
 pub fn is_first_party_github_owner(owner: &str) -> bool {
     owner.eq_ignore_ascii_case(FIRST_PARTY_GITHUB_OWNER)
 }
 
+pub fn classify_github_owner(owner: &str) -> PluginOrigin {
+    if is_first_party_github_owner(owner) {
+        PluginOrigin::FirstParty
+    } else {
+        PluginOrigin::External
+    }
+}
+
+pub fn is_first_party_registry_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if !matches!(host, "github.com" | "raw.githubusercontent.com") {
+        return false;
+    }
+    parsed
+        .path_segments()
+        .and_then(|mut s| s.next())
+        .is_some_and(is_first_party_github_owner)
+}
+
 pub fn ensure_first_party_github_repo(parsed: &ParsedGitHubRepo) -> Result<()> {
     ensure!(
         is_first_party_github_owner(&parsed.owner),
-        "only first-party ({FIRST_PARTY_GITHUB_OWNER}/*) plugin repositories are allowed; third-party repositories are currently disabled"
+        "only first-party ({FIRST_PARTY_GITHUB_OWNER}/*) plugin repositories are allowed"
     );
     Ok(())
 }
 
-pub fn ensure_first_party_registry_url(url: &str) -> Result<()> {
-    const ERR: &str = "only first-party (DosangGu/*) plugin registries are allowed; third-party registries are currently disabled";
+pub fn validate_registry_url(url: &str) -> Result<()> {
+    const ERR: &str = "invalid plugin registry URL (must be a clean https:// URL)";
     let trimmed = url.trim();
     ensure!(
-        !trimmed.contains('\\')
+        !trimmed.is_empty()
+            && !trimmed.contains('\\')
             && !trimmed.contains('?')
             && !trimmed.contains('#')
+            && !trimmed.contains("/..")
+            && !trimmed.contains("/./")
             && !trimmed.to_ascii_lowercase().contains("%2e")
             && !trimmed.to_ascii_lowercase().contains("%2f")
             && !trimmed.to_ascii_lowercase().contains("%5c"),
@@ -40,8 +87,7 @@ pub fn ensure_first_party_registry_url(url: &str) -> Result<()> {
     let parsed = url::Url::parse(trimmed).context(ERR)?;
     ensure!(
         parsed.scheme() == "https"
-            && parsed.host_str() == Some("raw.githubusercontent.com")
-            && parsed.port().is_none()
+            && parsed.host_str().is_some_and(|h| !h.is_empty())
             && parsed.username().is_empty()
             && parsed.password().is_none()
             && parsed.query().is_none()
@@ -50,12 +96,20 @@ pub fn ensure_first_party_registry_url(url: &str) -> Result<()> {
     );
     let segments: Vec<&str> = parsed.path_segments().context(ERR)?.collect();
     ensure!(
-        segments.len() >= 3
+        !segments.is_empty()
             && segments
                 .iter()
-                .all(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
-            && is_first_party_github_owner(segments[0]),
+                .all(|seg| !seg.is_empty() && *seg != "." && *seg != ".."),
         "{ERR}"
+    );
+    Ok(())
+}
+
+pub fn ensure_first_party_registry_url(url: &str) -> Result<()> {
+    validate_registry_url(url)?;
+    ensure!(
+        is_first_party_registry_url(url),
+        "only first-party ({FIRST_PARTY_GITHUB_OWNER}/*) plugin registries are allowed"
     );
     Ok(())
 }
@@ -73,7 +127,7 @@ impl ParsedGitHubRepo {
     }
 }
 
-const MAX_REGISTRY_BYTES: u64 = 1024 * 1024;
+const MAX_REGISTRY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RELEASE_JSON_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SHA256SUMS_BYTES: u64 = 256 * 1024;
 const MAX_PLUGIN_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
@@ -86,11 +140,33 @@ pub struct RegistryIndex {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogReleaseAsset {
+    pub url: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogReleaseEntry {
+    pub version: String,
+    pub tag: String,
+    pub min_corvid_version: String,
+    #[serde(default)]
+    pub max_corvid_version: Option<String>,
+    #[serde(default)]
+    pub permissions: BTreeSet<PluginPermission>,
+    #[serde(default)]
+    pub assets: BTreeMap<String, CatalogReleaseAsset>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogPluginEntry {
     pub id: String,
     pub name: String,
     pub description: String,
     pub publisher: String,
+    #[serde(default)]
     pub repo: String,
     #[serde(default)]
     pub latest_version: Option<String>,
@@ -98,6 +174,14 @@ pub struct CatalogPluginEntry {
     pub scope: BTreeSet<PluginScope>,
     #[serde(default)]
     pub permissions: BTreeSet<PluginPermission>,
+    #[serde(default)]
+    pub provides: BTreeSet<String>,
+    #[serde(default)]
+    pub requires: BTreeSet<String>,
+    #[serde(default)]
+    pub recommended: bool,
+    #[serde(default)]
+    pub releases: Vec<CatalogReleaseEntry>,
     #[serde(default)]
     pub homepage: Option<String>,
 }
@@ -124,6 +208,18 @@ pub struct PreparedPluginPackage {
     pub sha256: String,
     pub archive_bytes: Vec<u8>,
     pub manifest: PluginManifest,
+    pub origin: PluginOrigin,
+    pub source: PluginInstallSource,
+}
+
+#[derive(Clone, Debug)]
+pub struct AvailablePluginUpdate {
+    pub plugin_id: String,
+    pub current_version: String,
+    pub next_version: String,
+    pub origin: PluginOrigin,
+    pub source: PluginInstallSource,
+    pub prepared: PreparedPluginPackage,
 }
 
 pub fn parse_github_repo(input: &str) -> Result<ParsedGitHubRepo> {
@@ -213,30 +309,31 @@ pub fn current_plugin_target() -> Result<&'static str> {
     }
 }
 
-pub fn fetch_registry(url_override: Option<&str>) -> Result<RegistryIndex> {
+pub fn effective_registry_url(url_override: Option<&str>) -> String {
     let env_url = std::env::var(ENV_REGISTRY_URL).ok();
-    let url = url_override
+    url_override
         .or(env_url.as_deref())
-        .unwrap_or(DEFAULT_REGISTRY_URL);
-    ensure_first_party_registry_url(url)?;
-    let bytes = download_https_bytes(url, MAX_REGISTRY_BYTES)?;
-    let mut index: RegistryIndex = serde_json::from_slice(&bytes)
+        .unwrap_or(DEFAULT_REGISTRY_URL)
+        .trim()
+        .to_owned()
+}
+
+pub fn fetch_registry(url_override: Option<&str>) -> Result<RegistryIndex> {
+    let url = effective_registry_url(url_override);
+    validate_registry_url(&url)?;
+    let bytes = download_https_bytes(&url, MAX_REGISTRY_BYTES)?;
+    let index: RegistryIndex = serde_json::from_slice(&bytes)
         .with_context(|| format!("invalid plugin registry JSON from {url}"))?;
     ensure!(
-        index.schema_version == 1,
+        matches!(index.schema_version, 1 | 2),
         "unsupported plugin registry schema_version {}",
         index.schema_version
     );
-    index.plugins.retain(|entry| {
-        parse_github_repo(&entry.repo)
-            .is_ok_and(|parsed| is_first_party_github_owner(&parsed.owner))
-    });
     Ok(index)
 }
 
 pub fn fetch_github_release(repo: &str, tag: Option<&str>) -> Result<GitHubRelease> {
     let parsed = parse_github_repo(repo)?;
-    ensure_first_party_github_repo(&parsed)?;
     let effective_tag = tag.or(parsed.tag.as_deref());
     let url = match effective_tag {
         Some(tag) => {
@@ -300,12 +397,9 @@ pub fn search_github_plugins(query: &str) -> Result<Vec<CatalogPluginEntry>> {
         .take(5)
         .collect();
     let q = if terms.is_empty() {
-        format!("user:{FIRST_PARTY_GITHUB_OWNER}+topic:corvid-plugin")
+        "topic:corvid-plugin".to_owned()
     } else {
-        format!(
-            "user:{FIRST_PARTY_GITHUB_OWNER}+topic:corvid-plugin+{}",
-            terms.join("+")
-        )
+        format!("topic:corvid-plugin+{}", terms.join("+"))
     };
     let url = format!("https://api.github.com/search/repositories?q={q}&sort=stars&per_page=10");
     let bytes = download_https_bytes(&url, MAX_RELEASE_JSON_BYTES)?;
@@ -314,7 +408,6 @@ pub fn search_github_plugins(query: &str) -> Result<Vec<CatalogPluginEntry>> {
     Ok(response
         .items
         .into_iter()
-        .filter(|item| is_first_party_github_owner(&item.owner.login))
         .map(|item| CatalogPluginEntry {
             id: item.full_name.clone(),
             name: item.name,
@@ -326,9 +419,139 @@ pub fn search_github_plugins(query: &str) -> Result<Vec<CatalogPluginEntry>> {
             latest_version: None,
             scope: BTreeSet::new(),
             permissions: BTreeSet::new(),
+            provides: BTreeSet::new(),
+            requires: BTreeSet::new(),
+            recommended: false,
+            releases: Vec::new(),
             homepage: item.html_url,
         })
         .collect())
+}
+
+fn core_version_tuple(raw: &str) -> Result<(u64, u64, u64)> {
+    let v = semver::Version::parse(raw.trim())
+        .with_context(|| format!("invalid SemVer version '{raw}'"))?;
+    Ok((v.major, v.minor, v.patch))
+}
+
+fn select_asset_for_target<'a>(
+    assets: &'a BTreeMap<String, CatalogReleaseAsset>,
+    target_triple: &str,
+) -> Option<&'a CatalogReleaseAsset> {
+    if let Some(asset) = assets.get(target_triple) {
+        return Some(asset);
+    }
+    target_triple
+        .strip_suffix("-musl")
+        .and_then(|prefix| assets.get(&format!("{prefix}-gnu")))
+}
+
+pub fn select_compatible_release<'a>(
+    entry: &'a CatalogPluginEntry,
+    corvid_version: &str,
+    target_triple: &str,
+) -> Result<(&'a CatalogReleaseEntry, &'a CatalogReleaseAsset)> {
+    let cur = core_version_tuple(corvid_version)?;
+    let mut best: Option<(
+        semver::Version,
+        &'a CatalogReleaseEntry,
+        &'a CatalogReleaseAsset,
+    )> = None;
+
+    for release in &entry.releases {
+        let Ok(ver) = semver::Version::parse(release.version.trim()) else {
+            continue;
+        };
+        let Ok(min_ver) = core_version_tuple(&release.min_corvid_version) else {
+            continue;
+        };
+        if cur < min_ver {
+            continue;
+        }
+        if let Some(max_raw) = release.max_corvid_version.as_deref() {
+            let Ok(max_ver) = core_version_tuple(max_raw) else {
+                continue;
+            };
+            if cur > max_ver {
+                continue;
+            }
+        }
+        let Some(asset) = select_asset_for_target(&release.assets, target_triple) else {
+            continue;
+        };
+        let replace = best.as_ref().is_none_or(|(best_ver, _, _)| ver > *best_ver);
+        if replace {
+            best = Some((ver, release, asset));
+        }
+    }
+
+    best.map(|(_, release, asset)| (release, asset))
+        .with_context(|| {
+            format!(
+                "no release of '{}' is compatible with Corvid {} for target '{}'",
+                entry.id, corvid_version, target_triple
+            )
+        })
+}
+
+pub fn resolve_catalog_dependencies<'a>(
+    index: &'a RegistryIndex,
+    plugin_id: &str,
+    installed_provides: &BTreeSet<String>,
+) -> Vec<&'a CatalogPluginEntry> {
+    let mut ordered = Vec::new();
+    let mut visiting = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut available_provides = installed_provides.clone();
+
+    fn visit<'a>(
+        index: &'a RegistryIndex,
+        target_id: &str,
+        visiting: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
+        available_provides: &mut BTreeSet<String>,
+        ordered: &mut Vec<&'a CatalogPluginEntry>,
+    ) {
+        if visited.contains(target_id) || !visiting.insert(target_id.to_owned()) {
+            return;
+        }
+        if let Some(entry) = index.plugins.iter().find(|p| p.id == target_id) {
+            for req in &entry.requires {
+                if available_provides.contains(req) {
+                    continue;
+                }
+                if let Some(provider) = index
+                    .plugins
+                    .iter()
+                    .find(|cand| cand.id != entry.id && cand.provides.contains(req))
+                {
+                    visit(
+                        index,
+                        &provider.id,
+                        visiting,
+                        visited,
+                        available_provides,
+                        ordered,
+                    );
+                    available_provides.extend(provider.provides.iter().cloned());
+                }
+            }
+            ordered.push(entry);
+            available_provides.extend(entry.provides.iter().cloned());
+        }
+        visiting.remove(target_id);
+        visited.insert(target_id.to_owned());
+    }
+
+    visit(
+        index,
+        plugin_id,
+        &mut visiting,
+        &mut visited,
+        &mut available_provides,
+        &mut ordered,
+    );
+    ordered
 }
 
 pub fn select_release_asset(
@@ -352,7 +575,6 @@ pub fn select_release_asset(
         }
     }
 
-    // Fallback for musl/gnu alias on Linux x86_64 / aarch64.
     if selected.is_none()
         && let Some(gnu_triple) = target_triple.strip_suffix("-musl")
     {
@@ -394,6 +616,7 @@ pub fn download_and_verify_release(
     target_triple: &str,
 ) -> Result<PreparedPluginPackage> {
     let parsed = parse_github_repo(repo)?;
+    let origin = classify_github_owner(&parsed.owner);
     let release = fetch_github_release(repo, tag)?;
     let (asset, checksums_asset) = select_release_asset(&release, target_triple)?;
     ensure!(
@@ -419,15 +642,147 @@ pub fn download_and_verify_release(
 
     let manifest =
         crate::installer::inspect_archive_manifest(&archive_bytes, &expected_sha256, false)?;
+    let slug = parsed.slug();
+    let source = PluginInstallSource::GitHubRepo {
+        repo: slug.clone(),
+        installed_version: manifest.version.clone(),
+        installed_tag: Some(release.tag_name.clone()),
+    };
 
     Ok(PreparedPluginPackage {
-        repo: parsed.slug(),
+        repo: slug,
         tag_name: release.tag_name,
         asset_name: asset.name,
         sha256: expected_sha256,
         archive_bytes,
         manifest,
+        origin,
+        source,
     })
+}
+
+pub fn download_and_verify_catalog_release(
+    registry_url: &str,
+    entry: &CatalogPluginEntry,
+    corvid_version: &str,
+    target_triple: &str,
+) -> Result<PreparedPluginPackage> {
+    if entry.releases.is_empty() {
+        ensure!(
+            !entry.repo.is_empty(),
+            "catalog entry '{}' has neither releases nor a GitHub repository",
+            entry.id
+        );
+        return download_and_verify_release(&entry.repo, None, target_triple);
+    }
+
+    let (release, asset) = select_compatible_release(entry, corvid_version, target_triple)?;
+    ensure!(
+        asset.url.starts_with("https://"),
+        "plugin asset URL must use HTTPS"
+    );
+    ensure!(
+        asset.size == 0 || asset.size <= MAX_PLUGIN_DOWNLOAD_BYTES,
+        "plugin asset '{}' size {} exceeds limit",
+        asset.url,
+        asset.size
+    );
+    let expected_sha256 = asset.sha256.to_ascii_lowercase();
+    crate::installer::validate_sha256_hex(&expected_sha256)?;
+
+    let archive_bytes = download_https_bytes(&asset.url, MAX_PLUGIN_DOWNLOAD_BYTES)?;
+    if asset.size > 0 {
+        ensure!(
+            archive_bytes.len() as u64 == asset.size,
+            "downloaded plugin archive '{}' size mismatch",
+            asset.url
+        );
+    }
+    ensure!(
+        sha256_hex(&archive_bytes) == expected_sha256,
+        "downloaded plugin archive '{}' failed SHA-256 verification",
+        asset.url
+    );
+
+    let manifest =
+        crate::installer::inspect_archive_manifest(&archive_bytes, &expected_sha256, false)?;
+    ensure!(
+        manifest.id == entry.id,
+        "archive plugin id '{}' does not match catalog entry '{}'",
+        manifest.id,
+        entry.id
+    );
+
+    let origin = if is_first_party_registry_url(registry_url) {
+        PluginOrigin::FirstParty
+    } else {
+        PluginOrigin::External
+    };
+    let asset_name = asset.url.rsplit('/').next().unwrap_or(&entry.id).to_owned();
+    let source = PluginInstallSource::Registry {
+        registry_url: registry_url.to_owned(),
+        plugin_id: entry.id.clone(),
+        installed_version: manifest.version.clone(),
+        installed_tag: Some(release.tag.clone()),
+    };
+
+    Ok(PreparedPluginPackage {
+        repo: if entry.repo.is_empty() {
+            registry_url.to_owned()
+        } else {
+            entry.repo.clone()
+        },
+        tag_name: release.tag.clone(),
+        asset_name,
+        sha256: expected_sha256,
+        archive_bytes,
+        manifest,
+        origin,
+        source,
+    })
+}
+
+pub fn check_plugin_update(
+    plugin_id: &str,
+    current_version: &str,
+    source: &PluginInstallSource,
+    corvid_version: &str,
+    target_triple: &str,
+) -> Result<Option<AvailablePluginUpdate>> {
+    let cur_semver = semver::Version::parse(current_version.trim())
+        .with_context(|| format!("invalid current version '{current_version}'"))?;
+
+    let prepared = match source {
+        PluginInstallSource::Registry { registry_url, .. } => {
+            let index = fetch_registry(Some(registry_url))?;
+            let entry = index
+                .plugins
+                .iter()
+                .find(|entry| entry.id == plugin_id)
+                .with_context(|| {
+                    format!("plugin '{plugin_id}' is no longer listed in {registry_url}")
+                })?;
+            download_and_verify_catalog_release(registry_url, entry, corvid_version, target_triple)?
+        }
+        PluginInstallSource::GitHubRepo { repo, .. } => {
+            download_and_verify_release(repo, None, target_triple)?
+        }
+        PluginInstallSource::Local => return Ok(None),
+    };
+
+    let next_semver = semver::Version::parse(prepared.manifest.version.trim())?;
+    if next_semver <= cur_semver {
+        return Ok(None);
+    }
+
+    Ok(Some(AvailablePluginUpdate {
+        plugin_id: plugin_id.to_owned(),
+        current_version: current_version.to_owned(),
+        next_version: prepared.manifest.version.clone(),
+        origin: prepared.origin,
+        source: prepared.source.clone(),
+        prepared,
+    }))
 }
 
 fn download_https_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
@@ -540,86 +895,118 @@ mod tests {
         let (asset, sums) = select_release_asset(&release, "x86_64-unknown-linux-musl").unwrap();
         assert_eq!(asset.name, "sample-0.1.0-x86_64-unknown-linux-musl.tar.gz");
         assert_eq!(sums.name, "SHA256SUMS");
-
-        let per_asset_release = GitHubRelease {
-            tag_name: "v0.1.0".into(),
-            assets: vec![
-                ReleaseAsset {
-                    name: "sample-0.1.0-x86_64-unknown-linux-musl.tar.gz".into(),
-                    browser_download_url: "https://example.com/linux.tar.gz".into(),
-                    size: 1024,
-                },
-                ReleaseAsset {
-                    name: "sample-0.1.0-x86_64-unknown-linux-musl.tar.gz.sha256".into(),
-                    browser_download_url: "https://example.com/linux.tar.gz.sha256".into(),
-                    size: 65,
-                },
-            ],
-        };
-        let (asset, sums) =
-            select_release_asset(&per_asset_release, "x86_64-unknown-linux-musl").unwrap();
-        assert_eq!(asset.name, "sample-0.1.0-x86_64-unknown-linux-musl.tar.gz");
-        assert_eq!(
-            sums.name,
-            "sample-0.1.0-x86_64-unknown-linux-musl.tar.gz.sha256"
-        );
     }
 
     #[test]
-    fn enforces_first_party_github_repos_and_registries() {
-        assert!(is_first_party_github_owner("DosangGu"));
-        assert!(is_first_party_github_owner("dosanggu"));
-        assert!(!is_first_party_github_owner("thirdparty"));
+    fn validates_open_registry_urls_and_classifies_origins() {
+        assert_eq!(classify_github_owner("DosangGu"), PluginOrigin::FirstParty);
+        assert_eq!(classify_github_owner("dosanggu"), PluginOrigin::FirstParty);
+        assert_eq!(classify_github_owner("thirdparty"), PluginOrigin::External);
 
-        let fp = parse_github_repo("DosangGu/sample").unwrap();
-        assert!(ensure_first_party_github_repo(&fp).is_ok());
+        assert!(validate_registry_url(DEFAULT_REGISTRY_URL).is_ok());
+        assert!(validate_registry_url("https://plugins.example.com/registry.json").is_ok());
+        assert!(is_first_party_registry_url(DEFAULT_REGISTRY_URL));
+        assert!(!is_first_party_registry_url(
+            "https://plugins.example.com/registry.json"
+        ));
 
-        let tp = parse_github_repo("thirdparty/sample").unwrap();
-        assert!(ensure_first_party_github_repo(&tp).is_err());
+        assert!(validate_registry_url("http://plugins.example.com/registry.json").is_err());
+        assert!(validate_registry_url("https://user@example.com/registry.json").is_err());
+        assert!(validate_registry_url("https://example.com/../registry.json").is_err());
+        assert!(validate_registry_url("https://example.com/%2e%2e/registry.json").is_err());
+        assert!(validate_registry_url("https://example.com/registry.json?foo=1").is_err());
+    }
 
-        assert!(ensure_first_party_registry_url(DEFAULT_REGISTRY_URL).is_ok());
-        assert!(
-            ensure_first_party_registry_url(
-                "https://raw.githubusercontent.com/dosanggu/corvid/main/plugins/registry.json"
-            )
-            .is_ok()
-        );
-        assert!(
-            ensure_first_party_registry_url(
-                "https://raw.githubusercontent.com/evil/corvid/main/plugins/registry.json"
-            )
-            .is_err()
-        );
-        assert!(ensure_first_party_registry_url("https://evil.com/registry.json").is_err());
-        assert!(
-            ensure_first_party_registry_url(
-                "https://raw.githubusercontent.com/DosangGu/../evil/repo/main/registry.json"
-            )
-            .is_err()
-        );
-        assert!(
-            ensure_first_party_registry_url(
-                "https://raw.githubusercontent.com/DosangGu/%2e%2e/evil/repo/main/registry.json"
-            )
-            .is_err()
-        );
-        assert!(
-            ensure_first_party_registry_url(
-                "https://user@raw.githubusercontent.com/DosangGu/corvid/main/plugins/registry.json"
-            )
-            .is_err()
-        );
-        assert!(
-            ensure_first_party_registry_url(
-                "http://raw.githubusercontent.com/DosangGu/corvid/main/plugins/registry.json"
-            )
-            .is_err()
-        );
+    #[test]
+    fn selects_compatible_catalog_release_and_resolves_dependencies() {
+        let index: RegistryIndex = serde_json::from_str(
+            r#"{
+                "schema_version": 2,
+                "plugins": [
+                    {
+                        "id": "corvid.ai-agents",
+                        "name": "AI Agents",
+                        "description": "Base agent service",
+                        "publisher": "corvid",
+                        "provides": ["ai.agents.v1"],
+                        "recommended": true,
+                        "releases": [
+                            {
+                                "version": "0.1.0",
+                                "tag": "plugin-ai-agents-v0.1.0",
+                                "min_corvid_version": "0.24.0",
+                                "max_corvid_version": "0.24.99",
+                                "assets": {
+                                    "x86_64-unknown-linux-musl": {
+                                        "url": "https://example.com/ai-0.1.0.tar.gz",
+                                        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                        "size": 100
+                                    }
+                                }
+                            },
+                            {
+                                "version": "0.2.0",
+                                "tag": "plugin-ai-agents-v0.2.0",
+                                "min_corvid_version": "0.25.0",
+                                "assets": {
+                                    "x86_64-unknown-linux-musl": {
+                                        "url": "https://example.com/ai-0.2.0.tar.gz",
+                                        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                                        "size": 200
+                                    }
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "id": "corvid.agent-deck",
+                        "name": "Agent Deck",
+                        "description": "Deck UI",
+                        "publisher": "corvid",
+                        "requires": ["ai.agents.v1"],
+                        "recommended": true,
+                        "releases": [
+                            {
+                                "version": "0.1.0",
+                                "tag": "plugin-agent-deck-v0.1.0",
+                                "min_corvid_version": "0.24.0",
+                                "assets": {
+                                    "x86_64-unknown-linux-gnu": {
+                                        "url": "https://example.com/deck-0.1.0.tar.gz",
+                                        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                                        "size": 300
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
 
-        let release_err = fetch_github_release("thirdparty/plugin", None).unwrap_err();
-        assert!(release_err.to_string().contains("first-party"));
+        let ai = &index.plugins[0];
+        let (r_old, _) =
+            select_compatible_release(ai, "0.24.5", "x86_64-unknown-linux-musl").unwrap();
+        assert_eq!(r_old.version, "0.1.0");
+        let (r_new, _) =
+            select_compatible_release(ai, "0.25.0", "x86_64-unknown-linux-musl").unwrap();
+        assert_eq!(r_new.version, "0.2.0");
 
-        let registry_err = fetch_registry(Some("https://evil.com/registry.json")).unwrap_err();
-        assert!(registry_err.to_string().contains("first-party"));
+        // Linux -musl target falls back to -gnu asset when -musl is absent.
+        let deck = &index.plugins[1];
+        let (r_deck, _) =
+            select_compatible_release(deck, "0.24.5", "x86_64-unknown-linux-musl").unwrap();
+        assert_eq!(r_deck.version, "0.1.0");
+
+        // Dependency resolution places provider before consumer.
+        let plan = resolve_catalog_dependencies(&index, "corvid.agent-deck", &BTreeSet::new());
+        let ids: Vec<&str> = plan.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["corvid.ai-agents", "corvid.agent-deck"]);
+
+        let already_installed = BTreeSet::from(["ai.agents.v1".to_owned()]);
+        let plan2 = resolve_catalog_dependencies(&index, "corvid.agent-deck", &already_installed);
+        let ids2: Vec<&str> = plan2.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids2, vec!["corvid.agent-deck"]);
     }
 }

@@ -7,8 +7,29 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+use crate::permissions::PluginPermission;
+
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 const STATE_FILE_NAME: &str = "state.json";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginInstallSource {
+    Registry {
+        registry_url: String,
+        plugin_id: String,
+        installed_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        installed_tag: Option<String>,
+    },
+    GitHubRepo {
+        repo: String,
+        installed_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        installed_tag: Option<String>,
+    },
+    Local,
+}
 
 /// Optional per-plugin target restrictions persisted in `state.json`.
 ///
@@ -79,6 +100,12 @@ pub struct PluginStoreState {
     pub disabled: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub grants: BTreeMap<String, PluginGrantScope>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, PluginInstallSource>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub approved_permissions: BTreeMap<String, BTreeSet<PluginPermission>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registries: Vec<String>,
 }
 
 impl Default for PluginStoreState {
@@ -87,6 +114,9 @@ impl Default for PluginStoreState {
             schema_version: STATE_SCHEMA_VERSION,
             disabled: BTreeSet::new(),
             grants: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            approved_permissions: BTreeMap::new(),
+            registries: Vec::new(),
         }
     }
 }
@@ -156,6 +186,64 @@ impl PluginStoreState {
             self.grants.insert(plugin_id.to_owned(), normalized);
         }
     }
+
+    pub fn source(&self, plugin_id: &str) -> Option<&PluginInstallSource> {
+        self.sources.get(plugin_id)
+    }
+
+    pub fn set_source(&mut self, plugin_id: &str, source: PluginInstallSource) {
+        self.sources.insert(plugin_id.to_owned(), source);
+    }
+
+    pub fn approved_permissions(&self, plugin_id: &str) -> Option<&BTreeSet<PluginPermission>> {
+        self.approved_permissions.get(plugin_id)
+    }
+
+    pub fn set_approved_permissions(
+        &mut self,
+        plugin_id: &str,
+        permissions: BTreeSet<PluginPermission>,
+    ) {
+        self.approved_permissions
+            .insert(plugin_id.to_owned(), permissions);
+    }
+
+    pub fn newly_added_permissions(
+        &self,
+        plugin_id: &str,
+        next_permissions: &BTreeSet<PluginPermission>,
+    ) -> BTreeSet<PluginPermission> {
+        match self.approved_permissions.get(plugin_id) {
+            Some(prev) => next_permissions.difference(prev).copied().collect(),
+            None => BTreeSet::new(),
+        }
+    }
+
+    pub fn remove_plugin_metadata(&mut self, plugin_id: &str) -> bool {
+        let mut changed = self.disabled.remove(plugin_id);
+        changed |= self.grants.remove(plugin_id).is_some();
+        changed |= self.sources.remove(plugin_id).is_some();
+        changed |= self.approved_permissions.remove(plugin_id).is_some();
+        changed
+    }
+
+    pub fn registries(&self) -> &[String] {
+        &self.registries
+    }
+
+    pub fn add_registry(&mut self, url: String) -> bool {
+        if self.registries.iter().any(|existing| existing == &url) {
+            return false;
+        }
+        self.registries.push(url);
+        true
+    }
+
+    pub fn remove_registry(&mut self, url: &str) -> bool {
+        let before = self.registries.len();
+        self.registries.retain(|existing| existing != url);
+        self.registries.len() != before
+    }
 }
 
 #[cfg(test)]
@@ -206,5 +294,48 @@ mod tests {
         let mut cleared = reloaded;
         cleared.set_grant_scope("community.example", PluginGrantScope::default());
         assert!(!cleared.grants.contains_key("community.example"));
+    }
+
+    #[test]
+    fn install_sources_approved_permissions_and_registries_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        // Legacy state.json without new fields loads cleanly.
+        std::fs::write(
+            PluginStoreState::state_path(dir.path()),
+            r#"{"schema_version":1,"disabled":["a.b"]}"#,
+        )
+        .unwrap();
+        let mut state = PluginStoreState::load(dir.path()).unwrap();
+        assert!(!state.is_enabled("a.b"));
+        assert!(state.registries().is_empty());
+
+        state.set_source(
+            "community.example",
+            PluginInstallSource::Registry {
+                registry_url: "https://example.com/registry.json".into(),
+                plugin_id: "community.example".into(),
+                installed_version: "0.1.0".into(),
+                installed_tag: Some("v0.1.0".into()),
+            },
+        );
+        state.set_approved_permissions(
+            "community.example",
+            BTreeSet::from([PluginPermission::ReadHosts]),
+        );
+        assert!(state.add_registry("https://example.com/registry.json".into()));
+        assert!(!state.add_registry("https://example.com/registry.json".into()));
+        state.save(dir.path()).unwrap();
+
+        let reloaded = PluginStoreState::load(dir.path()).unwrap();
+        assert_eq!(
+            reloaded.registries(),
+            &["https://example.com/registry.json".to_owned()]
+        );
+        let added = reloaded.newly_added_permissions(
+            "community.example",
+            &BTreeSet::from([PluginPermission::ReadHosts, PluginPermission::ReadTerminals]),
+        );
+        assert_eq!(added, BTreeSet::from([PluginPermission::ReadTerminals]));
+        assert!(reloaded.source("community.example").is_some());
     }
 }
