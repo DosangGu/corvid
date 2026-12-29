@@ -7,9 +7,7 @@ import io
 import json
 from pathlib import Path
 import re
-import shutil
 import tarfile
-import tempfile
 import tomllib
 import zipfile
 

@@ -53,7 +53,9 @@ jobs:
           fi
       - name: Install Rust toolchain
         run: rustup toolchain install --no-self-update
-      - run: cargo fmt --all -- --check
+      - run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path plugins/Cargo.toml --all -- --check
       - name: Check icons and package manifests
         run: |
           python3 deploy/test_icons.py
@@ -61,6 +63,7 @@ jobs:
           python3 deploy/test_macos_package.py
           python3 deploy/test_crates_io.py
           python3 deploy/test_release.py
+          python3 deploy/test_plugin_release.py
           python3 tests/platform/common/test_harness.py
           python3 tools/test_code_health.py
           python3 tools/test_corvid_macos_runner.py

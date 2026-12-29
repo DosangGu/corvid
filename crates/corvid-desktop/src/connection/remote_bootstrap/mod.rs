@@ -1,15 +1,22 @@
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use corvid_client::{DaemonInstallation, HostPlatform, InteractiveConnection, RemoteHost};
+use corvid_extension_host::{
+    MAX_PLUGIN_ARCHIVE_BYTES, PluginInstallSource, PluginScope, PluginStoreState, RegistryIndex,
+    discover_in_dirs, download_and_verify_catalog_release, download_and_verify_release,
+    fetch_registry, primary_user_plugins_dir, sha256_hex, validate_sha256_hex,
+};
 use corvid_protocol::{
     CompatibilityStatus, MIN_COMPATIBLE_DAEMON_VERSION, ProtocolFault, evaluate_compatibility,
 };
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::connection::daemon_prompt::{
@@ -345,8 +352,23 @@ async fn sync_remote_plugins(
     daemon: DaemonInstallation,
     progress: &impl Fn(&str),
 ) {
-    let bundles = match read_remote_plugin_bundles(host, platform).await {
-        Ok(bundles) => bundles,
+    let target = match host.probe_daemon_target(platform).await {
+        Ok(target) => target.to_owned(),
+        Err(error) => {
+            eprintln!("corvid-desktop: skipping remote plugin sync: {error:#}");
+            return;
+        }
+    };
+    let bundles = match corvid_async::task::spawn_blocking(move || {
+        resolve_remote_plugin_bundles_for_host(&target)
+    })
+    .await
+    {
+        Ok(Ok(bundles)) => bundles,
+        Ok(Err(error)) => {
+            eprintln!("corvid-desktop: skipping remote plugin sync: {error:#}");
+            return;
+        }
         Err(error) => {
             eprintln!("corvid-desktop: skipping remote plugin sync: {error:#}");
             return;
@@ -355,7 +377,7 @@ async fn sync_remote_plugins(
     if bundles.is_empty() {
         return;
     }
-    progress("Installing bundled plugins on the execution host…");
+    progress("Syncing remote plugins to the execution host…");
     for bundle in bundles {
         if let Err(error) = host
             .run_plugin_command(
@@ -547,117 +569,341 @@ pub(crate) async fn read_bundle(
     )
 }
 
-#[derive(Deserialize)]
-struct RemotePluginsManifest {
-    schema_version: u32,
-    target: String,
-    version: String,
-    plugins: Vec<RemotePluginBundleEntry>,
-}
-
-#[derive(Deserialize)]
-struct RemotePluginBundleEntry {
-    id: String,
-    archive: String,
-    size: u64,
-    sha256: String,
-}
-
 pub(crate) struct VerifiedRemotePluginBundle {
     pub(crate) id: String,
     pub(crate) archive: Vec<u8>,
     pub(crate) sha256: String,
 }
 
-pub(crate) async fn read_remote_plugin_bundles(
-    host: &RemoteHost,
-    platform: HostPlatform,
-) -> Result<Vec<VerifiedRemotePluginBundle>> {
-    let target = host.probe_daemon_target(platform).await?;
-    let exe = std::env::current_exe()?;
-    let directory = corvid_update::layout::for_executable(&exe)?.remote_runtime(target);
-    read_remote_plugin_bundles_for_target(&directory, target)
+fn valid_cache_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 128
+        && !segment.starts_with('.')
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
 }
 
-pub(crate) fn read_remote_plugin_bundles_for_target(
-    directory: &Path,
+pub(crate) fn default_remote_plugin_cache_dir() -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .filter(|v| !v.is_empty())
+            .context("LOCALAPPDATA and APPDATA are not set")?;
+        Ok(PathBuf::from(base).join("corvid").join("plugin-cache"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .context("HOME is not set")?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Caches")
+            .join("corvid")
+            .join("plugin-cache"))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(xdg).join("corvid").join("plugin-cache"));
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .context("HOME is not set")?;
+        Ok(PathBuf::from(home)
+            .join(".cache")
+            .join("corvid")
+            .join("plugin-cache"))
+    }
+}
+
+fn cache_entry_dir(
+    cache_dir: &Path,
+    plugin_id: &str,
+    version: &str,
+    target: &str,
+) -> Result<PathBuf> {
+    ensure!(
+        corvid_protocol::valid_plugin_id(plugin_id),
+        "invalid cached plugin id '{plugin_id}'"
+    );
+    ensure!(
+        valid_cache_segment(version),
+        "invalid cached plugin version '{version}'"
+    );
+    ensure!(
+        valid_cache_segment(target),
+        "invalid cached plugin target '{target}'"
+    );
+    Ok(cache_dir.join(plugin_id).join(version).join(target))
+}
+
+fn read_verified_cache_file(
+    path: &Path,
+    plugin_id: &str,
+    expected_sha256: &str,
+) -> Result<VerifiedRemotePluginBundle> {
+    let max_archive = MAX_PLUGIN_ARCHIVE_BYTES as u64;
+    let file = File::open(path)
+        .with_context(|| format!("opening cached plugin archive '{}'", path.display()))?;
+    let mut archive = Vec::new();
+    file.take(max_archive + 1).read_to_end(&mut archive)?;
+    ensure!(
+        archive.len() as u64 <= max_archive,
+        "cached plugin archive '{}' exceeds size limit",
+        path.display()
+    );
+    let actual_sha256 = sha256_hex(&archive);
+    ensure!(
+        actual_sha256 == expected_sha256,
+        "cached plugin archive for '{plugin_id}' failed SHA-256 verification"
+    );
+    Ok(VerifiedRemotePluginBundle {
+        id: plugin_id.to_owned(),
+        archive,
+        sha256: actual_sha256,
+    })
+}
+
+pub(crate) fn write_cached_remote_plugin(
+    cache_dir: &Path,
+    plugin_id: &str,
+    version: &str,
+    target: &str,
+    sha256: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    let normalized_sha = sha256.to_ascii_lowercase();
+    validate_sha256_hex(&normalized_sha)?;
+    ensure!(
+        bytes.len() <= MAX_PLUGIN_ARCHIVE_BYTES,
+        "remote plugin archive for '{plugin_id}' exceeds size limit"
+    );
+    ensure!(
+        sha256_hex(bytes) == normalized_sha,
+        "remote plugin archive for '{plugin_id}' failed SHA-256 verification before caching"
+    );
+    let dir = cache_entry_dir(cache_dir, plugin_id, version, target)?;
+    fs::create_dir_all(&dir)?;
+    let dest = dir.join(format!("{normalized_sha}.archive"));
+    let mut temp = NamedTempFile::new_in(&dir)?;
+    temp.write_all(bytes)?;
+    temp.flush()?;
+    temp.persist(&dest)
+        .map_err(|err| err.error)
+        .with_context(|| format!("persisting cached plugin archive '{}'", dest.display()))?;
+    Ok(dest)
+}
+
+pub(crate) fn read_cached_remote_plugin(
+    cache_dir: &Path,
+    plugin_id: &str,
+    version: &str,
+    target: &str,
+    expected_sha256: Option<&str>,
+) -> Result<Option<VerifiedRemotePluginBundle>> {
+    let dir = cache_entry_dir(cache_dir, plugin_id, version, target)?;
+    if let Some(raw_sha) = expected_sha256 {
+        let normalized = raw_sha.to_ascii_lowercase();
+        validate_sha256_hex(&normalized)?;
+        let path = dir.join(format!("{normalized}.archive"));
+        if !path.is_file() {
+            return Ok(None);
+        }
+        return read_verified_cache_file(&path, plugin_id, &normalized).map(Some);
+    }
+
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(None);
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if ext != "archive" {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let candidate_sha = stem.to_ascii_lowercase();
+        if validate_sha256_hex(&candidate_sha).is_err() {
+            continue;
+        }
+        return read_verified_cache_file(&path, plugin_id, &candidate_sha).map(Some);
+    }
+    Ok(None)
+}
+
+pub(crate) fn resolve_remote_plugin_bundles_for_host(
     target: &str,
 ) -> Result<Vec<VerifiedRemotePluginBundle>> {
-    let plugins_dir = directory.join("plugins");
-    let manifest_path = plugins_dir.join("manifest.json");
-    if !manifest_path.is_file() {
-        return Ok(Vec::new());
-    }
-    let file = File::open(&manifest_path)
-        .with_context(|| format!("The {target} remote plugin bundle manifest is unavailable"))?;
-    let mut manifest_bytes = Vec::new();
-    file.take(MAX_MANIFEST + 1)
-        .read_to_end(&mut manifest_bytes)?;
-    ensure!(
-        manifest_bytes.len() as u64 <= MAX_MANIFEST,
-        "remote plugin bundle manifest is too large"
-    );
-    let manifest: RemotePluginsManifest =
-        serde_json::from_slice(&manifest_bytes).context("reading remote plugin bundle manifest")?;
-    ensure!(
-        manifest.schema_version == 1 && manifest.target == target,
-        "invalid remote plugin bundle manifest"
-    );
-    ensure!(
-        manifest.version == env!("CARGO_PKG_VERSION"),
-        "The remote plugin bundle is version {}. Use the bundle for this Desktop build ({})",
-        manifest.version,
-        env!("CARGO_PKG_VERSION")
-    );
-    ensure!(
-        manifest.plugins.len() <= MAX_REMOTE_PLUGIN_BUNDLES,
-        "too many remote plugin bundles"
-    );
+    let user_plugins_dir = primary_user_plugins_dir()?;
+    let store_state = PluginStoreState::load(&user_plugins_dir)?;
+    let discovered = discover_in_dirs(&[], std::slice::from_ref(&user_plugins_dir));
+    let cache_dir = default_remote_plugin_cache_dir().ok();
+    let mut registry_cache: HashMap<String, RegistryIndex> = HashMap::new();
+    let mut verified = Vec::new();
 
-    let max_archive = corvid_extension_host::MAX_PLUGIN_ARCHIVE_BYTES as u64;
-    let mut verified = Vec::with_capacity(manifest.plugins.len());
-    for entry in manifest.plugins {
-        ensure!(
-            corvid_protocol::valid_plugin_id(&entry.id),
-            "invalid remote plugin id '{}'",
-            entry.id
-        );
-        ensure!(
-            !entry.archive.is_empty()
-                && entry.archive.ends_with(".tar.gz")
-                && !entry.archive.contains('/')
-                && !entry.archive.contains('\\')
-                && !entry.archive.contains(".."),
-            "invalid remote plugin archive filename '{}'",
-            entry.archive
-        );
-        ensure!(
-            (1..=max_archive).contains(&entry.size),
-            "invalid remote plugin bundle size for '{}'",
-            entry.id
-        );
-        let file = File::open(plugins_dir.join(&entry.archive))
-            .with_context(|| format!("opening remote plugin bundle '{}'", entry.archive))?;
-        let mut bytes = Vec::new();
-        file.take(entry.size + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 == entry.size,
-            "remote plugin bundle size did not match for '{}'",
-            entry.id
-        );
-        let sha256 = hex::encode(Sha256::digest(&bytes));
-        ensure!(
-            sha256 == entry.sha256,
-            "remote plugin bundle SHA-256 did not match for '{}'",
-            entry.id
-        );
-        verified.push(VerifiedRemotePluginBundle {
-            id: entry.id,
-            archive: bytes,
-            sha256,
-        });
+    for plugin in discovered {
+        if verified.len() >= MAX_REMOTE_PLUGIN_BUNDLES {
+            break;
+        }
+        let plugin_id = &plugin.manifest.id;
+        if !store_state.is_enabled(plugin_id)
+            || !plugin.manifest.scope.contains(&PluginScope::Remote)
+        {
+            continue;
+        }
+
+        let resolved = match store_state.sources.get(plugin_id) {
+            Some(PluginInstallSource::Registry {
+                registry_url,
+                plugin_id: source_id,
+                installed_version,
+                ..
+            }) => resolve_registry_plugin_for_target(
+                cache_dir.as_deref(),
+                &mut registry_cache,
+                registry_url,
+                source_id,
+                installed_version,
+                target,
+            ),
+            Some(PluginInstallSource::GitHubRepo {
+                repo,
+                installed_version,
+                installed_tag,
+            }) => resolve_github_plugin_for_target(
+                cache_dir.as_deref(),
+                plugin_id,
+                repo,
+                installed_version,
+                installed_tag.as_deref(),
+                target,
+            ),
+            Some(PluginInstallSource::Local) | None => {
+                eprintln!(
+                    "corvid-desktop: skipping remote sync for '{plugin_id}' (no recorded registry or GitHub source)"
+                );
+                continue;
+            }
+        };
+
+        match resolved {
+            Ok(bundle) => verified.push(bundle),
+            Err(error) => {
+                eprintln!(
+                    "corvid-desktop: failed to prepare remote plugin '{plugin_id}' for {target}: {error:#}"
+                );
+            }
+        }
     }
+
     Ok(verified)
+}
+
+fn resolve_registry_plugin_for_target(
+    cache_dir: Option<&Path>,
+    registry_cache: &mut HashMap<String, RegistryIndex>,
+    registry_url: &str,
+    plugin_id: &str,
+    installed_version: &str,
+    target: &str,
+) -> Result<VerifiedRemotePluginBundle> {
+    if let Some(cache) = cache_dir
+        && let Ok(Some(bundle)) =
+            read_cached_remote_plugin(cache, plugin_id, installed_version, target, None)
+    {
+        return Ok(bundle);
+    }
+
+    if !registry_cache.contains_key(registry_url) {
+        let index = fetch_registry(Some(registry_url))?;
+        registry_cache.insert(registry_url.to_owned(), index);
+    }
+    let index = registry_cache
+        .get(registry_url)
+        .context("missing cached registry index")?;
+    let entry = index
+        .plugins
+        .iter()
+        .find(|candidate| candidate.id == plugin_id)
+        .with_context(|| format!("plugin '{plugin_id}' not found in registry '{registry_url}'"))?;
+
+    let package = download_and_verify_catalog_release(
+        registry_url,
+        entry,
+        env!("CARGO_PKG_VERSION"),
+        target,
+    )?;
+    if let Some(cache) = cache_dir
+        && let Err(error) = write_cached_remote_plugin(
+            cache,
+            &package.manifest.id,
+            &package.manifest.version,
+            target,
+            &package.sha256,
+            &package.archive_bytes,
+        )
+    {
+        eprintln!(
+            "corvid-desktop: failed to cache remote plugin '{}': {error:#}",
+            package.manifest.id
+        );
+    }
+
+    Ok(VerifiedRemotePluginBundle {
+        id: package.manifest.id,
+        archive: package.archive_bytes,
+        sha256: package.sha256,
+    })
+}
+
+fn resolve_github_plugin_for_target(
+    cache_dir: Option<&Path>,
+    plugin_id: &str,
+    repo: &str,
+    installed_version: &str,
+    installed_tag: Option<&str>,
+    target: &str,
+) -> Result<VerifiedRemotePluginBundle> {
+    if let Some(cache) = cache_dir
+        && let Ok(Some(bundle)) =
+            read_cached_remote_plugin(cache, plugin_id, installed_version, target, None)
+    {
+        return Ok(bundle);
+    }
+
+    let package = download_and_verify_release(repo, installed_tag, target)?;
+    if let Some(cache) = cache_dir
+        && let Err(error) = write_cached_remote_plugin(
+            cache,
+            &package.manifest.id,
+            &package.manifest.version,
+            target,
+            &package.sha256,
+            &package.archive_bytes,
+        )
+    {
+        eprintln!(
+            "corvid-desktop: failed to cache remote plugin '{}': {error:#}",
+            package.manifest.id
+        );
+    }
+
+    Ok(VerifiedRemotePluginBundle {
+        id: package.manifest.id,
+        archive: package.archive_bytes,
+        sha256: package.sha256,
+    })
 }
 
 fn read_verified_bundle_file(

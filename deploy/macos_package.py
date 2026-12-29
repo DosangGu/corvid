@@ -72,58 +72,11 @@ def app_bundle(stage, version):
     shutil.move(stage / "daemon", app / "Contents/Resources/daemon")
     icon(app / "Contents/Resources/corvid.icns")
     copy(stage / "LICENSE", app / "Contents/Resources/LICENSE")
-    gpl_license = stage / "LICENSE-GPL-3.0"
-    if gpl_license.exists():
-        copy(gpl_license, app / "Contents/Resources/LICENSE-GPL-3.0")
     copy(stage / "STIX-OFL.txt", app / "Contents/Resources/STIX-OFL.txt")
     sign(binaries / "corvid")
     sign(binaries / "corvidd")
     build_relaunch_helper(app)
     # Remote runtime manifests describe the exact transferred bytes. Do not re-sign them.
-    plugin = stage / "plugins/agent-deck/corvid-agent-deck"
-    if plugin.exists():
-        helper = app / "Contents/Helpers/Corvid Agent Deck.app"
-        copy(plugin, helper / "Contents/MacOS/corvid-agent-deck", True)
-        plist(helper, "Corvid Agent Deck", "corvid-agent-deck", "org.corvid.agent-deck", version, True)
-        copy(app / "Contents/Resources/corvid.icns", helper / "Contents/Resources/corvid.icns")
-        deck_license = stage / "plugins/agent-deck/LICENSE"
-        if deck_license.exists():
-            copy(deck_license, helper / "Contents/Resources/LICENSE")
-        deck_manifest = stage / "plugins/agent-deck/plugin.json"
-        if deck_manifest.exists():
-            deck_dest = app / "Contents/Resources/plugins/agent-deck"
-            copy(deck_manifest, deck_dest / "plugin.json")
-            if deck_license.exists():
-                copy(deck_license, deck_dest / "LICENSE")
-        sign(helper)
-    ai_agents = stage / "plugins/ai-agents/corvid-ai-agents"
-    if ai_agents.exists():
-        ai_dest = app / "Contents/Resources/plugins/ai-agents"
-        copy(ai_agents, ai_dest / "corvid-ai-agents", True)
-        ai_manifest = stage / "plugins/ai-agents/plugin.json"
-        if ai_manifest.exists():
-            copy(ai_manifest, ai_dest / "plugin.json")
-        ai_license = stage / "plugins/ai-agents/LICENSE"
-        if ai_license.exists():
-            copy(ai_license, ai_dest / "LICENSE")
-        sign(ai_dest / "corvid-ai-agents")
-    for folder, exe_name in [
-        ("code-guide", "corvid-code-guide"),
-        ("code-reader", "corvid-code-reader"),
-    ]:
-        src_bin = stage / f"plugins/{folder}/{exe_name}"
-        if src_bin.exists():
-            dest = app / f"Contents/Resources/plugins/{folder}"
-            copy(src_bin, dest / exe_name, True)
-            manifest_src = stage / f"plugins/{folder}/plugin.json"
-            if manifest_src.exists():
-                copy(manifest_src, dest / "plugin.json")
-            license_src = stage / f"plugins/{folder}/LICENSE"
-            if license_src.exists():
-                copy(license_src, dest / "LICENSE")
-            sign(dest / exe_name)
-    if (stage / "plugins").exists():
-        shutil.rmtree(stage / "plugins")
     shutil.rmtree(stage / "icons")
     sign(app)
     run("codesign", "--verify", "--deep", "--strict", app)

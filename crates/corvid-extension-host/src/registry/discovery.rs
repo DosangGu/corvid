@@ -52,11 +52,6 @@ pub fn default_plugin_dirs(current_exe: Option<&Path>) -> (Vec<PathBuf>, Vec<Pat
         if let Some(contents) = exe_dir.parent() {
             push_unique(contents.join("Resources").join("plugins"));
         }
-        // In Cargo dev builds/tests (`target/debug/<bin>` or `target/debug/deps/<test>`),
-        // also discover bundled workspace plugins at `<workspace>/plugins`.
-        if let Some(workspace_plugins) = workspace_plugins_dir(exe_dir) {
-            push_unique(workspace_plugins);
-        }
     }
 
     let mut user = Vec::new();
@@ -65,19 +60,6 @@ pub fn default_plugin_dirs(current_exe: Option<&Path>) -> (Vec<PathBuf>, Vec<Pat
     }
 
     (bundled, user)
-}
-
-fn workspace_plugins_dir(exe_dir: &Path) -> Option<PathBuf> {
-    let mut dir = Some(exe_dir);
-    for _ in 0..5 {
-        let current = dir?;
-        let candidate = current.join("plugins");
-        if current.join("Cargo.toml").is_file() && candidate.is_dir() {
-            return Some(candidate);
-        }
-        dir = current.parent();
-    }
-    None
 }
 
 pub fn discover_in_dirs(bundled_dirs: &[PathBuf], user_dirs: &[PathBuf]) -> Vec<DiscoveredPlugin> {
@@ -330,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn default_plugin_dirs_includes_packaged_and_dev_workspace_layouts() {
+    fn default_plugin_dirs_excludes_cargo_workspace_plugins_dir() {
         let root = tempfile::tempdir().unwrap();
         let pkg_exe = root.path().join("bin/corvid");
         let (bundled, _) = default_plugin_dirs(Some(&pkg_exe));
@@ -345,6 +327,6 @@ mod tests {
 
         let test_exe = dev_deps.join("corvid_test-123");
         let (dev_bundled, _) = default_plugin_dirs(Some(&test_exe));
-        assert!(dev_bundled.contains(&repo.join("plugins")));
+        assert!(!dev_bundled.contains(&repo.join("plugins")));
     }
 }

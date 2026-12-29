@@ -30,7 +30,7 @@ SPECS = (
 
 SUITES = {
     "feature": ("desktop-fonts", "dock-update", "tui-control"),
-    "smoke": ("desktop-paste", "deck-window"),
+    "smoke": ("desktop-paste",),
     "qualify": ("tui-pty-tty", "dock-update", "desktop-lifecycle", "desktop-direct"),
 }
 

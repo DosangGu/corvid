@@ -35,16 +35,13 @@ SPECS = (
 
 SUITES = {
     "feature": ("desktop-fonts", "desktop-standalone-daemon", "tui-pty-tty"),
-    "smoke": ("desktop-paste", "deck-window"),
+    "smoke": ("desktop-paste",),
     "qualify": (
         "desktop-title-ssh",
         "desktop-lifecycle",
         "desktop-direct",
         "desktop-standalone-daemon",
         "desktop-remote-update",
-        "deck-window",
-        "deck-focus",
-        "deck-ui",
     ),
 }
 
