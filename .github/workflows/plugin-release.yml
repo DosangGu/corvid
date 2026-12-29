@@ -24,6 +24,7 @@ concurrency:
 env:
   CARGO_INCREMENTAL: '0'
   PYTHONUNBUFFERED: '1'
+  MACOSX_DEPLOYMENT_TARGET: '15.0'
 
 jobs:
   plan:
@@ -32,7 +33,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       tags: ${{ steps.plan.outputs.tags }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: plan
@@ -53,7 +54,11 @@ jobs:
               tags = {slug: os.environ["REF_NAME"]}
           else:
               raw = os.environ["INPUT_PLUGINS"].strip()
-              selected = sorted(plugin_release.PLUGIN_CONFIGS) if raw == "all" else [s.strip() for s in raw.split(",") if s.strip()]
+              selected = (
+                  sorted(plugin_release.PLUGIN_CONFIGS)
+                  if raw == "all"
+                  else [s.strip() for s in raw.split(",") if s.strip()]
+              )
               tags = {}
               for slug in selected:
                   ver, _ = plugin_release.validate_plugin(slug)
@@ -68,22 +73,23 @@ jobs:
               "aarch64-pc-windows-msvc": "windows-11-arm",
               "aarch64-apple-darwin": "macos-latest",
           }
-          jobs = []
+          grouped = {}
           for slug in selected:
               ver, _ = plugin_release.validate_plugin(slug, tags[slug])
               cfg = plugin_release.PLUGIN_CONFIGS[slug]
               for target in cfg["targets"]:
-                  jobs.append({
+                  runner = runner_for[target]
+                  grouped.setdefault(runner, []).append({
                       "plugin": slug,
                       "crate": cfg["crate"],
                       "binary": cfg["binary"],
                       "tag": tags[slug],
                       "version": ver,
                       "target": target,
-                      "os": runner_for[target],
                   })
+          matrix = [{"os": runner, "items": items} for runner, items in grouped.items()]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"matrix={json.dumps({'include': jobs})}\n")
+              out.write(f"matrix={json.dumps({'include': matrix})}\n")
               out.write(f"tags={json.dumps(tags)}\n")
           PY
 
@@ -92,9 +98,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{
+        fromJSON(
+          (
+            matrix.os == 'macos-latest' &&
+            vars.MACOS_SELF_HOSTED_ENABLED == 'true' &&
+            (github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && github.event.pull_request.head.repo.full_name == github.repository))
+          )
+          && '["self-hosted","macOS","ARM64","corvid-macos-ondemand"]'
+          || toJSON(matrix.os)
+        )
+      }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Linux musl/desktop build dependencies
@@ -102,33 +119,91 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: build-essential binutils musl-tools libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev
-      - name: Linux musl linker
-        if: endsWith(matrix.target, '-musl')
-        run: |
-          target_key=$(echo '${{ matrix.target }}' | tr '[:lower:]-' '[:upper:]_')
-          echo "CARGO_TARGET_${target_key}_LINKER=musl-gcc" >> "$GITHUB_ENV"
       - run: rustup toolchain install --no-self-update
-      - run: rustup target add ${{ matrix.target }}
-      - name: Build plugin binary
+      - name: Prepare macOS build environment
+        if: runner.os == 'macOS'
+        run: bash deploy/macos/prepare-build.sh
+      - name: Build and package plugins for ${{ matrix.os }}
+        env:
+          ITEMS_JSON: ${{ toJSON(matrix.items) }}
         shell: bash
         run: |
-          if [[ "${{ matrix.target }}" == *-musl ]]; then export CC=musl-gcc; fi
-          cargo build --manifest-path plugins/Cargo.toml --locked --release --target ${{ matrix.target }} -p ${{ matrix.crate }}
-      - name: Package plugin archive
-        shell: bash
-        run: |
-          suffix=""
-          if [[ "${{ matrix.target }}" == *-windows-* ]]; then suffix=".exe"; fi
-          python3 deploy/plugin_release.py package \
-            --plugin "${{ matrix.plugin }}" \
-            --target "${{ matrix.target }}" \
-            --tag "${{ matrix.tag }}" \
-            --binary "plugins/target/${{ matrix.target }}/release/${{ matrix.binary }}${suffix}" \
-            --output "dist/${{ matrix.plugin }}"
+          python3 - <<'PY'
+          import json, os, subprocess, sys, tempfile
+          from pathlib import Path
+
+          sys.path.insert(0, "deploy")
+
+          items = json.loads(os.environ["ITEMS_JSON"])
+          by_target = {}
+          for item in items:
+              by_target.setdefault(item["target"], []).append(item)
+
+          for target, target_items in by_target.items():
+              subprocess.run(["rustup", "target", "add", target], check=True)
+              env = dict(os.environ)
+              if target.endswith("-musl"):
+                  env["CC"] = "musl-gcc"
+                  target_key = target.upper().replace("-", "_")
+                  env[f"CARGO_TARGET_{target_key}_LINKER"] = "musl-gcc"
+
+              crates = sorted({item["crate"] for item in target_items})
+              cmd = [
+                  "cargo", "build",
+                  "--manifest-path", "plugins/Cargo.toml",
+                  "--locked", "--release",
+                  "--target", target,
+              ]
+              for crate in crates:
+                  cmd.extend(["-p", crate])
+              print(f"Building {target}: {' '.join(crates)}", flush=True)
+              subprocess.run(cmd, env=env, check=True)
+
+              suffix = ".exe" if "-windows-" in target else ""
+              for item in target_items:
+                  slug = item["plugin"]
+                  binary = Path("plugins/target") / target / "release" / f"{item['binary']}{suffix}"
+                  output = Path("dist") / slug
+                  pkg_cmd = [
+                      sys.executable, "deploy/plugin_release.py", "package",
+                      "--plugin", slug,
+                      "--target", target,
+                      "--tag", item["tag"],
+                      "--output", str(output),
+                  ]
+                  if target == "aarch64-apple-darwin":
+                      import macos_package
+                      import package as core_package
+
+                      if slug == "agent-deck":
+                          with tempfile.TemporaryDirectory(prefix="corvid-deck-app-") as tmp:
+                              app = Path(tmp) / "Corvid Agent Deck.app"
+                              macos_package.plist(
+                                  app,
+                                  "Corvid Agent Deck",
+                                  "corvid-agent-deck",
+                                  "org.corvid.agent-deck",
+                                  item["version"],
+                                  True,
+                              )
+                              core_package.copy(binary, app / "Contents/MacOS/corvid-agent-deck", True)
+                              macos_package.icon(app / "Contents/Resources/corvid.icns")
+                              license_src = Path("plugins/agent-deck/LICENSE")
+                              if license_src.is_file():
+                                  core_package.copy(license_src, app / "Contents/Resources/LICENSE")
+                              macos_package.sign(app)
+                              macos_package.run("codesign", "--verify", "--deep", "--strict", app)
+                              subprocess.run([*pkg_cmd, "--macos-app", str(app)], check=True)
+                      else:
+                          macos_package.sign(binary)
+                          subprocess.run([*pkg_cmd, "--binary", str(binary)], check=True)
+                  else:
+                      subprocess.run([*pkg_cmd, "--binary", str(binary)], check=True)
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: plugin-${{ matrix.plugin }}-${{ matrix.target }}
-          path: dist/${{ matrix.plugin }}/
+          name: plugin-dist-${{ matrix.os }}
+          path: dist/
           if-no-files-found: error
 
   publish:
@@ -141,12 +216,12 @@ jobs:
       group: plugin-registry-update
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: plugin-*
+          pattern: plugin-dist-*
           path: dist
           merge-multiple: true
       - name: Publish plugin GitHub releases (--latest=false)
@@ -158,30 +233,33 @@ jobs:
           import json, os, subprocess
           from pathlib import Path
 
+          repo = os.environ["GITHUB_REPOSITORY"]
           tags = json.loads(os.environ["TAGS_JSON"])
           dist = Path("dist")
           for slug, tag in tags.items():
+              slug_dir = dist / slug
               assets = sorted(
-                  str(p) for p in dist.iterdir()
-                  if p.is_file() and (p.name.endswith(".tar.gz") or p.name.endswith(".zip") or p.name.endswith(".sha256"))
-                  and slug in p.name
+                  str(p) for p in slug_dir.iterdir()
+                  if p.is_file() and p.name.endswith((".tar.gz", ".zip", ".sha256"))
               )
               if not assets:
-                  raise RuntimeError(f"No packaged assets found for {slug}")
-              sums = []
-              for p in assets:
-                  if p.endswith(".sha256"):
-                      sums.append(Path(p).read_text(encoding="utf-8"))
-              sums_file = dist / f"{slug}-SHA256SUMS"
+                  raise RuntimeError(f"No packaged assets found for {slug} in {slug_dir}")
+              sums = [Path(p).read_text(encoding="utf-8") for p in assets if p.endswith(".sha256")]
+              sums_file = slug_dir / "SHA256SUMS"
               sums_file.write_text("".join(sums), encoding="utf-8")
-              exists = subprocess.run(["gh", "release", "view", tag, "--repo", "${{ github.repository }}"], capture_output=True)
+              upload_files = [*assets, str(sums_file)]
+              exists = subprocess.run(["gh", "release", "view", tag, "--repo", repo], capture_output=True)
               if exists.returncode != 0:
                   subprocess.run([
-                      "gh", "release", "create", tag, "--repo", "${{ github.repository }}",
-                      "--title", tag, "--notes", f"Independent release for Corvid plugin `{slug}`.", "--latest=false",
+                      "gh", "release", "create", tag,
+                      "--repo", repo,
+                      "--target", "main",
+                      "--title", tag,
+                      "--notes", f"Independent release for Corvid plugin `{slug}`.",
+                      "--latest=false",
                   ], check=True)
-              subprocess.run(["gh", "release", "upload", tag, *assets, "--repo", "${{ github.repository }}", "--clobber"], check=True)
-              subprocess.run(["gh", "release", "edit", tag, "--repo", "${{ github.repository }}", "--latest=false"], check=True)
+              subprocess.run(["gh", "release", "upload", tag, *upload_files, "--repo", repo, "--clobber"], check=True)
+              subprocess.run(["gh", "release", "edit", tag, "--repo", repo, "--latest=false"], check=True)
           PY
       - name: Update plugin-registry release asset
         env:
@@ -191,15 +269,15 @@ jobs:
           if ! gh release view plugin-registry --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create plugin-registry --repo "$GITHUB_REPOSITORY" \
               --target main --title "Corvid Official Plugin Registry" \
-              --notes "Machine-readable multi-version plugin catalog (`registry.json`) for Corvid." \
+              --notes 'Machine-readable multi-version plugin catalog (`registry.json`) for Corvid.' \
               --latest=false
           fi
           rm -f existing-registry.json
           gh release download plugin-registry --repo "$GITHUB_REPOSITORY" --pattern "registry.json" --output existing-registry.json || true
           if [[ -f existing-registry.json ]]; then
-            python3 deploy/plugin_release.py update-registry --registry existing-registry.json --release-meta dist/*.meta.json --output registry.json
+            python3 deploy/plugin_release.py update-registry --registry existing-registry.json --release-meta dist/*/*.meta.json --output registry.json
           else
-            python3 deploy/plugin_release.py update-registry --release-meta dist/*.meta.json --output registry.json
+            python3 deploy/plugin_release.py update-registry --release-meta dist/*/*.meta.json --output registry.json
           fi
           gh release upload plugin-registry registry.json --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit plugin-registry --repo "$GITHUB_REPOSITORY" --latest=false
