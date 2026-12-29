@@ -1,7 +1,7 @@
 # Plugin Workspace, Distribution, and Release Decoupling
 
 > Status: **Implemented (Phases 1–4)** (tracked in [#1131](https://github.com/DosangGu/corvid/issues/1131)).
-> Post-merge operational step: trigger `.github/workflows/plugin-release.yml` (`workflow_dispatch`, `plugins=all`) to publish the initial `plugin-<slug>-v0.1.0` releases and `plugin-registry` `registry.json` asset.
+> Post-merge operational step: trigger `.github/workflows/plugin-release.yml` (`workflow_dispatch`, `plugins=all`) to publish the initial `plugin-<slug>-v<ver>` releases and deploy `registry.json` via GitHub Pages.
 > See [Plugin Access Architecture and Multi-Host Routing](plugins.md) for the security and capability model, [Plugin Panes (`ui.pane`)](plugin-panes.md) for offscreen pane compositing, [Plugins & SDK Guide](../guides/plugins.md) for manifest syntax and `corvid-plugin-sdk`, and [Release Distribution, Installation, and Updates](../guides/release-and-install.md) for core release mechanics.
 
 This document defines the target architecture and phased roadmap for decoupling Corvid's first-party plugins (`corvid.ai-agents`, `corvid.agent-deck`, `corvid.code-guide`, and `corvid.code-reader`) from the core Corvid application's Cargo workspace, release bundles, and CI pipelines—while keeping source development inside the single `DosangGu/corvid` repository on `main` and preserving a clean future path to splitting plugins into a separate repository.
@@ -108,17 +108,17 @@ This allows `corvid plugin update [--all]` and the Desktop `Plugins` window to c
   - **Single plugin**: Pushing a `plugin-<slug>-v<semver>` tag builds and publishes only that plugin.
   - **Coordinated batch**: Triggering `workflow_dispatch` with a plugin list (for example `code-guide,code-reader` or `all`) builds selected plugins in parallel, creates their respective tags/releases, and updates the catalog once atomically after all releases succeed.
 
-### 4.2 Zero-Branch `registry.json` Hosting (`plugin-registry` Release Asset)
+### 4.2 Zero-Branch `registry.json` Hosting (GitHub Pages Workflow)
 
-To avoid maintaining an extra `plugin-registry`/`gh-pages` branch or pushing automated bot commits to `main`, the official multi-version `registry.json` is hosted as a release asset on a single fixed, non-latest release tag (`plugin-registry`):
+To avoid maintaining an extra `gh-pages` branch, pushing automated bot commits to `main`, or conflicting with GitHub **Immutable Releases** (which forbid mutating assets on published releases), the official multi-version `registry.json` is deployed via GitHub Actions Pages (`actions/deploy-pages`):
 
 ```text
-https://github.com/DosangGu/corvid/releases/download/plugin-registry/registry.json
+https://dosanggu.github.io/corvid/registry.json
 ```
 
-- **No GitHub API rate-limit pressure**: Both `registry.json` and per-target plugin archives are fetched via CDN `/releases/download/...` URLs rather than unauthenticated `api.github.com` calls (60 requests/hour per IP).
-- **Serialized atomic updates**: The catalog update job in `plugin-release.yml` uses a dedicated `concurrency` group (`plugin-registry-update`, `cancel-in-progress: false`) to download the current asset, merge the newly published release entry, validate the JSON schema, and upload via `gh release upload plugin-registry registry.json --clobber`.
-- **Non-intrusive release ordering**: Replacing an asset on an existing release preserves its `published_at` timestamp and `--latest=false` status, keeping core `v*` releases unaffected.
+- **Compatible with Immutable Releases**: Individual plugin releases (`plugin-<slug>-v<ver>`) are created as drafts, populated with all target archives and `SHA256SUMS`, and published with `--draft=false --latest=false`. `registry.json` is updated separately in the `deploy-registry` job without mutating any published GitHub Release.
+- **No GitHub API rate-limit pressure**: Both `registry.json` and per-target plugin archives are fetched over HTTPS CDN URLs rather than unauthenticated `api.github.com` calls (60 requests/hour per IP).
+- **Serialized atomic updates**: The `deploy-registry` job uses a dedicated `concurrency` group (`plugin-registry-pages`, `cancel-in-progress: false`) to fetch the current `registry.json`, merge the newly published release entries, validate the JSON schema, and deploy atomically via `actions/deploy-pages`.
 
 ### 4.3 Multi-Version `registry.json` Schema (v2)
 
@@ -217,7 +217,7 @@ Remote SSH/WSL hosts continue working without outbound internet access while Des
   - Builds only the target matrix required by each plugin's `scope`:
     - `local` + `remote` background services (`ai-agents`, `code-guide`): Linux x86_64/arm64 `musl`, Windows x86_64/arm64 `msvc`, macOS `aarch64`.
     - `local`-only UI plugins (`agent-deck`, `code-reader`): Linux x86_64/arm64 `gnu`, Windows x86_64/arm64 `msvc`, macOS `aarch64` (including ad-hoc signed `Corvid Agent Deck.app` bundle packaging on macOS).
-  - Validates `Cargo.toml` version == `plugin.json` version == tag version, generates `SHA256SUMS`, publishes the `--latest=false` release, and atomically updates `plugin-registry/registry.json`.
+  - Validates `Cargo.toml` version == `plugin.json` version == tag version, creates an immutable draft release, uploads assets + `SHA256SUMS`, publishes with `--latest=false`, and deploys the updated `registry.json` to GitHub Pages.
 
 ## 7. Phased Implementation Roadmap (Tracked in `#1131`)
 
@@ -227,7 +227,7 @@ Each phase is structured as one or more focused, independently verifiable PRs ag
 |---|---|---|
 | **Phase 1 — SDK Boundary & Cleanup** | Retire standalone `corvid-guide` CLI (consolidate on `corvid mcp`); remove direct plugin imports of `corvid-core`, `corvid-protocol`, `corvid-client`, and `corvid-async`; add any missing helpers to `corvid-plugin-sdk`; remove core-to-plugin test back-references (e.g., `remote_bootstrap/tests.rs` `include_bytes!`); preserve archive file modes in `installer.rs`. | All 4 plugins compile cleanly against `corvid-plugin-sdk` without internal core crates; bundling still intact with zero user-facing regression. |
 | **Phase 2 — Separate `plugins/Cargo.toml` Workspace** | Add `plugins` to root `Cargo.toml` `exclude`; create `plugins/Cargo.toml`, `plugins/Cargo.lock`, and `plugins/deny.toml`; prune 15 `code-reader`-only crates and plugin GPL exceptions from root `Cargo.toml`/`deny.toml`; move plugins to independent SemVer and published `crates.io` `corvid-plugin-sdk` versions; document `--config patch` co-dev and `CORVID_PLUGINS_DIR` dev layout; remove plugin version lockstep from `deploy/release.py`. | `cargo test --workspace` (core) and `cargo test --manifest-path plugins/Cargo.toml` pass independently; root `Cargo.lock` contains no plugin-only dependencies. |
-| **Phase 3 — Multi-Version Catalog, Updater & Open Third-Party Installs** | Implement `registry.json` v2 multi-version compatibility resolution and dependency resolution (`provides`/`requires`); extend `state.json` with install sources and approved permission sets; implement `corvid plugin update` and Desktop update UI with permission-escalation re-prompt; remove `DosangGu/*` install/registry lock with explicit third-party disclaimer and origin badge; create `plugin-registry` release and `plugin-release.yml`, and publish initial independent releases of all 4 first-party plugins. | Users can install and update all 4 first-party plugins by `plugin_id` from `plugin-registry/registry.json` and install/update arbitrary third-party GitHub repo or custom registry plugins. |
+| **Phase 3 — Multi-Version Catalog, Updater & Open Third-Party Installs** | Implement `registry.json` v2 multi-version compatibility resolution and dependency resolution (`provides`/`requires`); extend `state.json` with install sources and approved permission sets; implement `corvid plugin update` and Desktop update UI with permission-escalation re-prompt; remove `DosangGu/*` install/registry lock with explicit third-party disclaimer and origin badge; add `plugin-release.yml` with draft-then-publish immutable releases and GitHub Pages `registry.json` deployment. | Users can install and update all 4 first-party plugins by `plugin_id` from `https://dosanggu.github.io/corvid/registry.json` and install/update arbitrary third-party GitHub repo or custom registry plugins. |
 | **Phase 4 — Complete Unbundling, Remote Sync & CI Split** | Remove all 4 plugins and embedded remote plugin bundles from `deploy/package.py`, `deploy/macos_package.py`, `CorvidSetup.iss`, `native.yml`, and `package.yml`; migrate `sync_remote_plugins` to registry fetch + local cache + `install-stdin`; add recommended-plugin onboarding and bundled-upgrade migration banner; add `checks-plugins.yml` and remove `plugins/**` and `agent-deck` UI jobs from core CI. | Core Desktop/TUI releases ship zero bundled plugins; remote SSH/WSL plugin sync works via local cache + `install-stdin`; core and plugin CI/release cadences operate completely independently. |
 
 ### Optional Future Step — Splitting Into a Separate Repository

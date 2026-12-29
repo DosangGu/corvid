@@ -10,7 +10,7 @@ on:
         required: true
         default: all
       dry_run:
-        description: Package and validate without creating GitHub Releases or updating plugin-registry
+        description: Package and validate without creating GitHub Releases or deploying GitHub Pages registry
         type: boolean
         default: false
 
@@ -212,19 +212,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    concurrency:
-      group: plugin-registry-update
-      cancel-in-progress: false
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: plugin-dist-*
           path: dist
           merge-multiple: true
-      - name: Publish plugin GitHub releases (--latest=false)
+      - name: Publish immutable plugin GitHub releases (--latest=false)
         env:
           GH_TOKEN: ${{ github.token }}
           TAGS_JSON: ${{ needs.plan.outputs.tags }}
@@ -248,36 +242,74 @@ jobs:
               sums_file = slug_dir / "SHA256SUMS"
               sums_file.write_text("".join(sums), encoding="utf-8")
               upload_files = [*assets, str(sums_file)]
-              exists = subprocess.run(["gh", "release", "view", tag, "--repo", repo], capture_output=True)
-              if exists.returncode != 0:
+
+              view = subprocess.run(
+                  ["gh", "release", "view", tag, "--repo", repo, "--json", "isDraft"],
+                  capture_output=True, text=True,
+              )
+              if view.returncode == 0:
+                  if not json.loads(view.stdout).get("isDraft"):
+                      raise RuntimeError(f"Release {tag} is already published; bump the plugin version")
+              else:
                   subprocess.run([
                       "gh", "release", "create", tag,
                       "--repo", repo,
                       "--target", "main",
+                      "--draft",
                       "--title", tag,
                       "--notes", f"Independent release for Corvid plugin `{slug}`.",
-                      "--latest=false",
                   ], check=True)
               subprocess.run(["gh", "release", "upload", tag, *upload_files, "--repo", repo, "--clobber"], check=True)
-              subprocess.run(["gh", "release", "edit", tag, "--repo", repo, "--latest=false"], check=True)
+              subprocess.run(["gh", "release", "edit", tag, "--repo", repo, "--draft=false", "--latest=false"], check=True)
           PY
-      - name: Update plugin-registry release asset
-        env:
-          GH_TOKEN: ${{ github.token }}
+
+  deploy-registry:
+    needs: [plan, build, publish]
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: plugin-registry-pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plugin-dist-*
+          path: dist
+          merge-multiple: true
+      - name: Build GitHub Pages registry site
         run: |
           set -euo pipefail
-          if ! gh release view plugin-registry --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create plugin-registry --repo "$GITHUB_REPOSITORY" \
-              --target main --title "Corvid Official Plugin Registry" \
-              --notes 'Machine-readable multi-version plugin catalog (`registry.json`) for Corvid.' \
-              --latest=false
-          fi
-          rm -f existing-registry.json
-          gh release download plugin-registry --repo "$GITHUB_REPOSITORY" --pattern "registry.json" --output existing-registry.json || true
-          if [[ -f existing-registry.json ]]; then
-            python3 deploy/plugin_release.py update-registry --registry existing-registry.json --release-meta dist/*/*.meta.json --output registry.json
+          mkdir -p site
+          if curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            "https://dosanggu.github.io/corvid/registry.json" -o existing-registry.json && \
+            python3 -m json.tool existing-registry.json >/dev/null 2>&1; then
+            python3 deploy/plugin_release.py update-registry --registry existing-registry.json --release-meta dist/*/*.meta.json --output site/registry.json
           else
-            python3 deploy/plugin_release.py update-registry --release-meta dist/*/*.meta.json --output registry.json
+            rm -f existing-registry.json
+            python3 deploy/plugin_release.py update-registry --release-meta dist/*/*.meta.json --output site/registry.json
           fi
-          gh release upload plugin-registry registry.json --repo "$GITHUB_REPOSITORY" --clobber
-          gh release edit plugin-registry --repo "$GITHUB_REPOSITORY" --latest=false
+          : > site/.nojekyll
+          cat <<'HTML' > site/index.html
+          <!doctype html>
+          <html lang="en">
+          <head><meta charset="utf-8"><title>Corvid Plugin Registry</title></head>
+          <body><p>Corvid Official Plugin Registry: <a href="./registry.json">registry.json</a></p></body>
+          </html>
+          HTML
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
