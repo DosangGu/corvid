@@ -19,9 +19,10 @@ use corvid_extension_host::{
     ExtensionHostEvent, ExtensionRegistry, ExtensionServer, ExtensionServerHandle, discover_in_dirs,
 };
 use corvid_plugin_sdk::{HostClient, HostConnection, HostEvent, HostInfo};
-use corvid_protocol::COMMAND_TIMEOUT;
 use image::GenericImageView;
 use uuid::Uuid;
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn deck_binary() -> PathBuf {
     std::env::var_os("CORVID_UI_DECK_BINARY")

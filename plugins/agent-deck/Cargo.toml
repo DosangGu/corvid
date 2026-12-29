@@ -1,6 +1,6 @@
 [package]
 name = "corvid-agent-deck-ui"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license = "GPL-3.0-or-later"
@@ -22,9 +22,7 @@ corvid-async.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 corvid-ai-agents.workspace = true
-corvid-core.workspace = true
 corvid-plugin-sdk.workspace = true
-corvid-protocol.workspace = true
 uuid.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -47,8 +45,9 @@ cc.workspace = true
 embed-resource.workspace = true
 
 [dev-dependencies]
-corvid-extension-host.workspace = true
+corvid-extension-host = { workspace = true, default-features = false, features = ["plugin-runtime"] }
 corvid-hub.workspace = true
+corvid-protocol.workspace = true
 tempfile.workspace = true
 resvg.workspace = true
 

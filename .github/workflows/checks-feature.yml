@@ -9,10 +9,8 @@ on:
       - 'rust-toolchain.toml'
       - '.cargo/**'
       - 'LICENSE'
-      - 'LICENSE-GPL-3.0'
       - 'assets/**'
       - 'crates/**'
-      - 'plugins/**'
       - 'deploy/macos/relaunch.swift'
       - 'deploy/macos_package.py'
       - 'tests/platform/**'
@@ -60,7 +58,6 @@ jobs:
       daemon: ${{ steps.detect.outputs.daemon }}
       tui: ${{ steps.detect.outputs.tui }}
       desktop: ${{ steps.detect.outputs.desktop }}
-      agent_deck: ${{ steps.detect.outputs.agent_deck }}
       plugins: ${{ steps.detect.outputs.plugins }}
       platform_linux: ${{ steps.detect.outputs.platform_linux }}
       platform_macos: ${{ steps.detect.outputs.platform_macos }}
@@ -105,7 +102,6 @@ jobs:
                   "daemon": not run_platform,
                   "tui": not run_platform,
                   "desktop": True,
-                  "agent_deck": True,
                   "plugins": not run_platform,
                   "platform_linux": run_linux and run_platform,
                   "platform_macos": run_macos and run_platform,
@@ -144,7 +140,6 @@ jobs:
               "Cargo.lock",
               "rust-toolchain.toml",
               "LICENSE",
-              "LICENSE-GPL-3.0",
               "crates/corvid-async/",
               "crates/corvid-core/",
               "crates/corvid-protocol/",
@@ -155,28 +150,24 @@ jobs:
               matches(path, (
                   "tests/platform/run.py",
                   "tests/platform/common/",
-                  "plugins/agent-deck/tests/platform/common/",
               ))
               for path in files
           )
           platform_linux = platform_common or any(
               matches(path, (
                   "tests/platform/linux/",
-                  "plugins/agent-deck/tests/platform/linux/",
               ))
               for path in files
           )
           platform_macos = platform_common or any(
               matches(path, (
                   "tests/platform/macos/",
-                  "plugins/agent-deck/tests/platform/macos/",
               ))
               for path in files
           )
           platform_windows = platform_common or any(
               matches(path, (
                   "tests/platform/windows/",
-                  "plugins/agent-deck/tests/platform/windows/",
               ))
               for path in files
           )
@@ -216,7 +207,6 @@ jobs:
                       "crates/corvid-update/",
                       "crates/corvid-client/",
                       "crates/corvid-desktop/",
-                      "plugins/agent-deck/",
                       "deploy/macos/relaunch.swift",
                       "deploy/macos_package.py",
                       "tests/platform/",
@@ -230,33 +220,21 @@ jobs:
               )
               for path in files
           )
-          agent_deck = all_groups or any(
-              matches(path, (
-                  "crates/corvid-client/",
-                  "crates/corvid-update/",
-                  "plugins/agent-deck/",
-                  "plugins/ai-agents/",
-              ))
-              for path in files
-          )
           plugins = all_groups or any(
               matches(path, (
                   "crates/corvid-hub/",
                   "crates/corvid-extension-host/",
                   "crates/corvid-plugin-sdk/",
                   "crates/corvid-sandbox/",
-                  "plugins/code-guide/",
-                  "plugins/code-reader/",
               ))
               for path in files
           )
 
-          any_component = daemon or tui or desktop or agent_deck or plugins
+          any_component = daemon or tui or desktop or plugins
           write_outputs({
               "daemon": daemon,
               "tui": tui,
               "desktop": desktop,
-              "agent_deck": agent_deck,
               "plugins": plugins,
               "platform_linux": platform_linux,
               "platform_macos": platform_macos,
@@ -292,13 +270,8 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev ncurses-bin gdb libvulkan1 mesa-vulkan-drivers xvfb xauth x11-utils xdotool openbox fonts-dejavu-core fonts-noto-color-emoji
-      - name: Install Linux Agent Deck dependencies
-        if: needs.changes.outputs.platform_linux != 'true' && needs.changes.outputs.desktop != 'true' && needs.changes.outputs.agent_deck == 'true'
-        uses: ./.github/actions/apt-install
-        with:
-          packages: build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev ncurses-bin gdb
       - name: Install Linux runtime dependencies
-        if: needs.changes.outputs.platform_linux != 'true' && needs.changes.outputs.desktop != 'true' && needs.changes.outputs.agent_deck != 'true' && (needs.changes.outputs.daemon == 'true' || needs.changes.outputs.tui == 'true')
+        if: needs.changes.outputs.platform_linux != 'true' && needs.changes.outputs.desktop != 'true' && (needs.changes.outputs.daemon == 'true' || needs.changes.outputs.tui == 'true')
         uses: ./.github/actions/apt-install
         with:
           packages: ncurses-bin gdb
@@ -326,13 +299,8 @@ jobs:
       - name: Plugin Platform clippy and tests
         if: needs.changes.outputs.plugins == 'true'
         run: |
-          cargo clippy --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox -p corvid-code-guide -p corvid-code-reader --all-targets -- -D warnings
-          cargo test --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox -p corvid-code-guide -p corvid-code-reader
-      - name: Agent Deck clippy and tests
-        if: needs.changes.outputs.agent_deck == 'true' || needs.changes.outputs.platform_linux == 'true'
-        run: |
-          cargo clippy --locked -p corvid-agent-deck-ui -p corvid-ai-agents --features corvid-agent-deck-ui/platform-tests --all-targets -- -D warnings
-          cargo test --locked -p corvid-agent-deck-ui -p corvid-ai-agents
+          cargo clippy --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox --all-targets -- -D warnings
+          cargo test --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox
       - name: TUI clippy and unit tests
         if: needs.changes.outputs.tui == 'true'
         run: |
@@ -356,7 +324,7 @@ jobs:
           fi
       - name: Build the standalone daemon and CLI
         if: needs.changes.outputs.tui == 'true'
-        run: cargo build --locked -p corvid-daemon --bin corvidd -p corvid-tui --bin corvid -p corvid-ai-agents --bin corvid-ai-agents
+        run: cargo build --locked -p corvid-daemon --bin corvidd -p corvid-tui --bin corvid
       - name: TUI integration tests for IPC, PTY routing, and reconnect
         if: needs.changes.outputs.tui == 'true'
         env:
@@ -399,7 +367,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p corvid-tui -p corvid-daemon -p corvid-desktop -p corvid-agent-deck-ui -p corvid-ai-agents
+          cargo build --locked -p corvid-tui -p corvid-daemon -p corvid-desktop
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             if [[ -n "$TEST_CASE" ]]; then
               python3 tests/platform/linux/run.py --build target/debug --case "$TEST_CASE"
@@ -461,15 +429,7 @@ jobs:
           target-key: checks-feature-native-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-feature.yml') }}-${{ hashFiles('Cargo.lock') }}
           target-restore-keys: checks-feature-native-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-feature.yml') }}-
       - name: Workspace lints
-        env:
-          CHECK_PLATFORM_TESTS: ${{ needs.changes.outputs.agent_deck == 'true' || needs.changes.outputs.platform_macos == 'true' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          if [[ "$CHECK_PLATFORM_TESTS" == "true" ]]; then
-            cargo clippy --locked -p corvid-agent-deck-ui --features platform-tests --all-targets -- -D warnings
-          fi
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Build Desktop, TUI, and the standalone daemon
         if: needs.changes.outputs.platform_macos != 'true'
         run: cargo build --locked -p corvid-desktop -p corvid-daemon -p corvid-tui
@@ -487,7 +447,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p corvid-tui -p corvid-daemon -p corvid-desktop -p corvid-agent-deck-ui -p corvid-ai-agents
+          cargo build --locked -p corvid-tui -p corvid-daemon -p corvid-desktop
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             if [[ -n "$TEST_CASE" ]]; then
               python3 tests/platform/macos/run.py --build target/debug --case "$TEST_CASE"
@@ -537,24 +497,13 @@ jobs:
           target-key: checks-feature-native-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-feature.yml') }}-${{ hashFiles('Cargo.lock') }}
           target-restore-keys: checks-feature-native-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-feature.yml') }}-
       - name: Workspace lints
-        env:
-          CHECK_PLATFORM_TESTS: ${{ needs.changes.outputs.agent_deck == 'true' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.platform_windows == 'true' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          if [[ "$CHECK_PLATFORM_TESTS" == "true" ]]; then
-            cargo clippy --locked -p corvid-agent-deck-ui --features platform-tests --all-targets -- -D warnings
-          fi
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Windows core and daemon tests
         if: needs.changes.outputs.daemon == 'true'
         run: cargo test --locked -p corvid-protocol -p corvid-ghostty-vt-sys -p corvid-ghostty-vt -p corvid-vt -p corvid-daemon -p corvid-update
       - name: Windows plugin platform tests
         if: needs.changes.outputs.plugins == 'true'
-        run: cargo test --locked -p corvid-sandbox -p corvid-extension-host -p corvid-hub -p corvid-plugin-sdk -p corvid-code-guide -p corvid-code-reader
-      - name: Windows Agent Deck tests
-        if: needs.changes.outputs.agent_deck == 'true'
-        run: cargo test --locked -p corvid-agent-deck-ui -p corvid-ai-agents
+        run: cargo test --locked -p corvid-sandbox -p corvid-extension-host -p corvid-hub -p corvid-plugin-sdk
       - name: Windows client, Desktop, and ConPTY daemon tests
         if: needs.changes.outputs.tui == 'true' || needs.changes.outputs.desktop == 'true'
         timeout-minutes: 15
@@ -580,7 +529,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p corvid-tui -p corvid-daemon -p corvid-desktop -p corvid-agent-deck-ui -p corvid-ai-agents
+          cargo build --locked -p corvid-tui -p corvid-daemon -p corvid-desktop
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             if [[ -n "$TEST_CASE" ]]; then
               python tests/platform/windows/run.py --build target/debug --case "$TEST_CASE"

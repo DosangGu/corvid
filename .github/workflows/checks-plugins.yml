@@ -1,0 +1,167 @@
+name: Checks / Plugins
+
+on:
+  pull_request:
+    branches:
+      - main
+      - 'feature/**'
+      - 'release/**'
+    paths:
+      - 'plugins/**'
+      - 'crates/corvid-plugin-sdk/**'
+      - '.github/workflows/checks-plugins.yml'
+      - 'rust-toolchain.toml'
+      - 'deploy/plugin_release.py'
+      - 'deploy/test_plugin_release.py'
+      - '.github/actions/apt-install/**'
+      - '.github/actions/rust-cache/**'
+  push:
+    branches: [main]
+    paths:
+      - 'plugins/**'
+      - 'crates/corvid-plugin-sdk/**'
+      - '.github/workflows/checks-plugins.yml'
+      - 'rust-toolchain.toml'
+      - 'deploy/plugin_release.py'
+      - 'deploy/test_plugin_release.py'
+      - '.github/actions/apt-install/**'
+      - '.github/actions/rust-cache/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-plugins-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  PYTHONUNBUFFERED: '1'
+  MACOSX_DEPLOYMENT_TARGET: '15.0'
+
+jobs:
+  linux:
+    name: Plugins (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: build-essential libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libfontconfig1-dev libssl-dev
+      - name: Prepare private test directory
+        run: |
+          mkdir -p "$HOME/.corvid-tests"
+          chmod 700 "$HOME/.corvid-tests"
+          echo "TMPDIR=$HOME/.corvid-tests" >> "$GITHUB_ENV"
+      - name: Install Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: ./.github/actions/rust-cache/restore
+        id: rust-cache
+        with:
+          target-path: &plugins-linux-cache |
+            plugins/target/debug
+          target-key: checks-plugins-linux-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.github/workflows/checks-plugins.yml') }}-${{ hashFiles('plugins/Cargo.lock') }}
+          target-restore-keys: checks-plugins-linux-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.github/workflows/checks-plugins.yml') }}-
+      - run: cargo fmt --manifest-path plugins/Cargo.toml --all -- --check
+      - run: cargo clippy --manifest-path plugins/Cargo.toml --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path plugins/Cargo.toml --locked -p corvid-agent-deck-ui --features platform-tests --all-targets -- -D warnings
+      - run: cargo test --manifest-path plugins/Cargo.toml --locked --workspace
+      - run: python3 deploy/test_plugin_release.py
+      - name: Check plugin advisories, licenses, sources, and bans
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: plugins/Cargo.toml
+          arguments: --locked --config plugins/deny.toml
+          command-arguments: advisories licenses sources bans
+      - uses: ./.github/actions/rust-cache/save
+        if: success()
+        with:
+          target-path: *plugins-linux-cache
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: ${{ github.ref == 'refs/heads/main' }}
+          profile-dirs: plugins/target/debug
+
+  macos:
+    name: Plugins (macOS)
+    runs-on: >-
+      ${{
+        fromJSON(
+          (
+            vars.MACOS_SELF_HOSTED_ENABLED == 'true' &&
+            (github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && github.event.pull_request.head.repo.full_name == github.repository))
+          )
+          && '["self-hosted","macOS","ARM64","corvid-macos-ondemand"]'
+          || '"macos-latest"'
+        )
+      }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - name: macOS build environment
+        run: bash deploy/macos/prepare-build.sh
+      - uses: ./.github/actions/rust-cache/restore
+        id: rust-cache
+        with:
+          target-path: &plugins-macos-cache |
+            plugins/target/debug
+          target-key: checks-plugins-macos-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-plugins.yml') }}-${{ hashFiles('plugins/Cargo.lock') }}
+          target-restore-keys: checks-plugins-macos-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', 'deploy/macos/prepare-build.sh', '.github/workflows/checks-plugins.yml') }}-
+      - run: cargo clippy --manifest-path plugins/Cargo.toml --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path plugins/Cargo.toml --locked -p corvid-agent-deck-ui --features platform-tests --all-targets -- -D warnings
+      - run: cargo test --manifest-path plugins/Cargo.toml --locked --workspace
+      - uses: ./.github/actions/rust-cache/save
+        if: success()
+        with:
+          target-path: *plugins-macos-cache
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: ${{ github.ref == 'refs/heads/main' }}
+          profile-dirs: plugins/target/debug
+
+  windows:
+    name: Plugins (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: ./.github/actions/rust-cache/restore
+        id: rust-cache
+        with:
+          target-path: &plugins-windows-cache |
+            plugins/target/debug
+          target-key: checks-plugins-windows-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.github/workflows/checks-plugins.yml') }}-${{ hashFiles('plugins/Cargo.lock') }}
+          target-restore-keys: checks-plugins-windows-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.github/workflows/checks-plugins.yml') }}-
+      - run: cargo clippy --manifest-path plugins/Cargo.toml --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path plugins/Cargo.toml --locked -p corvid-agent-deck-ui --features platform-tests --all-targets -- -D warnings
+      - run: cargo test --manifest-path plugins/Cargo.toml --locked --workspace
+      - uses: ./.github/actions/rust-cache/save
+        if: success()
+        with:
+          target-path: *plugins-windows-cache
+          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
+          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
+          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
+          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
+          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
+          save-target: ${{ github.ref == 'refs/heads/main' }}
+          profile-dirs: plugins/target/debug

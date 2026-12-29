@@ -1,7 +1,7 @@
 # Plugin Access Architecture and Multi-Host Routing
 
 > See [Architecture Overview](overview.md) for system state ownership, [IPC, Protocol, and Snapshot Consistency](protocol.md) for daemon transport and snapshot barriers,
-> [Native OSC Policy & OSC 7577](osc-policy.md) for native-vs-plugin terminal ingestion, and [Plugins & SDK Guide](../guides/plugins.md) for manifest syntax and `corvid-plugin-sdk` usage.
+> [Native OSC Policy & OSC 7577](osc-policy.md) for native-vs-plugin terminal ingestion, [Plugin Workspace, Distribution, and Release Decoupling](plugin-distribution.md) for the proposed unbundling and independent release architecture, and [Plugins & SDK Guide](../guides/plugins.md) for manifest syntax and `corvid-plugin-sdk` usage.
 
 This document defines Corvid's plugin access model, security boundaries, and multi-host routing architecture. Sections explicitly distinguish **Implemented** behavior from **Proposed / Target Architecture**.
 

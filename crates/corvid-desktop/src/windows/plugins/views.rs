@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use corvid_extension_host::{
-    CatalogPluginEntry, FIRST_PARTY_GITHUB_OWNER, PluginTrust, current_plugin_target,
-    is_first_party_github_owner, parse_github_repo,
+    CatalogPluginEntry, PluginOrigin, PluginTrust, classify_github_owner, current_plugin_target,
+    is_first_party_registry_url, parse_github_repo,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -192,9 +192,27 @@ impl PluginsView {
                 .child(div().text_size(ui_px(20.)).child("Installed"))
                 .child(
                     div()
-                        .text_size(ui_px(12.))
-                        .text_color(rgb(theme.muted))
-                        .child(subtitle),
+                        .flex()
+                        .items_center()
+                        .gap(ui_px(8.))
+                        .child(
+                            div()
+                                .text_size(ui_px(12.))
+                                .text_color(rgb(theme.muted))
+                                .child(subtitle),
+                        )
+                        .when(self.state.target.to_remote_host().is_none(), |row| {
+                            let label = if self.state.updates_checking {
+                                "Checking…"
+                            } else {
+                                "Check for Updates"
+                            };
+                            row.child(
+                                button("check-plugin-updates", label, false, theme).on_click(
+                                    cx.listener(|view, _, _, cx| view.check_for_updates(cx)),
+                                ),
+                            )
+                        }),
                 ),
         );
 
@@ -217,11 +235,59 @@ impl PluginsView {
         }
 
         if self.state.installed.is_empty() {
+            let install_label = if self.state.busy {
+                "Installing…"
+            } else {
+                "Install Recommended Plugins"
+            };
             return panel.child(
                 div()
-                    .text_size(ui_px(13.))
-                    .text_color(rgb(theme.muted))
-                    .child("No plugins installed on this host. Switch to Browse to install one."),
+                    .flex()
+                    .flex_col()
+                    .gap(ui_px(10.))
+                    .p(ui_px(16.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme.panel))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .child(
+                        div()
+                            .text_size(ui_px(14.))
+                            .child("Official Corvid plugins are now installed separately"),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_px(13.))
+                            .text_color(rgb(theme.muted))
+                            .child(
+                                "AI Agents, Agent Deck, Code Guide, and Code Reader are no longer bundled with Corvid. Install the recommended official plugins with one click, or browse the catalog to pick individual plugins or third-party repositories.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(ui_px(8.))
+                            .child(
+                                button(
+                                    "onboarding-install-recommended",
+                                    install_label,
+                                    true,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.install_recommended_plugins(window, cx);
+                                })),
+                            )
+                            .child(
+                                button("onboarding-open-browse", "Browse Catalog", false, theme)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.state.page = PluginPage::Browse;
+                                        window.focus(&view.focus, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             );
         }
 
@@ -337,44 +403,64 @@ impl PluginsView {
                                             actions
                                         }
                                     })
-                                    .when(has_user_actions, |actions| {
-                                        let toggle_id = plugin_id.clone();
-                                        let remove_id = plugin_id.clone();
-                                        let remove_name = plugin_name.clone();
-                                        actions
-                                            .child(
+                                .when(has_user_actions, |actions| {
+                                    let toggle_id = plugin_id.clone();
+                                    let remove_id = plugin_id.clone();
+                                    let remove_name = plugin_name.clone();
+                                    let update_opt = self.state.updates.get(&plugin_id).cloned();
+                                    actions
+                                        .when_some(update_opt, |actions, update| {
+                                            let update_id = plugin_id.clone();
+                                            let next_ver = sanitize_display(&update.next_version);
+                                            actions.child(
                                                 button(
-                                                    format!("toggle-plugin-{toggle_id}"),
-                                                    if enabled { "Disable" } else { "Enable" },
-                                                    false,
+                                                    format!("update-plugin-{update_id}"),
+                                                    format!("Update v{next_ver}"),
+                                                    true,
                                                     theme,
                                                 )
                                                 .on_click(cx.listener(move |view, _, window, cx| {
-                                                    view.toggle_plugin_enabled(
-                                                        toggle_id.clone(),
-                                                        !enabled,
+                                                    view.apply_plugin_update(
+                                                        update.clone(),
                                                         window,
                                                         cx,
                                                     );
                                                 })),
                                             )
-                                            .child(
-                                                button(
-                                                    format!("remove-plugin-{remove_id}"),
-                                                    "Remove",
-                                                    false,
-                                                    theme,
-                                                )
-                                                .on_click(cx.listener(move |view, _, window, cx| {
-                                                    view.confirm_remove_plugin(
-                                                        remove_id.clone(),
-                                                        remove_name.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
+                                        })
+                                        .child(
+                                            button(
+                                                format!("toggle-plugin-{toggle_id}"),
+                                                if enabled { "Disable" } else { "Enable" },
+                                                false,
+                                                theme,
                                             )
-                                    }),
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.toggle_plugin_enabled(
+                                                    toggle_id.clone(),
+                                                    !enabled,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .child(
+                                            button(
+                                                format!("remove-plugin-{remove_id}"),
+                                                "Remove",
+                                                false,
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.confirm_remove_plugin(
+                                                    remove_id.clone(),
+                                                    remove_name.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                }),
                             )
                         }),
                 );
@@ -447,9 +533,6 @@ impl PluginsView {
         let raw_query = raw_query.as_str();
         let parsed_repo = parse_github_repo(raw_query).ok();
         let has_parsed_repo = parsed_repo.is_some();
-        let is_first_party_repo = parsed_repo
-            .as_ref()
-            .is_some_and(|p| is_first_party_github_owner(&p.owner));
         let query_lower = raw_query.to_ascii_lowercase();
         let installed_versions: HashMap<&str, &str> = self
             .state
@@ -462,7 +545,7 @@ impl PluginsView {
             "Installing…"
         } else if self.state.github_searching {
             "Searching…"
-        } else if is_first_party_repo {
+        } else if has_parsed_repo {
             "Install"
         } else {
             "Search"
@@ -479,9 +562,28 @@ impl PluginsView {
                     .justify_between()
                     .child(div().text_size(ui_px(20.)).child("Browse"))
                     .child(
-                        button("refresh-plugin-catalog", "Refresh", false, theme).on_click(
-                            cx.listener(|view, _, _, cx| view.refresh_plugin_catalog(cx)),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(ui_px(8.))
+                            .child(
+                                button(
+                                    "install-recommended-plugins",
+                                    "Install Recommended",
+                                    false,
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.install_recommended_plugins(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                button("refresh-plugin-catalog", "Refresh", false, theme).on_click(
+                                    cx.listener(|view, _, _, cx| view.refresh_plugin_catalog(cx)),
+                                ),
+                            ),
                     ),
             )
             .child(
@@ -514,62 +616,62 @@ impl PluginsView {
         }
 
         if let Some(parsed) = parsed_repo {
-            if is_first_party_github_owner(&parsed.owner) {
-                let slug = parsed.slug();
-                let install_target = raw_query.to_owned();
-                let tag_note = parsed
-                    .tag
-                    .as_ref()
-                    .map_or_else(|| "latest release".to_owned(), |t| format!("tag {t}"));
-                panel = panel.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(ui_px(12.))
-                        .p(ui_px(14.))
-                        .rounded(px(8.))
-                        .bg(rgb(theme.panel))
-                        .border_1()
-                        .border_color(rgb(theme.accent))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(ui_px(4.))
-                                .child(div().text_size(ui_px(14.)).child(slug))
-                                .child(
-                                    div()
-                                        .text_size(ui_px(12.))
-                                        .text_color(rgb(theme.muted))
-                                        .child(format!(
-                                            "Direct GitHub Release install ({tag_note}) · SHA-256 verified"
-                                        )),
-                                ),
-                        )
-                        .child(
-                            button("install-parsed-repo", "Install", true, theme).on_click(
-                                cx.listener(move |view, _, window, cx| {
-                                    view.install_plugin_from_repo(
-                                        install_target.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }),
+            let origin = classify_github_owner(&parsed.owner);
+            let slug = parsed.slug();
+            let install_target = raw_query.to_owned();
+            let tag_note = parsed
+                .tag
+                .as_ref()
+                .map_or_else(|| "latest release".to_owned(), |t| format!("tag {t}"));
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(ui_px(12.))
+                    .p(ui_px(14.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme.panel))
+                    .border_1()
+                    .border_color(rgb(theme.accent))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(ui_px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(ui_px(8.))
+                                    .child(div().text_size(ui_px(14.)).child(slug))
+                                    .child(pill_badge(
+                                        origin.label(),
+                                        theme.active_surface,
+                                        theme.muted,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_px(12.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(format!(
+                                        "Direct GitHub Release install ({tag_note}) · SHA-256 verified"
+                                    )),
                             ),
+                    )
+                    .child(
+                        button("install-parsed-repo", "Install", true, theme).on_click(
+                            cx.listener(move |view, _, window, cx| {
+                                view.install_plugin_from_repo(
+                                    install_target.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }),
                         ),
-                );
-            } else {
-                panel = panel.child(notice_banner(
-                    format!(
-                        "Third-party repository '{}' is disabled. Only first-party ({FIRST_PARTY_GITHUB_OWNER}/*) plugin repositories are currently allowed.",
-                        parsed.slug()
                     ),
-                    theme.panel,
-                    theme.attention,
-                    theme.text,
-                ));
-            }
+            );
         }
 
         if self.state.catalog_loading || self.state.github_searching {
@@ -581,24 +683,30 @@ impl PluginsView {
             );
         }
 
-        let mut combined: Vec<&CatalogPluginEntry> = Vec::new();
-        let mut seen_repos: HashSet<String> = HashSet::new();
-        if let Some(index) = &self.state.catalog {
+        let mut combined: Vec<(Option<String>, PluginOrigin, &CatalogPluginEntry)> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for (reg_url, index) in &self.state.catalogs {
+            let origin = if is_first_party_registry_url(reg_url) {
+                PluginOrigin::FirstParty
+            } else {
+                PluginOrigin::External
+            };
             for entry in &index.plugins {
-                if seen_repos.insert(entry.repo.to_ascii_lowercase()) {
-                    combined.push(entry);
+                if seen_ids.insert(entry.id.to_ascii_lowercase()) {
+                    combined.push((Some(reg_url.clone()), origin, entry));
                 }
             }
         }
         for entry in &self.state.github_results {
-            if seen_repos.insert(entry.repo.to_ascii_lowercase()) {
-                combined.push(entry);
+            if seen_ids.insert(entry.id.to_ascii_lowercase()) {
+                let origin = classify_github_owner(&entry.publisher);
+                combined.push((None, origin, entry));
             }
         }
 
-        let filtered: Vec<&CatalogPluginEntry> = combined
+        let filtered: Vec<(Option<String>, PluginOrigin, &CatalogPluginEntry)> = combined
             .into_iter()
-            .filter(|entry| {
+            .filter(|(_, _, entry)| {
                 query_lower.is_empty()
                     || entry.name.to_ascii_lowercase().contains(&query_lower)
                     || entry.id.to_ascii_lowercase().contains(&query_lower)
@@ -612,9 +720,9 @@ impl PluginsView {
 
         if filtered.is_empty() && !has_parsed_repo {
             let empty_hint = if query_lower.is_empty() {
-                "No official plugins published yet. Paste a DosangGu/<repo> GitHub URL above, or click \"Search\" to check first-party plugins tagged corvid-plugin."
+                "No catalog plugins loaded. Paste an owner/repo GitHub URL above, or click \"Search\" to find repositories tagged corvid-plugin."
             } else {
-                "No first-party catalog matches. Click \"Search\" to search DosangGu repositories tagged corvid-plugin, or paste a DosangGu/<repo> GitHub URL."
+                "No catalog matches. Click \"Search\" to search GitHub repositories tagged corvid-plugin, or paste an owner/repo GitHub URL."
             };
             return panel.child(
                 div()
@@ -624,14 +732,24 @@ impl PluginsView {
             );
         }
 
-        panel.children(filtered.into_iter().map(|entry| {
+        panel.children(filtered.into_iter().map(|(reg_url, origin, entry)| {
             let repo = entry.repo.clone();
+            let entry_id = entry.id.clone();
             let entry_name = sanitize_display(&entry.name);
-            let entry_repo = sanitize_display(&entry.repo);
+            let entry_sub = if entry.repo.is_empty() {
+                sanitize_display(&entry.id)
+            } else {
+                sanitize_display(&entry.repo)
+            };
             let entry_desc = sanitize_display(&entry.description);
             let scope_label = format_scope(&entry.scope);
             let installed_ver = installed_versions.get(entry.id.as_str()).copied();
-            let action_label = match (installed_ver, entry.latest_version.as_deref()) {
+            let latest_ver = entry
+                .releases
+                .first()
+                .map(|r| r.version.as_str())
+                .or(entry.latest_version.as_deref());
+            let action_label = match (installed_ver, latest_ver) {
                 (Some(cur), Some(latest)) if cur != latest => {
                     format!("Update ({})", sanitize_display(latest))
                 }
@@ -661,11 +779,16 @@ impl PluginsView {
                                 .gap(ui_px(8.))
                                 .min_w_0()
                                 .child(div().text_size(ui_px(14.)).child(entry_name))
+                                .child(pill_badge(
+                                    origin.label(),
+                                    theme.active_surface,
+                                    theme.muted,
+                                ))
                                 .child(
                                     div()
                                         .text_size(ui_px(12.))
                                         .text_color(rgb(theme.muted))
-                                        .child(format!("{entry_repo} · {scope_label}")),
+                                        .child(format!("{entry_sub} · {scope_label}")),
                                 ),
                         )
                         .child(
@@ -677,7 +800,16 @@ impl PluginsView {
                             )
                             .on_click(cx.listener(
                                 move |view, _, window, cx| {
-                                    view.install_plugin_from_repo(repo.clone(), window, cx);
+                                    if let Some(url) = reg_url.clone() {
+                                        view.install_catalog_plugin(
+                                            url,
+                                            entry_id.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        view.install_plugin_from_repo(repo.clone(), window, cx);
+                                    }
                                 },
                             )),
                         ),
@@ -697,7 +829,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use corvid_extension_host::{
-        PluginManifest, PluginPermission, PluginScope, PreparedPluginPackage,
+        PluginInstallSource, PluginManifest, PluginOrigin, PluginPermission, PluginScope,
+        PreparedPluginPackage,
     };
 
     use super::super::PluginTargetHost;
@@ -738,6 +871,12 @@ mod tests {
             sha256: "a".repeat(64),
             archive_bytes: Vec::new(),
             manifest,
+            origin: PluginOrigin::FirstParty,
+            source: PluginInstallSource::GitHubRepo {
+                repo: "DosangGu/sample".into(),
+                installed_version: "1.0.0".into(),
+                installed_tag: Some("v1.0.0".into()),
+            },
         };
         assert_eq!(pkg.manifest.permissions.len(), 2);
         let text = format_install_confirmation(&pkg, &PluginTargetHost::Local);
@@ -773,6 +912,8 @@ mod tests {
             sha256: "b".repeat(64),
             archive_bytes: Vec::new(),
             manifest,
+            origin: PluginOrigin::External,
+            source: PluginInstallSource::Local,
         };
         let text = format_install_confirmation(&pkg, &PluginTargetHost::Local);
         assert!(!text.contains('\u{202e}'));

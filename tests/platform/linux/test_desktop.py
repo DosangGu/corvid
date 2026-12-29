@@ -43,10 +43,12 @@ with (tempfile.TemporaryDirectory(prefix=".corvid-desktop-smoke-", dir=Path.home
         if not args.standalone_daemon:
             for plugin, binary in [("agent-deck", "corvid-agent-deck"),
                                    ("ai-agents", "corvid-ai-agents")]:
-                plugin_dir = root / "plugins" / plugin
-                plugin_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(args.build / binary, plugin_dir / binary)
-                shutil.copy2(ROOT / "plugins" / plugin / "plugin.json", plugin_dir / "plugin.json")
+                source = args.build / binary
+                if source.is_file():
+                    plugin_dir = root / "plugins" / plugin
+                    plugin_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, plugin_dir / binary)
+                    shutil.copy2(ROOT / "plugins" / plugin / "plugin.json", plugin_dir / "plugin.json")
     else:
         archive, = args.assets.glob(f"corvid-desktop-*-{platform.machine()}-unknown-linux-gnu.tar.gz")
         with tarfile.open(archive) as stream:

@@ -1,12 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::Context as _;
 use corvid_extension_host::{
-    PluginInventoryRecord, PluginScope, PluginStoreState, PreparedPluginPackage,
-    current_plugin_target, default_plugin_dirs, download_and_verify_release, enabled_dependents_of,
-    ensure_first_party_github_repo, fetch_registry, install_verified_archive,
-    list_installed_plugins, parse_github_repo, primary_user_plugins_dir, search_github_plugins,
-    uninstall_plugin,
+    AvailablePluginUpdate, CatalogPluginEntry, PluginInstallSource, PluginInventoryRecord,
+    PluginOrigin, PluginScope, PluginStoreState, PreparedPluginPackage, RegistryIndex,
+    check_plugin_update, current_plugin_target, default_plugin_dirs,
+    download_and_verify_catalog_release, download_and_verify_release, effective_registry_url,
+    enabled_dependents_of, fetch_registry, install_verified_archive_with_metadata,
+    list_installed_plugins, parse_github_repo, primary_user_plugins_dir,
+    resolve_catalog_dependencies, search_github_plugins, uninstall_plugin,
 };
 use gpui::{Context, PromptLevel, Window};
 
@@ -42,12 +44,14 @@ impl PluginsView {
             self.state.installed_loading = false;
             self.state.remote_info = None;
             match load_local_inventory() {
-                Ok(records) => {
+                Ok((records, sources)) => {
                     self.state.installed = records;
+                    self.state.installed_sources = sources;
                     self.state.installed_error = None;
                 }
                 Err(error) => {
                     self.state.installed.clear();
+                    self.state.installed_sources.clear();
                     self.state.installed_error = Some(format_desktop_error(&error));
                 }
             }
@@ -113,13 +117,39 @@ impl PluginsView {
         self.state.catalog_task = Some(cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { fetch_registry(None) })
+                .spawn(async move {
+                    let mut urls = vec![effective_registry_url(None)];
+                    if let Ok(user_dir) = primary_user_plugins_dir()
+                        && let Ok(state) = PluginStoreState::load(&user_dir)
+                    {
+                        for custom in state.registries() {
+                            if !urls.contains(custom) {
+                                urls.push(custom.clone());
+                            }
+                        }
+                    }
+                    let mut loaded = Vec::new();
+                    let mut first_error = None;
+                    for url in urls {
+                        match fetch_registry(Some(&url)) {
+                            Ok(index) => loaded.push((url, index)),
+                            Err(err) if first_error.is_none() => first_error = Some(err),
+                            Err(_) => {}
+                        }
+                    }
+                    if loaded.is_empty()
+                        && let Some(err) = first_error
+                    {
+                        return Err(err);
+                    }
+                    Ok::<Vec<(String, RegistryIndex)>, anyhow::Error>(loaded)
+                })
                 .await;
             let _ = view.update(cx, |view, cx| {
                 view.state.catalog_loading = false;
                 match result {
-                    Ok(index) => {
-                        view.state.catalog = Some(index);
+                    Ok(catalogs) => {
+                        view.state.catalogs = catalogs;
                         view.state.catalog_error = None;
                     }
                     Err(error) => {
@@ -130,6 +160,152 @@ impl PluginsView {
             });
         }));
         cx.notify();
+    }
+
+    pub(super) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if self.state.updates_checking || self.state.target.to_remote_host().is_some() {
+            return;
+        }
+        let installed = self.state.installed.clone();
+        let sources = self.state.installed_sources.clone();
+        let Ok(target_triple) = current_plugin_target() else {
+            return;
+        };
+        self.state.updates_checking = true;
+        self.state.updates_task = Some(cx.spawn(async move |view, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut updates = HashMap::new();
+                    for rec in installed {
+                        let Some(source) = sources.get(&rec.id) else {
+                            continue;
+                        };
+                        if let Ok(Some(update)) = check_plugin_update(
+                            &rec.id,
+                            &rec.version,
+                            source,
+                            env!("CARGO_PKG_VERSION"),
+                            target_triple,
+                        ) {
+                            updates.insert(rec.id, update);
+                        }
+                    }
+                    updates
+                })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.state.updates_checking = false;
+                let count = found.len();
+                view.state.updates = found;
+                view.state.status_message = Some(if count == 0 {
+                    "All installed plugins are up to date.".to_owned()
+                } else {
+                    format!("{count} plugin update(s) available.")
+                });
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn apply_plugin_update(
+        &mut self,
+        update: AvailablePluginUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.busy {
+            return;
+        }
+        let plugin_id = update.plugin_id.clone();
+        let next_version = update.next_version.clone();
+        let new_perms = primary_user_plugins_dir()
+            .ok()
+            .and_then(|dir| PluginStoreState::load(&dir).ok())
+            .map(|state| {
+                state.newly_added_permissions(&plugin_id, &update.prepared.manifest.permissions)
+            })
+            .unwrap_or_default();
+
+        self.state.busy = true;
+        cx.notify();
+        let window_handle = window.window_handle();
+        self.state.action_task = Some(cx.spawn(async move |view, cx| {
+            if !new_perms.is_empty() {
+                let perms_list: Vec<&str> = new_perms.iter().map(|p| p.as_str()).collect();
+                let detail = format!(
+                    "{} ({} -> {}) requests new permissions:\n{}",
+                    sanitize_display(&update.prepared.manifest.name),
+                    sanitize_display(&update.current_version),
+                    sanitize_display(&next_version),
+                    perms_list.join(", "),
+                );
+                let prompt = window_handle
+                    .update(cx, |_, window, cx| {
+                        window.prompt(
+                            PromptLevel::Warning,
+                            "Approve new plugin permissions?",
+                            Some(&detail),
+                            &["Update", "Cancel"],
+                            cx,
+                        )
+                    })
+                    .ok();
+                if prompt.is_none() || prompt.unwrap().await != Ok(0) {
+                    let _ = view.update(cx, |view, cx| {
+                        view.state.busy = false;
+                        view.state.status_message = Some("Update cancelled.".into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+
+            let pkg = update.prepared;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let exe = std::env::current_exe().ok();
+                    let (bundled, _) = default_plugin_dirs(exe.as_deref());
+                    let user_dir = primary_user_plugins_dir()?;
+                    install_verified_archive_with_metadata(
+                        &pkg.archive_bytes,
+                        &pkg.sha256,
+                        &bundled,
+                        &user_dir,
+                        Some(&pkg.manifest.id),
+                        Some(pkg.source),
+                    )
+                })
+                .await;
+
+            if result.is_ok()
+                && let Ok(reload) =
+                    view.update(cx, |view, cx| view.windows.reload_plugins_async(cx))
+            {
+                let _ = reload.await;
+            }
+
+            let _ = view.update(cx, |view, cx| {
+                view.state.busy = false;
+                match result {
+                    Ok(record) => {
+                        view.state.updates.remove(&record.id);
+                        view.state.status_message = Some(format!(
+                            "Updated {} to v{}.",
+                            sanitize_display(&record.name),
+                            sanitize_display(&record.version),
+                        ));
+                        view.refresh_installed_plugins(false, cx);
+                    }
+                    Err(error) => {
+                        view.state.installed_error = Some(format_desktop_error(&error));
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn search_github_catalog(&mut self, query: String, cx: &mut Context<Self>) {
@@ -493,11 +669,6 @@ impl PluginsView {
                 return;
             }
         };
-        if let Err(error) = ensure_first_party_github_repo(&parsed) {
-            self.state.catalog_error = Some(format_desktop_error(&error));
-            cx.notify();
-            return;
-        }
 
         let target = self.state.target.clone();
         let captured_remote = match &target {
@@ -664,12 +835,13 @@ impl PluginsView {
                         let exe = std::env::current_exe().ok();
                         let (bundled, _) = default_plugin_dirs(exe.as_deref());
                         let user_dir = primary_user_plugins_dir()?;
-                        install_verified_archive(
+                        install_verified_archive_with_metadata(
                             &package.archive_bytes,
                             &package.sha256,
                             &bundled,
                             &user_dir,
                             Some(&package.manifest.id),
+                            Some(package.source),
                         )
                     })
                     .await;
@@ -706,13 +878,348 @@ impl PluginsView {
         }));
         cx.notify();
     }
+
+    pub(super) fn install_catalog_plugin(
+        &mut self,
+        registry_url: String,
+        plugin_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.busy {
+            return;
+        }
+        let Some((_, index)) = self
+            .state
+            .catalogs
+            .iter()
+            .find(|(url, _)| url == &registry_url)
+            .cloned()
+        else {
+            self.state.catalog_error = Some("Catalog is not loaded; click Refresh.".into());
+            cx.notify();
+            return;
+        };
+
+        let installed_provides: BTreeSet<String> = self
+            .state
+            .installed
+            .iter()
+            .filter(|r| r.enabled)
+            .flat_map(|r| r.provides.iter().cloned())
+            .collect();
+        let entries: Vec<CatalogPluginEntry> =
+            resolve_catalog_dependencies(&index, &plugin_id, &installed_provides)
+                .into_iter()
+                .cloned()
+                .collect();
+        if entries.is_empty() {
+            self.state.catalog_error = Some(format!("Plugin '{plugin_id}' not found in catalog."));
+            cx.notify();
+            return;
+        }
+        self.install_catalog_batch(registry_url, entries, window.window_handle(), cx);
+    }
+
+    pub(super) fn install_recommended_plugins(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.busy {
+            return;
+        }
+        let reg_url = effective_registry_url(None);
+        let index = self
+            .state
+            .catalogs
+            .iter()
+            .find(|(url, _)| url == &reg_url)
+            .map(|(_, idx)| idx.clone());
+
+        let Some(index) = index else {
+            self.state.busy = true;
+            self.state.status_message = Some("Fetching official plugin catalog…".into());
+            let window_handle = window.window_handle();
+            self.state.action_task = Some(cx.spawn(async move |view, cx| {
+                let fetched = cx
+                    .background_executor()
+                    .spawn(async move { fetch_registry(Some(&reg_url)) })
+                    .await;
+                let _ = view.update(cx, |view, cx| {
+                    view.state.busy = false;
+                    match fetched {
+                        Ok(idx) => {
+                            let url = effective_registry_url(None);
+                            view.state.catalogs.retain(|(u, _)| u != &url);
+                            view.state.catalogs.insert(0, (url.clone(), idx.clone()));
+                            let installed_provides: BTreeSet<String> = view
+                                .state
+                                .installed
+                                .iter()
+                                .filter(|r| r.enabled)
+                                .flat_map(|r| r.provides.iter().cloned())
+                                .collect();
+                            let mut entries = Vec::new();
+                            let mut seen = BTreeSet::new();
+                            for rec in idx.plugins.iter().filter(|e| e.recommended) {
+                                for dep in
+                                    resolve_catalog_dependencies(&idx, &rec.id, &installed_provides)
+                                {
+                                    if seen.insert(dep.id.clone()) {
+                                        entries.push(dep.clone());
+                                    }
+                                }
+                            }
+                            if entries.is_empty() {
+                                view.state.status_message = None;
+                                view.state.catalog_error = Some(
+                                    "Official catalog has no recommended plugins available yet."
+                                        .into(),
+                                );
+                            } else {
+                                view.install_catalog_batch(url, entries, window_handle, cx);
+                            }
+                        }
+                        Err(error) => {
+                            view.state.status_message = None;
+                            view.state.catalog_error = Some(format_desktop_error(&error));
+                            view.state.installed_error = Some(format_desktop_error(&error));
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
+            cx.notify();
+            return;
+        };
+
+        let installed_provides: BTreeSet<String> = self
+            .state
+            .installed
+            .iter()
+            .filter(|r| r.enabled)
+            .flat_map(|r| r.provides.iter().cloned())
+            .collect();
+        let mut entries = Vec::new();
+        let mut seen = BTreeSet::new();
+        for rec in index.plugins.iter().filter(|e| e.recommended) {
+            for dep in resolve_catalog_dependencies(&index, &rec.id, &installed_provides) {
+                if seen.insert(dep.id.clone()) {
+                    entries.push(dep.clone());
+                }
+            }
+        }
+        if entries.is_empty() {
+            self.state.catalog_error =
+                Some("Official catalog has no recommended plugins available yet.".into());
+            cx.notify();
+            return;
+        }
+        self.install_catalog_batch(reg_url, entries, window.window_handle(), cx);
+    }
+
+    fn install_catalog_batch(
+        &mut self,
+        registry_url: String,
+        entries: Vec<CatalogPluginEntry>,
+        window_handle: gpui::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.state.target.clone();
+        let captured_remote = match &target {
+            PluginTargetHost::Local => None,
+            _ => match &self.state.remote_info {
+                Some(info) => Some(info.clone()),
+                None => {
+                    self.state.catalog_error = Some(
+                        "Connect or refresh the selected remote host before installing.".into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        let target_triple = match &target {
+            PluginTargetHost::Local => match current_plugin_target() {
+                Ok(t) => t.to_owned(),
+                Err(error) => {
+                    self.state.catalog_error = Some(format_desktop_error(&error));
+                    cx.notify();
+                    return;
+                }
+            },
+            _ => captured_remote
+                .as_ref()
+                .map(|(_, _, triple)| triple.clone())
+                .unwrap_or_default(),
+        };
+
+        self.state.busy = true;
+        self.state.catalog_error = None;
+        self.state.installed_error = None;
+        self.state.status_message = Some(format!("Downloading {} plugin(s)…", entries.len()));
+
+        self.state.action_task = Some(cx.spawn(async move |view, cx| {
+            let prepared = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut pkgs = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        pkgs.push(download_and_verify_catalog_release(
+                            &registry_url,
+                            &entry,
+                            env!("CARGO_PKG_VERSION"),
+                            &target_triple,
+                        )?);
+                    }
+                    Ok::<Vec<PreparedPluginPackage>, anyhow::Error>(pkgs)
+                })
+                .await;
+
+            let packages = match prepared {
+                Ok(packages) => packages,
+                Err(error) => {
+                    let _ = view.update(cx, |view, cx| {
+                        view.state.busy = false;
+                        view.state.status_message = None;
+                        view.state.catalog_error = Some(format_desktop_error(&error));
+                        view.state.installed_error = Some(format_desktop_error(&error));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let mut installed_count = 0usize;
+            for package in packages {
+                let prompt = window_handle
+                    .update(cx, |_, window, cx| {
+                        let detail = format_install_confirmation(&package, &target);
+                        window.prompt(
+                            PromptLevel::Info,
+                            &format!(
+                                "Install {} v{}?",
+                                sanitize_display(&package.manifest.name),
+                                sanitize_display(&package.manifest.version),
+                            ),
+                            Some(&detail),
+                            &["Install", "Cancel"],
+                            cx,
+                        )
+                    })
+                    .ok();
+                if prompt.is_none() || prompt.unwrap().await != Ok(0) {
+                    let _ = view.update(cx, |view, cx| {
+                        view.state.busy = false;
+                        view.state.status_message = Some("Installation cancelled.".into());
+                        cx.notify();
+                    });
+                    return;
+                }
+
+                if let Some(remote) = target.to_remote_host() {
+                    let Some((platform, daemon, _)) = captured_remote else {
+                        break;
+                    };
+                    let plugin_id = package.manifest.id.clone();
+                    let sha256 = package.sha256.clone();
+                    let archive_bytes = package.archive_bytes;
+                    let remote_res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            compio::runtime::Runtime::new()?.block_on(async move {
+                                remote
+                                    .run_plugin_command(
+                                        platform,
+                                        daemon,
+                                        &[
+                                            "install-stdin",
+                                            "--sha256",
+                                            &sha256,
+                                            "--id",
+                                            &plugin_id,
+                                            "--json",
+                                        ],
+                                        Some(&archive_bytes),
+                                    )
+                                    .await
+                            })
+                        })
+                        .await;
+                    if let Err(error) = remote_res {
+                        let _ = view.update(cx, |view, cx| {
+                            view.state.busy = false;
+                            view.state.status_message = None;
+                            view.state.catalog_error = Some(format_desktop_error(&error));
+                            cx.notify();
+                        });
+                        return;
+                    }
+                } else {
+                    let local_res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let exe = std::env::current_exe().ok();
+                            let (bundled, _) = default_plugin_dirs(exe.as_deref());
+                            let user_dir = primary_user_plugins_dir()?;
+                            install_verified_archive_with_metadata(
+                                &package.archive_bytes,
+                                &package.sha256,
+                                &bundled,
+                                &user_dir,
+                                Some(&package.manifest.id),
+                                Some(package.source),
+                            )
+                        })
+                        .await;
+                    if let Err(error) = local_res {
+                        let _ = view.update(cx, |view, cx| {
+                            view.state.busy = false;
+                            view.state.status_message = None;
+                            view.state.catalog_error = Some(format_desktop_error(&error));
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+                installed_count += 1;
+            }
+
+            if target.to_remote_host().is_none()
+                && installed_count > 0
+                && let Ok(reload) =
+                    view.update(cx, |view, cx| view.windows.reload_plugins_async(cx))
+            {
+                let _ = reload.await;
+            }
+
+            let _ = view.update(cx, |view, cx| {
+                view.state.busy = false;
+                view.state.status_message = Some(format!("Installed {installed_count} plugin(s)."));
+                view.state.page = PluginPage::Installed;
+                if view.state.target == target {
+                    view.refresh_installed_plugins(false, cx);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
 }
 
-fn load_local_inventory() -> anyhow::Result<Vec<PluginInventoryRecord>> {
+fn load_local_inventory() -> anyhow::Result<(
+    Vec<PluginInventoryRecord>,
+    HashMap<String, PluginInstallSource>,
+)> {
     let exe = std::env::current_exe().ok();
     let (bundled, _) = default_plugin_dirs(exe.as_deref());
     let user_dir = primary_user_plugins_dir()?;
-    list_installed_plugins(&bundled, &user_dir)
+    let records = list_installed_plugins(&bundled, &user_dir)?;
+    let sources = PluginStoreState::load(&user_dir)
+        .map(|s| s.sources.into_iter().collect())
+        .unwrap_or_default();
+    Ok((records, sources))
 }
 
 pub(super) fn format_scope(scope: &BTreeSet<PluginScope>) -> String {
@@ -748,14 +1255,21 @@ pub(super) fn format_install_confirmation(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let disclaimer = if package.origin == PluginOrigin::External {
+        "\n\nNote: Third-party plugins are not audited or warranted by Corvid. Install only from sources you trust."
+    } else {
+        ""
+    };
     format!(
-        "Target host: {}\nRepository: {} ({})\nPlugin ID: {}\nScope: {}\nSHA-256: {}\n\nRequested permissions:\n{}",
+        "Target host: {}\nOrigin: {}\nRepository: {} ({})\nPlugin ID: {}\nScope: {}\nSHA-256: {}\n\nRequested permissions:\n{}{}",
         sanitize_display(&target.label()),
+        package.origin.label(),
         sanitize_display(&package.repo),
         sanitize_display(&package.tag_name),
         sanitize_display(&package.manifest.id),
         format_scope(&package.manifest.scope),
         sanitize_display(&package.sha256),
         perms,
+        disclaimer,
     )
 }

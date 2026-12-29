@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::discovery::{discover_in_dirs, resolve_entrypoint};
 use crate::manifest::{PluginKind, PluginManifest, PluginScope, PluginTrust};
 use crate::permissions::PluginPermission;
-use crate::state::PluginStoreState;
+use crate::state::{PluginInstallSource, PluginStoreState};
 
 pub const MAX_PLUGIN_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ARCHIVE_FILES: usize = 512;
@@ -130,6 +130,24 @@ pub fn install_verified_archive(
     user_plugins_dir: &Path,
     expected_plugin_id: Option<&str>,
 ) -> Result<PluginInventoryRecord> {
+    install_verified_archive_with_metadata(
+        archive_bytes,
+        expected_sha256,
+        bundled_dirs,
+        user_plugins_dir,
+        expected_plugin_id,
+        None,
+    )
+}
+
+pub fn install_verified_archive_with_metadata(
+    archive_bytes: &[u8],
+    expected_sha256: &str,
+    bundled_dirs: &[PathBuf],
+    user_plugins_dir: &Path,
+    expected_plugin_id: Option<&str>,
+    source: Option<PluginInstallSource>,
+) -> Result<PluginInventoryRecord> {
     verify_archive_bytes(archive_bytes, expected_sha256)?;
     fs::create_dir_all(user_plugins_dir).with_context(|| {
         format!(
@@ -209,6 +227,10 @@ pub fn install_verified_archive(
 
     let mut state = PluginStoreState::load(user_plugins_dir)?;
     state.set_enabled(&manifest.id, true);
+    state.set_approved_permissions(&manifest.id, manifest.permissions.clone());
+    if let Some(install_source) = source {
+        state.set_source(&manifest.id, install_source);
+    }
     state.save(user_plugins_dir)?;
 
     Ok(PluginInventoryRecord {
@@ -258,7 +280,7 @@ pub fn uninstall_plugin(
     fs::remove_dir_all(&target)?;
 
     let mut state = PluginStoreState::load(user_plugins_dir)?;
-    if state.set_enabled(plugin_id, true) {
+    if state.remove_plugin_metadata(plugin_id) {
         state.save(user_plugins_dir)?;
     }
     Ok(true)
@@ -442,6 +464,10 @@ fn extract_tar_stream<R: Read>(reader: R, dest: &Path) -> Result<()> {
         let mut limited = (&mut entry).take(size.saturating_add(1));
         let copied = std::io::copy(&mut limited, &mut out)?;
         ensure!(copied == size, "plugin tar entry size mismatch");
+        #[cfg(unix)]
+        if let Ok(raw_mode) = entry.header().mode() {
+            apply_sanitized_unix_mode(&out_path, raw_mode)?;
+        }
     }
     Ok(())
 }
@@ -495,8 +521,22 @@ fn extract_zip_stream(archive_bytes: &[u8], dest: &Path) -> Result<()> {
         let mut limited = (&mut entry).take(size.min(remaining).saturating_add(1));
         let copied = std::io::copy(&mut limited, &mut out)?;
         ensure!(copied == size, "plugin zip entry size mismatch");
+        #[cfg(unix)]
+        if let Some(raw_mode) = entry.unix_mode() {
+            apply_sanitized_unix_mode(&out_path, raw_mode)?;
+        }
         total_bytes = total_bytes.saturating_add(copied);
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn apply_sanitized_unix_mode(path: &Path, raw_mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Strip setuid/setgid/sticky bits and ensure owner read/write so upgrades/uninstalls succeed.
+    let mode = (raw_mode & 0o777) | 0o600;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
 }
 
@@ -748,5 +788,74 @@ mod tests {
         raw[cdh + 24..cdh + 28].copy_from_slice(&0u32.to_le_bytes());
         let dest = tempfile::tempdir().unwrap();
         assert!(extract_zip_stream(&raw, dest.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_sanitized_executable_modes_in_tar_and_zip_archives() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = sample_manifest_json("community.bundle");
+
+        // Tar.gz with macOS .app helper layout + setuid/setgid bits that must be stripped.
+        let gz = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        for (name, bytes, mode) in [
+            ("bundle/plugin.json", manifest.as_bytes(), 0o644u32),
+            ("bundle/sample-bin", b"#!/bin/sh\n".as_slice(), 0o4755u32),
+            (
+                "bundle/My.app/Contents/MacOS/helper",
+                b"#!/bin/sh\n".as_slice(),
+                0o2755u32,
+            ),
+        ] {
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(bytes.len() as u64);
+            header.set_mode(mode);
+            builder.append_data(&mut header, name, bytes).unwrap();
+        }
+        let tar_bytes = builder.into_inner().unwrap().finish().unwrap();
+        let tar_dest = dir.path().join("tar-out");
+        let tar_root = extract_archive_to_dir(&tar_bytes, &tar_dest).unwrap();
+        let bin_mode = fs::metadata(tar_root.join("sample-bin"))
+            .unwrap()
+            .permissions()
+            .mode();
+        let helper_mode = fs::metadata(tar_root.join("My.app/Contents/MacOS/helper"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(bin_mode & 0o7777, 0o755);
+        assert_eq!(helper_mode & 0o7777, 0o755);
+
+        // Zip with unix_permissions preserving 0o755 and stripping setuid 0o4755.
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut zip_buf);
+            writer
+                .start_file(
+                    "plugin.json",
+                    zip::write::SimpleFileOptions::default().unix_permissions(0o644),
+                )
+                .unwrap();
+            writer.write_all(manifest.as_bytes()).unwrap();
+            writer
+                .start_file(
+                    "My.app/Contents/MacOS/helper",
+                    zip::write::SimpleFileOptions::default().unix_permissions(0o4755),
+                )
+                .unwrap();
+            writer.write_all(b"#!/bin/sh\n").unwrap();
+            writer.finish().unwrap();
+        }
+        let zip_dest = dir.path().join("zip-out");
+        let zip_root = extract_archive_to_dir(&zip_buf.into_inner(), &zip_dest).unwrap();
+        let zip_helper_mode = fs::metadata(zip_root.join("My.app/Contents/MacOS/helper"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(zip_helper_mode & 0o7777, 0o755);
     }
 }

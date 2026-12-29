@@ -6,7 +6,6 @@ on:
     paths:
       - "Cargo.toml"
       - "crates/*/Cargo.toml"
-      - "plugins/*/Cargo.toml"
       - "deploy/*/Cargo.toml"
       - "Cargo.lock"
       - "deny.toml"

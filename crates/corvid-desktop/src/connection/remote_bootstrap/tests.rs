@@ -217,71 +217,95 @@ async fn connected_managed_installations_offer_updates() -> Result<()> {
     Ok(())
 }
 
+fn build_synthetic_plugin_tar_gz(
+    manifest_bytes: &[u8],
+    bin_name: &str,
+    bin_bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let mut tar_buf = Vec::new();
+    let gz = flate2::write::GzEncoder::new(&mut tar_buf, flate2::Compression::default());
+    let mut tar = tar::Builder::new(gz);
+    let mut h1 = tar::Header::new_gnu();
+    h1.set_size(manifest_bytes.len() as u64);
+    h1.set_mode(0o644);
+    h1.set_cksum();
+    tar.append_data(&mut h1, "plugin.json", manifest_bytes)?;
+
+    let mut h2 = tar::Header::new_gnu();
+    h2.set_size(bin_bytes.len() as u64);
+    h2.set_mode(0o755);
+    h2.set_cksum();
+    tar.append_data(&mut h2, bin_name, bin_bytes)?;
+    tar.into_inner()?.finish()?;
+    Ok(tar_buf)
+}
+
 #[test]
-fn reads_verifies_and_installs_remote_plugin_bundles() -> Result<()> {
+fn remote_plugin_cache_writes_verifies_and_installs_archives() -> Result<()> {
     let temp = tempfile::tempdir()?;
+    let cache_dir = temp.path().join("plugin-cache");
     let (target, bin_name) = if cfg!(windows) {
         ("x86_64-pc-windows-msvc", "corvid-ai-agents.exe")
     } else {
         ("x86_64-unknown-linux-musl", "corvid-ai-agents")
     };
-    let dir = temp.path().join("daemon").join(target);
-    let plugins_dir_bundle = dir.join("plugins");
-    std::fs::create_dir_all(&plugins_dir_bundle)?;
 
-    // Absent plugins/manifest.json returns Ok(empty) cleanly for unpackaged dev builds.
-    assert!(read_remote_plugin_bundles_for_target(&dir, target)?.is_empty());
+    // Cache miss returns Ok(None) cleanly.
+    assert!(
+        read_cached_remote_plugin(&cache_dir, "corvid.ai-agents", "0.1.0", target, None)?.is_none()
+    );
 
-    let mut tar_buf = Vec::new();
-    {
-        let gz = flate2::write::GzEncoder::new(&mut tar_buf, flate2::Compression::default());
-        let mut tar = tar::Builder::new(gz);
-        let manifest_bytes = include_bytes!("../../../../../plugins/ai-agents/plugin.json");
-        let mut h1 = tar::Header::new_gnu();
-        h1.set_size(manifest_bytes.len() as u64);
-        h1.set_mode(0o644);
-        h1.set_cksum();
-        tar.append_data(&mut h1, "plugin.json", &manifest_bytes[..])?;
-
-        let bin_bytes = b"#!/bin/sh\necho corvid-ai-agents\n";
-        let mut h2 = tar::Header::new_gnu();
-        h2.set_size(bin_bytes.len() as u64);
-        h2.set_mode(0o755);
-        h2.set_cksum();
-        tar.append_data(&mut h2, bin_name, &bin_bytes[..])?;
-        tar.into_inner()?.finish()?;
-    }
-
-    let archive_name = "corvid.ai-agents.tar.gz";
-    std::fs::write(plugins_dir_bundle.join(archive_name), &tar_buf)?;
-    let sha256 = hex::encode(Sha256::digest(&tar_buf));
-    std::fs::write(
-        plugins_dir_bundle.join("manifest.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "schema_version": 1,
-            "target": target,
-            "version": env!("CARGO_PKG_VERSION"),
-            "source_revision": "0".repeat(40),
-            "plugins": [{
-                "id": "corvid.ai-agents",
-                "archive": archive_name,
-                "size": tar_buf.len(),
-                "sha256": sha256,
-            }]
-        }))?,
+    let manifest_bytes = br#"{
+  "schema_version": 1,
+  "id": "corvid.ai-agents",
+  "name": "AI Agents",
+  "version": "0.1.0",
+  "publisher": "corvid",
+  "kind": ["background-service"],
+  "scope": ["local", "remote"],
+  "min_corvid_version": "0.18.0",
+  "entrypoint": {
+    "unix": "corvid-ai-agents",
+    "windows": "corvid-ai-agents.exe",
+    "args": []
+  },
+  "provides": ["ai.agents.v1", "ai.sessions.v1"],
+  "permissions": ["read.hosts", "read.terminals", "read.user_vars", "storage.private"]
+}"#;
+    let tar_buf = build_synthetic_plugin_tar_gz(
+        manifest_bytes,
+        bin_name,
+        b"#!/bin/sh\necho corvid-ai-agents\n",
     )?;
+    let sha256 = hex::encode(Sha256::digest(&tar_buf));
 
-    let bundles = read_remote_plugin_bundles_for_target(&dir, target)?;
-    assert_eq!(bundles.len(), 1);
-    assert_eq!(bundles[0].id, "corvid.ai-agents");
-    assert_eq!(bundles[0].archive, tar_buf);
-    assert_eq!(bundles[0].sha256, sha256);
+    let cached_path = write_cached_remote_plugin(
+        &cache_dir,
+        "corvid.ai-agents",
+        "0.1.0",
+        target,
+        &sha256,
+        &tar_buf,
+    )?;
+    assert!(cached_path.is_file());
+
+    let bundle = read_cached_remote_plugin(
+        &cache_dir,
+        "corvid.ai-agents",
+        "0.1.0",
+        target,
+        Some(&sha256),
+    )?
+    .expect("cached plugin bundle should be returned");
+    assert_eq!(bundle.id, "corvid.ai-agents");
+    assert_eq!(bundle.archive, tar_buf);
+    assert_eq!(bundle.sha256, sha256);
 
     // Installing via install_verified_archive makes the plugin discoverable for PluginScope::Remote.
     let remote_plugins_dir = temp.path().join("remote-plugins");
     let record = corvid_extension_host::install_verified_archive(
-        &bundles[0].archive,
-        &bundles[0].sha256,
+        &bundle.archive,
+        &bundle.sha256,
         &[],
         &remote_plugins_dir,
         Some("corvid.ai-agents"),
@@ -300,104 +324,94 @@ fn reads_verifies_and_installs_remote_plugin_bundles() -> Result<()> {
             .any(|plugin| plugin.manifest.id == "corvid.ai-agents")
     );
 
-    // Path traversal archive name is rejected.
-    std::fs::write(
-        plugins_dir_bundle.join("manifest.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "schema_version": 1,
-            "target": target,
-            "version": env!("CARGO_PKG_VERSION"),
-            "source_revision": "0".repeat(40),
-            "plugins": [{
-                "id": "corvid.ai-agents",
-                "archive": "../escape.tar.gz",
-                "size": tar_buf.len(),
-                "sha256": sha256,
-            }]
-        }))?,
-    )?;
-    assert!(read_remote_plugin_bundles_for_target(&dir, target).is_err());
+    // Path traversal segments must be rejected.
+    assert!(
+        write_cached_remote_plugin(
+            &cache_dir,
+            "corvid.ai-agents",
+            "../escape",
+            target,
+            &sha256,
+            &tar_buf,
+        )
+        .is_err()
+    );
 
-    // Tampered sha256 must fail verification.
-    std::fs::write(
-        plugins_dir_bundle.join("manifest.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "schema_version": 1,
-            "target": target,
-            "version": env!("CARGO_PKG_VERSION"),
-            "source_revision": "0".repeat(40),
-            "plugins": [{
-                "id": "corvid.ai-agents",
-                "archive": archive_name,
-                "size": tar_buf.len(),
-                "sha256": "f".repeat(64),
-            }]
-        }))?,
-    )?;
-    assert!(read_remote_plugin_bundles_for_target(&dir, target).is_err());
+    // Tampered cached payload must fail SHA-256 verification.
+    std::fs::write(&cached_path, b"corrupted archive bytes")?;
+    assert!(
+        read_cached_remote_plugin(
+            &cache_dir,
+            "corvid.ai-agents",
+            "0.1.0",
+            target,
+            Some(&sha256),
+        )
+        .is_err()
+    );
 
     Ok(())
 }
 
 #[test]
-fn remote_code_guide_bundle_installs_and_discovers_with_implied_permissions() -> Result<()> {
+fn remote_code_guide_archive_installs_and_discovers_with_implied_permissions() -> Result<()> {
     let temp = tempfile::tempdir()?;
+    let cache_dir = temp.path().join("plugin-cache");
     let (target, bin_name) = if cfg!(windows) {
         ("x86_64-pc-windows-msvc", "corvid-code-guide.exe")
     } else {
         ("x86_64-unknown-linux-musl", "corvid-code-guide")
     };
-    let dir = temp.path().join("daemon").join(target);
-    let plugins_dir_bundle = dir.join("plugins");
-    std::fs::create_dir_all(&plugins_dir_bundle)?;
 
-    let mut tar_buf = Vec::new();
-    {
-        let gz = flate2::write::GzEncoder::new(&mut tar_buf, flate2::Compression::default());
-        let mut tar = tar::Builder::new(gz);
-        let manifest_bytes = include_bytes!("../../../../../plugins/code-guide/plugin.json");
-        let mut h1 = tar::Header::new_gnu();
-        h1.set_size(manifest_bytes.len() as u64);
-        h1.set_mode(0o644);
-        h1.set_cksum();
-        tar.append_data(&mut h1, "plugin.json", &manifest_bytes[..])?;
-
-        let bin_bytes = b"#!/bin/sh\necho corvid-code-guide\n";
-        let mut h2 = tar::Header::new_gnu();
-        h2.set_size(bin_bytes.len() as u64);
-        h2.set_mode(0o755);
-        h2.set_cksum();
-        tar.append_data(&mut h2, bin_name, &bin_bytes[..])?;
-        tar.into_inner()?.finish()?;
-    }
-
-    let archive_name = "corvid.code-guide.tar.gz";
-    std::fs::write(plugins_dir_bundle.join(archive_name), &tar_buf)?;
+    let manifest_bytes = br#"{
+  "schema_version": 1,
+  "id": "corvid.code-guide",
+  "name": "Code Guide",
+  "version": "0.1.0",
+  "publisher": "corvid",
+  "kind": ["background-service"],
+  "scope": ["local", "remote"],
+  "min_corvid_version": "0.24.0",
+  "entrypoint": {
+    "unix": "corvid-code-guide",
+    "windows": "corvid-code-guide.exe",
+    "args": []
+  },
+  "provides": ["code.guide.v1"],
+  "permissions": ["read.workspace_files", "read.terminals", "storage.private"],
+  "contributions": {
+    "companion_panes": [
+      {
+        "plugin_id": "corvid.code-reader",
+        "view_kind": "code_reader"
+      }
+    ]
+  }
+}"#;
+    let tar_buf = build_synthetic_plugin_tar_gz(
+        manifest_bytes,
+        bin_name,
+        b"#!/bin/sh\necho corvid-code-guide\n",
+    )?;
     let sha256 = hex::encode(Sha256::digest(&tar_buf));
-    std::fs::write(
-        plugins_dir_bundle.join("manifest.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "schema_version": 1,
-            "target": target,
-            "version": env!("CARGO_PKG_VERSION"),
-            "source_revision": "0".repeat(40),
-            "plugins": [{
-                "id": "corvid.code-guide",
-                "archive": archive_name,
-                "size": tar_buf.len(),
-                "sha256": sha256,
-            }]
-        }))?,
+
+    write_cached_remote_plugin(
+        &cache_dir,
+        "corvid.code-guide",
+        "0.1.0",
+        target,
+        &sha256,
+        &tar_buf,
     )?;
 
-    let bundles = read_remote_plugin_bundles_for_target(&dir, target)?;
-    assert_eq!(bundles.len(), 1);
-    assert_eq!(bundles[0].id, "corvid.code-guide");
+    let bundle = read_cached_remote_plugin(&cache_dir, "corvid.code-guide", "0.1.0", target, None)?
+        .expect("cached code-guide bundle should be returned");
+    assert_eq!(bundle.id, "corvid.code-guide");
 
     let remote_plugins_dir = temp.path().join("remote-plugins");
     let record = corvid_extension_host::install_verified_archive(
-        &bundles[0].archive,
-        &bundles[0].sha256,
+        &bundle.archive,
+        &bundle.sha256,
         &[],
         &remote_plugins_dir,
         Some("corvid.code-guide"),
