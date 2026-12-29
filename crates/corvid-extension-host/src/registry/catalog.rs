@@ -9,8 +9,7 @@ use crate::manifest::{PluginManifest, PluginScope};
 use crate::permissions::PluginPermission;
 use crate::state::PluginInstallSource;
 
-pub const DEFAULT_REGISTRY_URL: &str =
-    "https://github.com/DosangGu/corvid/releases/download/plugin-registry/registry.json";
+pub const DEFAULT_REGISTRY_URL: &str = "https://dosanggu.github.io/corvid/registry.json";
 pub const ENV_REGISTRY_URL: &str = "CORVID_PLUGIN_REGISTRY_URL";
 pub const FIRST_PARTY_GITHUB_OWNER: &str = "DosangGu";
 
@@ -52,6 +51,15 @@ pub fn is_first_party_registry_url(url: &str) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
+    let pages_host = format!(
+        "{}.github.io",
+        FIRST_PARTY_GITHUB_OWNER.to_ascii_lowercase()
+    );
+    if host.eq_ignore_ascii_case(&pages_host) {
+        return parsed
+            .path_segments()
+            .is_some_and(|mut s| s.next().is_some_and(|seg| !seg.is_empty()));
+    }
     if !matches!(host, "github.com" | "raw.githubusercontent.com") {
         return false;
     }
@@ -906,6 +914,12 @@ mod tests {
         assert!(validate_registry_url(DEFAULT_REGISTRY_URL).is_ok());
         assert!(validate_registry_url("https://plugins.example.com/registry.json").is_ok());
         assert!(is_first_party_registry_url(DEFAULT_REGISTRY_URL));
+        assert!(is_first_party_registry_url(
+            "https://github.com/DosangGu/corvid/releases/download/plugin-registry/registry.json"
+        ));
+        assert!(!is_first_party_registry_url(
+            "https://evil.github.io/corvid/registry.json"
+        ));
         assert!(!is_first_party_registry_url(
             "https://plugins.example.com/registry.json"
         ));
