@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use corvid_ai_agents::intelligence::{
     AgentBadge, AttentionReason, ScoreRunInput, score_run_priority,
 };
-use corvid_protocol::wire::ProgramStatus;
+use corvid_plugin_sdk::ProgramStatusSummary;
 use uuid::Uuid;
 
 pub const MAX_SLOTS: u32 = 64;
@@ -123,7 +123,7 @@ pub struct DeckRun {
     pub last_response_unix_ms: Option<u64>,
     pub last_observed_unix_ms: Option<u64>,
     pub session_title: Option<String>,
-    pub program_status: Option<ProgramStatus>,
+    pub program_status: Option<ProgramStatusSummary>,
     pub pending_since_unix_ms: Option<u64>,
     pub new_result_unix_ms: Option<u64>,
 }

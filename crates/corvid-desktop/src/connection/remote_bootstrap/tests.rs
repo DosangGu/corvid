@@ -236,7 +236,23 @@ fn reads_verifies_and_installs_remote_plugin_bundles() -> Result<()> {
     {
         let gz = flate2::write::GzEncoder::new(&mut tar_buf, flate2::Compression::default());
         let mut tar = tar::Builder::new(gz);
-        let manifest_bytes = include_bytes!("../../../../../plugins/ai-agents/plugin.json");
+        let manifest_bytes = br#"{
+  "schema_version": 1,
+  "id": "corvid.ai-agents",
+  "name": "AI Agents",
+  "version": "0.24.4",
+  "publisher": "corvid",
+  "kind": ["background-service"],
+  "scope": ["local", "remote"],
+  "min_corvid_version": "0.18.0",
+  "entrypoint": {
+    "unix": "corvid-ai-agents",
+    "windows": "corvid-ai-agents.exe",
+    "args": []
+  },
+  "provides": ["ai.agents.v1", "ai.sessions.v1"],
+  "permissions": ["read.hosts", "read.terminals", "read.user_vars", "storage.private"]
+}"#;
         let mut h1 = tar::Header::new_gnu();
         h1.set_size(manifest_bytes.len() as u64);
         h1.set_mode(0o644);

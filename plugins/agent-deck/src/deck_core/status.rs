@@ -1,7 +1,10 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use corvid_ai_agents::intelligence::AgentBadge;
-use corvid_protocol::wire::{ProgramPhase, ProgramStatus, ProgramWaitKind};
+use corvid_plugin_sdk::{
+    ProgramPhase, ProgramStatusSummary, ProgramWaitKind,
+    sanitize_display_text as sdk_sanitize_display_text,
+};
 use uuid::Uuid;
 
 use crate::deck_core::model::{ConnectionState, DeckRun, DeckSlot, Display, Link, RunAvailability};
@@ -35,8 +38,8 @@ pub fn availability_label(availability: RunAvailability, cached: bool) -> Option
     }
 }
 
-pub fn program_status_label(status: &ProgramStatus) -> &'static str {
-    match (status.phase(), status.wait_kind()) {
+pub fn program_status_label(status: &ProgramStatusSummary) -> &'static str {
+    match (status.phase, status.wait_kind) {
         (ProgramPhase::Idle, _) => "App idle",
         (ProgramPhase::Working, _) => "App working",
         (ProgramPhase::Blocked, ProgramWaitKind::Permission) => "App waiting for permission",
@@ -49,7 +52,7 @@ pub fn program_status_label(status: &ProgramStatus) -> &'static str {
     }
 }
 
-pub fn program_status_summary(status: &ProgramStatus) -> String {
+pub fn program_status_summary(status: &ProgramStatusSummary) -> String {
     let mut text = program_status_label(status).to_owned();
     if let Some(progress) = status.progress.filter(|progress| *progress <= 100) {
         use std::fmt::Write as _;
@@ -58,7 +61,7 @@ pub fn program_status_summary(status: &ProgramStatus) -> String {
     text
 }
 
-pub fn program_status_detail(status: &ProgramStatus) -> String {
+pub fn program_status_detail(status: &ProgramStatusSummary) -> String {
     let mut text = program_status_summary(status);
     for part in [&status.title, &status.message] {
         if !part.is_empty() {
@@ -84,7 +87,7 @@ pub fn status(run: &DeckRun, cached: bool) -> (&'static str, StatusColor) {
         && let Some(status) = run
             .program_status
             .as_ref()
-            .filter(|status| status.phase() == ProgramPhase::Blocked)
+            .filter(|status| status.phase == ProgramPhase::Blocked)
     {
         return (program_status_label(status), StatusColor::Attention);
     }
@@ -92,7 +95,7 @@ pub fn status(run: &DeckRun, cached: bool) -> (&'static str, StatusColor) {
 }
 
 pub fn sanitize_display_text(text: &str) -> String {
-    corvid_core::layout::sanitize_for_terminal_display(text, None)
+    sdk_sanitize_display_text(text, None)
 }
 
 pub fn card_title(run: &DeckRun) -> String {
@@ -195,10 +198,15 @@ mod tests {
     #[test]
     fn app_status_is_passive_and_unverified_requests_prompt_inspection() {
         let mut run = available(AgentBadge::Ready);
-        run.program_status = Some(ProgramStatus {
-            phase: ProgramPhase::Blocked as i32,
-            wait_kind: ProgramWaitKind::Auth as i32,
-            ..Default::default()
+        run.program_status = Some(ProgramStatusSummary {
+            phase: ProgramPhase::Blocked,
+            wait_kind: ProgramWaitKind::Auth,
+            progress: None,
+            app: String::new(),
+            title: String::new(),
+            message: String::new(),
+            osc_7501: false,
+            session_id: None,
         });
         assert_eq!(
             status(&run, false),
@@ -219,11 +227,15 @@ mod tests {
     #[test]
     fn blocked_program_status_surfaces_attention_when_working_without_pending_requests() {
         let mut run = available(AgentBadge::Working);
-        run.program_status = Some(ProgramStatus {
-            phase: ProgramPhase::Blocked as i32,
-            wait_kind: ProgramWaitKind::Permission as i32,
+        run.program_status = Some(ProgramStatusSummary {
+            phase: ProgramPhase::Blocked,
+            wait_kind: ProgramWaitKind::Permission,
+            progress: None,
             app: "claude".to_owned(),
-            ..Default::default()
+            title: String::new(),
+            message: String::new(),
+            osc_7501: false,
+            session_id: None,
         });
         assert_eq!(
             status(&run, false),

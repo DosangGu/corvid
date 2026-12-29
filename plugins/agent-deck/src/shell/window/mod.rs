@@ -1,17 +1,83 @@
-use std::path::Path;
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 use super::{BAR_HEIGHT, GAP, GridLayout, KEY_HEIGHT, KEY_WIDTH};
 #[cfg(test)]
 use super::{Orientation, Preset};
 use crate::app::signal::Presentation;
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use gpui::{px, size};
 use serde::{Deserialize, Deserializer, Serialize};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use corvid_protocol::unix::RuntimeDir as StateDirectory;
-#[cfg(windows)]
-use corvid_protocol::windows::StateDirectory;
+struct WindowStorage {
+    dir: PathBuf,
+}
+
+impl WindowStorage {
+    fn create_all(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    fn read_private_file(&self, name: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+        let path = self.dir.join(name);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err).context("statting window preferences"),
+        };
+        ensure!(
+            !meta.file_type().is_symlink() && meta.file_type().is_file(),
+            "window preferences must be a regular non-symlink file"
+        );
+        ensure!(
+            meta.len() <= max_bytes as u64,
+            "window preferences exceed {max_bytes} bytes"
+        );
+        let file = fs::File::open(&path)?;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+        file.take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= max_bytes,
+            "window preferences exceed {max_bytes} bytes"
+        );
+        Ok(Some(bytes))
+    }
+
+    fn replace_private_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.dir.join(name);
+        let tmp = self
+            .dir
+            .join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+        {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            use std::io::Write as _;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        if let Err(err) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -55,7 +121,7 @@ struct Applied {
 }
 
 pub(crate) struct Window {
-    storage: StateDirectory,
+    storage: WindowStorage,
     preferences: Preferences,
     pub expanded: bool,
     pub error: Option<String>,
@@ -66,7 +132,7 @@ pub(crate) struct Window {
 
 impl Window {
     pub fn load(state: &Path, background_start: bool) -> Result<Self> {
-        let storage = StateDirectory::create_all(&state.join("agent-deck"))?;
+        let storage = WindowStorage::create_all(&state.join("agent-deck"))?;
         let preferences = storage
             .read_private_file("window.json", 4096)?
             .map(|bytes| serde_json::from_slice(&bytes))

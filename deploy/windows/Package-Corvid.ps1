@@ -47,7 +47,7 @@ try {
         cargo build --locked --release --target $target -p corvid-tui -p corvid-daemon -p corvid-update -p corvid-ai-agents -p corvid-code-guide
         if ($LASTEXITCODE -ne 0) { throw 'Windows runtime build failed' }
         $nativeRuntime = Join-Path $metadata.target_directory "runtime/$target"
-        python deploy/package.py runtime --target $target --binary (Join-Path $build 'corvid.exe') --daemon (Join-Path $build 'corvidd.exe') --ai-agents (Join-Path $build 'corvid-ai-agents.exe') --code-guide (Join-Path $build 'corvid-code-guide.exe') --guide-cli (Join-Path $build 'corvid-guide.exe') --output $nativeRuntime
+        python deploy/package.py runtime --target $target --binary (Join-Path $build 'corvid.exe') --daemon (Join-Path $build 'corvidd.exe') --ai-agents (Join-Path $build 'corvid-ai-agents.exe') --code-guide (Join-Path $build 'corvid-code-guide.exe') --output $nativeRuntime
         if ($LASTEXITCODE -ne 0) { throw 'Windows runtime packaging failed' }
     }
     if ($architecture -eq 'ARM64') { $WindowsArm64DaemonDirectory = $nativeRuntime } else { $WindowsDaemonDirectory = $nativeRuntime }

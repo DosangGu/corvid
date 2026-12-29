@@ -38,12 +38,7 @@ fn main() -> Result<()> {
 
     let data_dir = match std::env::var_os("CORVID_PLUGIN_DATA_DIR").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
-        None => corvid_protocol::paths::state_directory(
-            corvid_protocol::paths::StateRole::Desktop,
-            None,
-        )?
-        .join("plugin-data")
-        .join("corvid.agent-deck"),
+        None => default_plugin_data_dir()?,
     };
     std::fs::create_dir_all(&data_dir)?;
 
@@ -83,6 +78,35 @@ fn main() -> Result<()> {
         preferences,
     );
     Ok(())
+}
+
+fn default_plugin_data_dir() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .context("LOCALAPPDATA is not set")?;
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join("Library/Application Support/Corvid"))
+        .context("HOME is not set")?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/share"))
+        })
+        .context("XDG_DATA_HOME and HOME are not set")?
+        .join("corvid");
+
+    #[cfg(windows)]
+    let base = base.join("corvid");
+
+    Ok(base.join("plugin-data").join("corvid.agent-deck"))
 }
 
 #[cfg(test)]
