@@ -1,10 +1,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use corvid_ai_agents::intelligence::AgentBadge;
-use corvid_plugin_sdk::{
-    ProgramPhase, ProgramStatusSummary, ProgramWaitKind,
-    sanitize_display_text as sdk_sanitize_display_text,
-};
+use corvid_plugin_sdk::{ProgramPhase, ProgramStatusSummary, ProgramWaitKind};
 use uuid::Uuid;
 
 use crate::deck_core::model::{ConnectionState, DeckRun, DeckSlot, Display, Link, RunAvailability};
@@ -95,7 +92,19 @@ pub fn status(run: &DeckRun, cached: bool) -> (&'static str, StatusColor) {
 }
 
 pub fn sanitize_display_text(text: &str) -> String {
-    sdk_sanitize_display_text(text, None)
+    text.chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
 }
 
 pub fn card_title(run: &DeckRun) -> String {
