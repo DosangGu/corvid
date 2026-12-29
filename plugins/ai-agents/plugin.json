@@ -2,11 +2,11 @@
   "schema_version": 1,
   "id": "corvid.ai-agents",
   "name": "AI Agents",
-  "version": "0.24.4",
+  "version": "0.24.5",
   "publisher": "corvid",
   "kind": ["background-service"],
   "scope": ["local", "remote"],
-  "min_corvid_version": "0.18.0",
+  "min_corvid_version": "0.24.5",
   "entrypoint": {
     "unix": "corvid-ai-agents",
     "windows": "corvid-ai-agents.exe",
