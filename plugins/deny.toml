@@ -1,9 +1,7 @@
 [advisories]
 unmaintained = "workspace"
 yanked = "warn"
-ignore = [
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0 is transitively required by gpui_platform_linux 0.3.0 with no 5.x patch available (tracked in #1110)." },
-]
+ignore = []
 
 [licenses]
 unused-allowed-license = "allow"
@@ -34,3 +32,4 @@ allow-git = []
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+allow-wildcard-paths = true

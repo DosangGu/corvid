@@ -17,14 +17,14 @@ import package
 ROOT = Path(__file__).resolve().parent.parent
 SIZES = [16, 20, 24, 32, 48, 64, 128, 256]
 BINARIES = [
-    "corvid", "corvid-desktop", "corvid-agent-deck",
+    "corvid", "corvid-desktop",
     "corvid-launch", "corvid-desktop-launch",
 ]
 
 
 def artwork():
     data = (ROOT / "assets/icons/corvid.ico").read_bytes()
-    for directory in ["crates/corvid-tui", "crates/corvid-update", "plugins/agent-deck"]:
+    for directory in ["crates/corvid-tui", "crates/corvid-update"]:
         icon = ROOT / directory / "assets/corvid.ico"
         assert icon.read_bytes() == data, f"Regenerate the packaged icon at {icon}"
     assert struct.unpack_from("<HHH", data) == (0, 1, len(SIZES))
@@ -39,7 +39,6 @@ def artwork():
         assert struct.unpack_from(">II", png, 16) == (size, size)
         images.append(png)
     assert images[-1] == (ROOT / "assets/icons/corvid.png").read_bytes()
-    assert images[-1] == (ROOT / "plugins/agent-deck/assets/corvid.png").read_bytes()
     return images
 
 
@@ -62,7 +61,7 @@ def desktop_packages():
             runtimes[target] = directory
         build = base / "build"
         build.mkdir()
-        for name in [*BINARIES, "corvid-ai-agents", "corvid-code-guide", "corvid-code-reader"]:
+        for name in BINARIES:
             for suffix in ["", ".exe"]:
                 (build / (name + suffix)).write_bytes(b"fixture application")
         output = base / "dist"

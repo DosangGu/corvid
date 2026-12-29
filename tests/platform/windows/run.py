@@ -39,10 +39,12 @@ def stage_windows_build(build, root, paths):
         shutil.copy2(path, staged / path.name)
     for folder, binary in (("agent-deck", "corvid-agent-deck.exe"),
                            ("ai-agents", "corvid-ai-agents.exe")):
-        plugin_dir = staged / "plugins" / folder
-        plugin_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / "plugins" / folder / "plugin.json", plugin_dir / "plugin.json")
-        shutil.copy2(build / binary, plugin_dir / binary)
+        source = build / binary
+        if source.is_file():
+            plugin_dir = staged / "plugins" / folder
+            plugin_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "plugins" / folder / "plugin.json", plugin_dir / "plugin.json")
+            shutil.copy2(source, plugin_dir / binary)
     return (
         staged / "corvid.exe",
         staged / "corvid-desktop.exe",
@@ -53,8 +55,8 @@ def stage_windows_build(build, root, paths):
 def suites_for_machine():
     machine = windows_machine() if os.name == "nt" else "x86_64"
     if machine == "x86_64":
-        smoke = ("desktop-paste", "deck-window")
-        qualify = ("desktop-lifecycle", "desktop-direct", "deck-focus", "deck-tray", "deck-ui")
+        smoke = ("desktop-paste",)
+        qualify = ("desktop-lifecycle", "desktop-direct")
     else:
         smoke = ("desktop-window",)
         qualify = ()

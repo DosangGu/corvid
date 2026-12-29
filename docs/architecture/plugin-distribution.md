@@ -1,6 +1,7 @@
 # Plugin Workspace, Distribution, and Release Decoupling
 
-> Status: **Proposed / Target Architecture** (tracked in [#1131](https://github.com/DosangGu/corvid/issues/1131)).
+> Status: **Implemented (Phases 1–4)** (tracked in [#1131](https://github.com/DosangGu/corvid/issues/1131)).
+> Post-merge operational step: trigger `.github/workflows/plugin-release.yml` (`workflow_dispatch`, `plugins=all`) to publish the initial `plugin-<slug>-v0.1.0` releases and `plugin-registry` `registry.json` asset.
 > See [Plugin Access Architecture and Multi-Host Routing](plugins.md) for the security and capability model, [Plugin Panes (`ui.pane`)](plugin-panes.md) for offscreen pane compositing, [Plugins & SDK Guide](../guides/plugins.md) for manifest syntax and `corvid-plugin-sdk`, and [Release Distribution, Installation, and Updates](../guides/release-and-install.md) for core release mechanics.
 
 This document defines the target architecture and phased roadmap for decoupling Corvid's first-party plugins (`corvid.ai-agents`, `corvid.agent-deck`, `corvid.code-guide`, and `corvid.code-reader`) from the core Corvid application's Cargo workspace, release bundles, and CI pipelines—while keeping source development inside the single `DosangGu/corvid` repository on `main` and preserving a clean future path to splitting plugins into a separate repository.

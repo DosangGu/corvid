@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Assemble release assets from previously built, revision-matched runtimes."""
 import argparse
-import gzip
 import hashlib
-import io
 import json
 from pathlib import Path
 import shutil
@@ -28,7 +26,7 @@ DESKTOP_TARGETS = (DESKTOP_LINUX, DESKTOP_LINUX_ARM64, *WINDOWS_TARGETS, MACOS)
 
 
 def identity():
-    inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "assets", "crates", "plugins", "spikes", "deploy"]
+    inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "assets", "crates", "spikes", "deploy"]
     changes = subprocess.check_output(
         ["git", "-c", "core.safecrlf=false", "status", "--porcelain", "--untracked-files=normal", "--", *inputs],
         cwd=ROOT, text=True,
@@ -96,55 +94,6 @@ def runtime(args):
     copy(daemon, output, True)
     record_runtime(output, args.output / "daemon-manifest.json", args.target, version, revision)
 
-    if args.ai_agents is not None:
-        ai_agents = args.ai_agents.resolve()
-        validate_runtime_binary(ai_agents, args.target, version, "corvid-ai-agents")
-        name = "corvid-ai-agents.exe" if args.target in WINDOWS_TARGETS else "corvid-ai-agents"
-        output = args.output / name
-        copy(ai_agents, output, True)
-        record_runtime(output, args.output / "ai-agents-manifest.json", args.target, version, revision)
-
-    if args.code_guide is not None:
-        code_guide = args.code_guide.resolve()
-        validate_runtime_binary(code_guide, args.target, version, "corvid-code-guide")
-        name = "corvid-code-guide.exe" if args.target in WINDOWS_TARGETS else "corvid-code-guide"
-        output = args.output / name
-        copy(code_guide, output, True)
-        record_runtime(output, args.output / "code-guide-manifest.json", args.target, version, revision)
-
-
-def build_plugin_archive(plugin_dir, binary, target, destination, extra_binaries=None):
-    manifest_path = plugin_dir / "plugin.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    plugin_id = manifest["id"]
-    entrypoint = manifest["entrypoint"]
-    bin_name = entrypoint["windows"] if target in WINDOWS_TARGETS else entrypoint["unix"]
-    entries = [
-        (bin_name, binary, 0o755),
-        ("plugin.json", manifest_path, 0o644),
-    ]
-    for extra_name, extra_path in (extra_binaries or ()):
-        entries.append((extra_name, extra_path, 0o755))
-    license_path = plugin_dir / "LICENSE"
-    if license_path.is_file():
-        entries.append(("LICENSE", license_path, 0o644))
-    members = sorted(entries, key=lambda item: item[0])
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.GzipFile(destination, mode="wb", mtime=0) as gz:
-        with tarfile.open(fileobj=gz, mode="w") as archive:
-            for name, source, mode in members:
-                info = tarfile.TarInfo(name=name)
-                data = source.read_bytes()
-                info.size = len(data)
-                info.mode = mode
-                info.mtime = 0
-                info.uid = 0
-                info.gid = 0
-                info.uname = ""
-                info.gname = ""
-                archive.addfile(info, io.BytesIO(data))
-    return plugin_id
-
 
 def daemon_asset_name(target, version):
     suffix = ".exe" if target in WINDOWS_TARGETS else ""
@@ -199,43 +148,13 @@ def package(args):
         if windows:
             copy(args.build / "corvid-launch.exe", stage / "corvid-launch.exe", True)
             copy(ROOT / "assets/icons/corvid.ico", stage / "corvid.ico")
-        if args.product == "tui":
-            ai_manifest = args.runtime / "ai-agents-manifest.json"
-            if ai_manifest.exists():
-                ai_binary = verify_runtime_file(args.runtime / f"corvid-ai-agents{suffix}", ai_manifest,
-                                                native_target, version, revision)
-                copy(ai_binary, stage / "plugins" / "ai-agents" / f"corvid-ai-agents{suffix}", True)
-                copy(ROOT / "plugins/ai-agents/plugin.json", stage / "plugins" / "ai-agents" / "plugin.json")
-                copy(ROOT / "LICENSE-GPL-3.0", stage / "LICENSE-GPL-3.0")
-                copy(ROOT / "plugins/ai-agents/LICENSE", stage / "plugins" / "ai-agents" / "LICENSE")
-            code_guide_manifest = args.runtime / "code-guide-manifest.json"
-            if code_guide_manifest.exists():
-                cg_binary = verify_runtime_file(args.runtime / f"corvid-code-guide{suffix}", code_guide_manifest,
-                                                native_target, version, revision)
-                copy(cg_binary, stage / "plugins" / "code-guide" / f"corvid-code-guide{suffix}", True)
-                copy(ROOT / "plugins/code-guide/plugin.json", stage / "plugins" / "code-guide" / "plugin.json")
-                copy(ROOT / "LICENSE-GPL-3.0", stage / "LICENSE-GPL-3.0")
-                copy(ROOT / "plugins/code-guide/LICENSE", stage / "plugins" / "code-guide" / "LICENSE")
         if args.product == "desktop":
-            copy(ROOT / "LICENSE-GPL-3.0", stage / "LICENSE-GPL-3.0")
             copy(ROOT / "assets/fonts/STIX-OFL.txt", stage / "STIX-OFL.txt")
             for icon_extension in ["svg", "png"]:
                 copy(ROOT / f"assets/icons/corvid.{icon_extension}", stage / f"icons/corvid.{icon_extension}")
             if not windows and not macos:
                 copy(ROOT / "deploy/linux/install-desktop.sh", stage / "install-desktop.sh")
             copy(args.build / f"corvid-desktop{suffix}", stage / f"corvid-desktop{suffix}", True)
-            copy(args.build / f"corvid-ai-agents{suffix}", stage / "plugins" / "ai-agents" / f"corvid-ai-agents{suffix}", True)
-            copy(ROOT / "plugins/ai-agents/plugin.json", stage / "plugins" / "ai-agents" / "plugin.json")
-            copy(ROOT / "plugins/ai-agents/LICENSE", stage / "plugins" / "ai-agents" / "LICENSE")
-            copy(args.build / f"corvid-agent-deck{suffix}", stage / "plugins" / "agent-deck" / f"corvid-agent-deck{suffix}", True)
-            copy(ROOT / "plugins/agent-deck/plugin.json", stage / "plugins" / "agent-deck" / "plugin.json")
-            copy(ROOT / "plugins/agent-deck/LICENSE", stage / "plugins" / "agent-deck" / "LICENSE")
-            copy(args.build / f"corvid-code-guide{suffix}", stage / "plugins" / "code-guide" / f"corvid-code-guide{suffix}", True)
-            copy(ROOT / "plugins/code-guide/plugin.json", stage / "plugins" / "code-guide" / "plugin.json")
-            copy(ROOT / "plugins/code-guide/LICENSE", stage / "plugins" / "code-guide" / "LICENSE")
-            copy(args.build / f"corvid-code-reader{suffix}", stage / "plugins" / "code-reader" / f"corvid-code-reader{suffix}", True)
-            copy(ROOT / "plugins/code-reader/plugin.json", stage / "plugins" / "code-reader" / "plugin.json")
-            copy(ROOT / "plugins/code-reader/LICENSE", stage / "plugins" / "code-reader" / "LICENSE")
             if windows:
                 copy(args.build / "corvid-desktop-launch.exe", stage / "corvid-desktop-launch.exe", True)
             for target, directory in [
@@ -253,42 +172,6 @@ def package(args):
                 # The SSH/WSL installer retains the historical managed filename.
                 copy(binary, remote / f"corvid{suffix_for_target}", True)
                 copy(metadata, remote / "manifest.json")
-                remote_plugins = []
-                ai_manifest = directory / "ai-agents-manifest.json"
-                if ai_manifest.exists():
-                    ai_binary = verify_runtime_file(directory / f"corvid-ai-agents{suffix_for_target}", ai_manifest,
-                                                    target, version, revision)
-                    plugin_dir = ROOT / "plugins/ai-agents"
-                    plugin_id = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))["id"]
-                    archive_name = f"{plugin_id}.tar.gz"
-                    archive_path = remote / "plugins" / archive_name
-                    build_plugin_archive(plugin_dir, ai_binary, target, archive_path)
-                    remote_plugins.append({
-                        "id": plugin_id,
-                        "archive": archive_name,
-                        "size": archive_path.stat().st_size,
-                        "sha256": digest(archive_path),
-                    })
-                cg_manifest = directory / "code-guide-manifest.json"
-                if cg_manifest.exists():
-                    cg_binary = verify_runtime_file(directory / f"corvid-code-guide{suffix_for_target}", cg_manifest,
-                                                    target, version, revision)
-                    plugin_dir = ROOT / "plugins/code-guide"
-                    plugin_id = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))["id"]
-                    archive_name = f"{plugin_id}.tar.gz"
-                    archive_path = remote / "plugins" / archive_name
-                    build_plugin_archive(plugin_dir, cg_binary, target, archive_path)
-                    remote_plugins.append({
-                        "id": plugin_id,
-                        "archive": archive_name,
-                        "size": archive_path.stat().st_size,
-                        "sha256": digest(archive_path),
-                    })
-                if remote_plugins:
-                    write_json(remote / "plugins" / "manifest.json", {
-                        **runtime_identity(target, version, revision),
-                        "plugins": remote_plugins,
-                    })
         write_json(stage / "package.json", {
             "schema_version": 1, "version": version, "source_revision": revision,
             "product": args.product, "target": args.target,
@@ -367,8 +250,6 @@ def main():
     command.add_argument("--binary", type=Path, required=True)
     command.add_argument("--output", type=Path, required=True)
     command.add_argument("--daemon", type=Path, required=True)
-    command.add_argument("--ai-agents", type=Path)
-    command.add_argument("--code-guide", type=Path)
     command.set_defaults(run=runtime)
     command = sub.add_parser("daemon-asset")
     command.add_argument("--target", choices=RUNTIME_TARGETS, required=True)

@@ -21,17 +21,20 @@ def bundle_desktop(cli, desktop, deck, root):
     for source in (cli, desktop, cli.with_name("corvidd")):
         shutil.copy2(source, binaries / source.name)
     plist(app, "Corvid", desktop.name, "org.corvid.desktop.ui-test", "0.0.0")
-    helper = contents / "Helpers/Corvid Agent Deck.app"
-    helper_binary = helper / "Contents/MacOS/corvid-agent-deck"
-    helper_binary.parent.mkdir(parents=True)
-    shutil.copy2(deck, helper_binary)
-    plist(helper, "Corvid Agent Deck", helper_binary.name,
-          "org.corvid.agent-deck.ui-test", "0.0.0", background=True)
     resources = contents / "Resources/plugins"
     repo_plugins = Path(__file__).resolve().parents[3] / "plugins"
-    deck_dir = resources / "agent-deck"
-    deck_dir.mkdir(parents=True)
-    shutil.copy2(repo_plugins / "agent-deck/plugin.json", deck_dir / "plugin.json")
+    helper_binary = None
+    if deck is not None and Path(deck).is_file():
+        helper = contents / "Helpers/Corvid Agent Deck.app"
+        helper_binary = helper / "Contents/MacOS/corvid-agent-deck"
+        helper_binary.parent.mkdir(parents=True)
+        shutil.copy2(deck, helper_binary)
+        plist(helper, "Corvid Agent Deck", helper_binary.name,
+              "org.corvid.agent-deck.ui-test", "0.0.0", background=True)
+        deck_dir = resources / "agent-deck"
+        deck_dir.mkdir(parents=True)
+        shutil.copy2(repo_plugins / "agent-deck/plugin.json", deck_dir / "plugin.json")
+        sign(helper)
     ai_agents = cli.with_name("corvid-ai-agents")
     if ai_agents.exists():
         ai_dir = resources / "ai-agents"
@@ -41,7 +44,6 @@ def bundle_desktop(cli, desktop, deck, root):
         sign(ai_dir / "corvid-ai-agents")
     for binary in ("corvid", "corvidd"):
         sign(binaries / binary)
-    sign(helper)
     sign(app)
     return binaries / cli.name, binaries / desktop.name, helper_binary
 

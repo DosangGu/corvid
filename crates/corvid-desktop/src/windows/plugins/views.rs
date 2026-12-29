@@ -235,11 +235,59 @@ impl PluginsView {
         }
 
         if self.state.installed.is_empty() {
+            let install_label = if self.state.busy {
+                "Installing…"
+            } else {
+                "Install Recommended Plugins"
+            };
             return panel.child(
                 div()
-                    .text_size(ui_px(13.))
-                    .text_color(rgb(theme.muted))
-                    .child("No plugins installed on this host. Switch to Browse to install one."),
+                    .flex()
+                    .flex_col()
+                    .gap(ui_px(10.))
+                    .p(ui_px(16.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme.panel))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .child(
+                        div()
+                            .text_size(ui_px(14.))
+                            .child("Official Corvid plugins are now installed separately"),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_px(13.))
+                            .text_color(rgb(theme.muted))
+                            .child(
+                                "AI Agents, Agent Deck, Code Guide, and Code Reader are no longer bundled with Corvid. Install the recommended official plugins with one click, or browse the catalog to pick individual plugins or third-party repositories.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(ui_px(8.))
+                            .child(
+                                button(
+                                    "onboarding-install-recommended",
+                                    install_label,
+                                    true,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.install_recommended_plugins(window, cx);
+                                })),
+                            )
+                            .child(
+                                button("onboarding-open-browse", "Browse Catalog", false, theme)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.state.page = PluginPage::Browse;
+                                        window.focus(&view.focus, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             );
         }
 
