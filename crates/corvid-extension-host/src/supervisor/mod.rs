@@ -7,9 +7,7 @@ use corvid_sandbox::{SandboxProfile, SandboxStatus, SandboxedChild, spawn_sandbo
 
 use crate::discovery::DiscoveredPlugin;
 use crate::host::ExtensionRegistry;
-use crate::manifest::{
-    PluginKind, PluginScope, PluginTrust, SandboxProfile as ManifestSandboxProfile,
-};
+use crate::manifest::{PluginKind, PluginScope, SandboxProfile as ManifestSandboxProfile};
 use crate::server::ExtensionServerHandle;
 
 pub mod fingerprint;
@@ -193,15 +191,12 @@ impl PluginSupervisor {
             ManifestSandboxProfile::UiSurface => SandboxProfile::UiSurface,
         };
         if self.scope_filter == Some(PluginScope::Remote)
-            && plugin.manifest.trust == PluginTrust::User
             && matches!(
                 profile,
                 SandboxProfile::UiSurface | SandboxProfile::OffscreenPane
             )
         {
-            bail!(
-                "refusing to spawn untrusted UI/pane plugin '{plugin_id}' in remote daemon scope"
-            );
+            bail!("refusing to spawn UI/pane plugin '{plugin_id}' in remote daemon scope");
         }
 
         // Isolate per-plugin writable data as a sibling of `extension_runtime_dir`

@@ -41,6 +41,8 @@ Plugin capabilities are classified along two orthogonal axes: **Target Scope** (
 
 ### Axis B — Capability Boundary (Resource Tier)
 
+`PluginTrust` (`Bundled` vs `User`, derived from the scan directory) governs packaging lifecycle and OS sandbox fallback policy rather than gating plugin capabilities such as `companion_panes`, keeping bundled, remote-synced, and future optionally-downloaded plugins on one unified capability model.
+
 1. **Control-plane (Daemon metadata & safe actions)** — Implemented for `PluginTrust::Bundled` and `PluginTrust::User`. Exposes host records, terminal metadata, exact focus, pane launch, and session restore through `HubServer` and `ExtensionServer`.
 2. **Workspace-sandboxed** — Implemented for `PluginTrust::Bundled` and `PluginTrust::User` (high-trust authorization at install/enable time). Mediated by `ExtensionHostMediator` (`DesktopMediator` / `DaemonMediator`), strictly confined to the target workspace root (`workspace_read_file`, `workspace_list_dir`, `workspace_git_query`). Path traversal or access outside the workspace root is rejected.
 

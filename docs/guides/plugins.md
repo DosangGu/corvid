@@ -29,7 +29,6 @@ Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.j
   "name": "Needs Input Badge",
   "version": "0.1.0",
   "publisher": "community",
-  "trust": "user",
   "kind": ["background-service"],
   "min_corvid_version": "0.14.0",
   "entrypoint": {
@@ -41,7 +40,10 @@ Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.j
 }
 ```
 
-- `kind` supports `"background-service"` (started automatically with Desktop) and `"ui-surface"` (started lazily on settings/command activation).
+- `kind` supports `"background-service"` (started automatically with Desktop), `"pane"`, and `"ui-surface"` (started lazily on settings/command activation).
+- Optional `"trust"` is derived from the installation directory (`bundled` vs `user` plugins directory) and can be omitted from `plugin.json`.
+- Structural permissions (`service.provide`, `service.consume`, `ui.settings`, `ui.commands` for static `contributions.commands`, `ui.surface`, and `ui.pane`) are automatically implied from `provides`, `requires`, `kind`, and `contributions`.
+- `contributions.companion_panes` works identically for bundled and user/remote-installed plugins.
 - Optional `"scope"` supports `["local"]`, `["remote"]`, or `["local", "remote"]` to indicate whether the plugin is intended for local Desktop hosts, remote SSH/WSL daemon hosts, or both.
 - Bundled plugins shipped with Corvid cannot be shadowed by user plugins with the same `id`.
 - High-trust permissions such as `read.workspace_files`, `read.workspace_git`, and `net.http` are authorized when the user installs or enables the plugin.

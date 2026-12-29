@@ -330,13 +330,12 @@ fn plugin_allows_companion_pane(
         .iter()
         .find(|p| p.manifest.id == caller_plugin_id)
         .is_some_and(|plugin| {
-            plugin.manifest.trust == crate::manifest::PluginTrust::Bundled
-                && plugin
-                    .manifest
-                    .contributions
-                    .companion_panes
-                    .iter()
-                    .any(|c| c.plugin_id == target_plugin_id && c.view_kind == view_kind)
+            plugin
+                .manifest
+                .contributions
+                .companion_panes
+                .iter()
+                .any(|c| c.plugin_id == target_plugin_id && c.view_kind == view_kind)
         })
 }
 
@@ -668,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn companion_pane_authorization_requires_bundled_trust_and_declared_target() {
+    fn companion_pane_authorization_requires_declared_target_regardless_of_trust() {
         let dir = tempfile::tempdir().unwrap();
         let bundled_guide = load_test_plugin(
             &dir.path().join("guide"),
@@ -679,12 +678,32 @@ mod tests {
                 "name": "Code Guide",
                 "version": "0.1.0",
                 "publisher": "corvid",
-                "trust": "bundled",
                 "kind": ["background-service"],
                 "scope": ["local", "remote"],
                 "min_corvid_version": "0.23.0",
                 "entrypoint": { "unix": "corvid-code-guide" },
-                "permissions": ["service.provide", "ui.pane"],
+                "permissions": ["service.provide"],
+                "contributions": {
+                    "companion_panes": [
+                        { "plugin_id": "corvid.code-reader", "view_kind": "code_reader" }
+                    ]
+                }
+            }"#,
+        );
+        let user_guide = load_test_plugin(
+            &dir.path().join("user-guide"),
+            PluginTrust::User,
+            r#"{
+                "schema_version": 1,
+                "id": "community.code-guide",
+                "name": "Community Guide",
+                "version": "0.1.0",
+                "publisher": "community",
+                "kind": ["background-service"],
+                "scope": ["local", "remote"],
+                "min_corvid_version": "0.23.0",
+                "entrypoint": { "unix": "community-code-guide" },
+                "permissions": [],
                 "contributions": {
                     "companion_panes": [
                         { "plugin_id": "corvid.code-reader", "view_kind": "code_reader" }
@@ -701,12 +720,11 @@ mod tests {
                 "name": "Helper",
                 "version": "0.1.0",
                 "publisher": "community",
-                "trust": "user",
                 "kind": ["pane"],
                 "scope": ["local"],
                 "min_corvid_version": "0.23.0",
                 "entrypoint": { "unix": "helper" },
-                "permissions": ["ui.pane"],
+                "permissions": [],
                 "contributions": {
                     "panes": [
                         { "view_kind": "helper_view", "title": "Helper" }
@@ -714,11 +732,18 @@ mod tests {
                 }
             }"#,
         );
-        let registry = ExtensionRegistry::from_discovered(vec![bundled_guide, user_plugin]);
+        let registry =
+            ExtensionRegistry::from_discovered(vec![bundled_guide, user_guide, user_plugin]);
 
         assert!(plugin_allows_companion_pane(
             &registry,
             "corvid.code-guide",
+            "corvid.code-reader",
+            "code_reader",
+        ));
+        assert!(plugin_allows_companion_pane(
+            &registry,
+            "community.code-guide",
             "corvid.code-reader",
             "code_reader",
         ));
@@ -734,33 +759,5 @@ mod tests {
             "corvid.code-reader",
             "code_reader",
         ));
-
-        // User manifests declaring companion_panes are rejected at load time.
-        let user_with_companion = dir.path().join("user-companion");
-        std::fs::create_dir_all(&user_with_companion).unwrap();
-        let bad_manifest = user_with_companion.join("plugin.json");
-        std::fs::write(
-            &bad_manifest,
-            r#"{
-                "schema_version": 1,
-                "id": "community.bad",
-                "name": "Bad",
-                "version": "0.1.0",
-                "publisher": "community",
-                "trust": "user",
-                "kind": ["background-service"],
-                "scope": ["local"],
-                "min_corvid_version": "0.23.0",
-                "entrypoint": { "unix": "bad" },
-                "permissions": ["ui.pane"],
-                "contributions": {
-                    "companion_panes": [
-                        { "plugin_id": "corvid.code-reader", "view_kind": "code_reader" }
-                    ]
-                }
-            }"#,
-        )
-        .unwrap();
-        assert!(PluginManifest::load_from_file(&bad_manifest, PluginTrust::User).is_err());
     }
 }
