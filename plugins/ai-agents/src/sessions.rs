@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use corvid_plugin_sdk::{
     ExecutionContextEntrySummary, ProgramResumeSummary, ReportedDirectorySummary, TerminalInfo,
-    UserVarSummary, clean_title,
+    UserVarSummary,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -15,6 +15,28 @@ const SAVED_SESSIONS_SCHEMA_VERSION: u32 = 1;
 const MAX_SAVED_SESSIONS: usize = 256;
 const MAX_CWD_BYTES: usize = 4096;
 const MAX_TITLE_BYTES: usize = 256;
+const MAX_CLEAN_TITLE_BYTES: usize = 1024;
+
+fn clean_title(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars().filter(|ch| {
+        !ch.is_control()
+            && !matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    }) {
+        if out.len() + ch.len_utf8() > MAX_CLEAN_TITLE_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSessionRecord {

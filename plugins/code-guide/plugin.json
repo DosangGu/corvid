@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "corvid.code-guide",
   "name": "Code Guide",
-  "version": "0.24.5",
+  "version": "0.1.0",
   "publisher": "corvid",
   "kind": ["background-service"],
   "scope": ["local", "remote"],
