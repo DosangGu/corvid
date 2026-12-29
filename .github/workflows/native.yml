@@ -224,7 +224,7 @@ jobs:
           if-no-files-found: ignore
       - name: Runtime manifest
         if: inputs.package
-        run: python deploy/package.py runtime --target ${{ matrix.runtime }} --binary target/${{ matrix.runtime }}/release/corvid --daemon target/${{ matrix.runtime }}/release/corvidd --ai-agents target/${{ matrix.runtime }}/release/corvid-ai-agents --code-guide target/${{ matrix.runtime }}/release/corvid-code-guide --guide-cli target/${{ matrix.runtime }}/release/corvid-guide --output target/runtime
+        run: python deploy/package.py runtime --target ${{ matrix.runtime }} --binary target/${{ matrix.runtime }}/release/corvid --daemon target/${{ matrix.runtime }}/release/corvidd --ai-agents target/${{ matrix.runtime }}/release/corvid-ai-agents --code-guide target/${{ matrix.runtime }}/release/corvid-code-guide --output target/runtime
       - name: Stage standalone daemon release asset
         if: inputs.package
         run: python deploy/package.py daemon-asset --target ${{ matrix.runtime }} --binary target/${{ matrix.runtime }}/release/corvidd --output target/dist
@@ -239,7 +239,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p target/desktop-binaries
-          cp target/${{ matrix.desktop }}/release/{corvid-desktop,corvid-agent-deck,corvid-ai-agents,corvid-code-guide,corvid-guide,corvid-code-reader} target/desktop-binaries/
+          cp target/${{ matrix.desktop }}/release/{corvid-desktop,corvid-agent-deck,corvid-ai-agents,corvid-code-guide,corvid-code-reader} target/desktop-binaries/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.package
         with:
@@ -323,7 +323,7 @@ jobs:
           cargo clippy --locked --release --target ${{ matrix.target }} -p corvid-agent-deck-ui --features platform-tests --all-targets -- -D warnings
       - name: Runtime manifest
         if: inputs.package
-        run: python deploy/package.py runtime --target ${{ matrix.target }} --binary target/${{ matrix.target }}/release/corvid.exe --daemon target/${{ matrix.target }}/release/corvidd.exe --ai-agents target/${{ matrix.target }}/release/corvid-ai-agents.exe --code-guide target/${{ matrix.target }}/release/corvid-code-guide.exe --guide-cli target/${{ matrix.target }}/release/corvid-guide.exe --output target/runtime
+        run: python deploy/package.py runtime --target ${{ matrix.target }} --binary target/${{ matrix.target }}/release/corvid.exe --daemon target/${{ matrix.target }}/release/corvidd.exe --ai-agents target/${{ matrix.target }}/release/corvid-ai-agents.exe --code-guide target/${{ matrix.target }}/release/corvid-code-guide.exe --output target/runtime
       - name: Stage standalone daemon release asset
         if: inputs.package
         run: python deploy/package.py daemon-asset --target ${{ matrix.target }} --binary target/${{ matrix.target }}/release/corvidd.exe --output target/dist
@@ -343,7 +343,6 @@ jobs:
             'corvid-agent-deck.exe',
             'corvid-ai-agents.exe',
             'corvid-code-guide.exe',
-            'corvid-guide.exe',
             'corvid-code-reader.exe',
             'corvid-launch.exe',
             'corvid-desktop-launch.exe'
@@ -497,7 +496,7 @@ jobs:
           if-no-files-found: ignore
       - name: Runtime manifest
         if: inputs.package
-        run: python deploy/package.py runtime --target ${{ matrix.target }} --binary target/${{ matrix.target }}/release/corvid --daemon target/${{ matrix.target }}/release/corvidd --ai-agents target/${{ matrix.target }}/release/corvid-ai-agents --code-guide target/${{ matrix.target }}/release/corvid-code-guide --guide-cli target/${{ matrix.target }}/release/corvid-guide --output target/runtime
+        run: python deploy/package.py runtime --target ${{ matrix.target }} --binary target/${{ matrix.target }}/release/corvid --daemon target/${{ matrix.target }}/release/corvidd --ai-agents target/${{ matrix.target }}/release/corvid-ai-agents --code-guide target/${{ matrix.target }}/release/corvid-code-guide --output target/runtime
       - name: Stage standalone daemon release asset
         if: inputs.package
         run: python deploy/package.py daemon-asset --target ${{ matrix.target }} --binary target/${{ matrix.target }}/release/corvidd --output target/dist
@@ -512,7 +511,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p target/desktop-binaries
-          cp target/${{ matrix.target }}/release/{corvid-desktop,corvid-agent-deck,corvid-ai-agents,corvid-code-guide,corvid-guide,corvid-code-reader} target/desktop-binaries/
+          cp target/${{ matrix.target }}/release/{corvid-desktop,corvid-agent-deck,corvid-ai-agents,corvid-code-guide,corvid-code-reader} target/desktop-binaries/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.package
         with:

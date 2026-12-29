@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use corvid_core::layout::clean_title;
 use corvid_plugin_sdk::{
     ExecutionContextEntrySummary, ProgramResumeSummary, ReportedDirectorySummary, TerminalInfo,
-    UserVarSummary,
+    UserVarSummary, clean_title,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

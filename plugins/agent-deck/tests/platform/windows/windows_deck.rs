@@ -18,9 +18,10 @@ use corvid_extension_host::{
     ExtensionHostEvent, ExtensionRegistry, ExtensionServer, ExtensionServerHandle, discover_in_dirs,
 };
 use corvid_plugin_sdk::{HostClient, HostConnection, HostEvent, HostInfo};
-use corvid_protocol::COMMAND_TIMEOUT;
 use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 use uuid::Uuid;
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateCompatibleDC, CreateDIBSection,

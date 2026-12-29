@@ -45,15 +45,11 @@ class PackageTests(unittest.TestCase):
             code_guide.write_bytes(f"code-guide:{target}".encode())
             package.record_runtime(code_guide, directory / "code-guide-manifest.json",
                                    target, self.version, self.revision)
-            guide_cli = binary.with_name(binary.name.replace("corvid", "corvid-guide"))
-            guide_cli.write_bytes(f"guide-cli:{target}".encode())
-            package.record_runtime(guide_cli, directory / "guide-cli-manifest.json",
-                                   target, self.version, self.revision)
             self.runtimes[target] = directory
         self.build = self.root / "build"
         self.build.mkdir()
         for name in ("corvid-desktop", "corvid-agent-deck", "corvid-ai-agents",
-                     "corvid-code-guide", "corvid-guide", "corvid-code-reader",
+                     "corvid-code-guide", "corvid-code-reader",
                      "corvid-launch", "corvid-desktop-launch"):
             for suffix in ("", ".exe"):
                 (self.build / (name + suffix)).write_bytes(b"synthetic executable")
@@ -106,7 +102,6 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(contents["plugins/agent-deck/LICENSE"],
                                  (package.ROOT / "plugins/agent-deck/LICENSE").read_bytes())
                 suffix = ".exe" if target in package.WINDOWS_TARGETS else ""
-                self.assertEqual(contents[f"corvid-guide{suffix}"], b"synthetic executable")
                 self.assertEqual(contents[f"plugins/code-guide/corvid-code-guide{suffix}"], b"synthetic executable")
                 self.assertEqual(contents["plugins/code-guide/plugin.json"],
                                  (package.ROOT / "plugins/code-guide/plugin.json").read_bytes())
@@ -143,7 +138,6 @@ class PackageTests(unittest.TestCase):
                         cg_members = {m.name: cg_tar.extractfile(m).read() for m in cg_tar.getmembers()}
                     cg_suffix = ".exe" if remote in package.WINDOWS_TARGETS else ""
                     self.assertEqual(cg_members[f"corvid-code-guide{cg_suffix}"], f"code-guide:{remote}".encode())
-                    self.assertEqual(cg_members[f"corvid-guide{cg_suffix}"], f"guide-cli:{remote}".encode())
                     self.assertEqual(cg_members["plugin.json"],
                                      (package.ROOT / "plugins/code-guide/plugin.json").read_bytes())
                     self.assertEqual(cg_members["LICENSE"],
@@ -166,8 +160,6 @@ class PackageTests(unittest.TestCase):
                                  (package.ROOT / "plugins/ai-agents/plugin.json").read_bytes())
                 self.assertEqual(contents["plugins/ai-agents/LICENSE"],
                                  (package.ROOT / "plugins/ai-agents/LICENSE").read_bytes())
-                suffix = ".exe" if target in package.WINDOWS_TARGETS else ""
-                self.assertEqual(contents[f"corvid-guide{suffix}"], f"guide-cli:{target}".encode())
                 self.assertEqual(contents["plugins/code-guide/plugin.json"],
                                  (package.ROOT / "plugins/code-guide/plugin.json").read_bytes())
                 self.assertEqual(contents["plugins/code-guide/LICENSE"],

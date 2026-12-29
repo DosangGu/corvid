@@ -112,14 +112,6 @@ def runtime(args):
         copy(code_guide, output, True)
         record_runtime(output, args.output / "code-guide-manifest.json", args.target, version, revision)
 
-    if args.guide_cli is not None:
-        guide_cli = args.guide_cli.resolve()
-        validate_runtime_binary(guide_cli, args.target, version, "corvid-guide")
-        name = "corvid-guide.exe" if args.target in WINDOWS_TARGETS else "corvid-guide"
-        output = args.output / name
-        copy(guide_cli, output, True)
-        record_runtime(output, args.output / "guide-cli-manifest.json", args.target, version, revision)
-
 
 def build_plugin_archive(plugin_dir, binary, target, destination, extra_binaries=None):
     manifest_path = plugin_dir / "plugin.json"
@@ -224,11 +216,6 @@ def package(args):
                 copy(ROOT / "plugins/code-guide/plugin.json", stage / "plugins" / "code-guide" / "plugin.json")
                 copy(ROOT / "LICENSE-GPL-3.0", stage / "LICENSE-GPL-3.0")
                 copy(ROOT / "plugins/code-guide/LICENSE", stage / "plugins" / "code-guide" / "LICENSE")
-            guide_cli_manifest = args.runtime / "guide-cli-manifest.json"
-            if guide_cli_manifest.exists():
-                gc_binary = verify_runtime_file(args.runtime / f"corvid-guide{suffix}", guide_cli_manifest,
-                                                native_target, version, revision)
-                copy(gc_binary, stage / f"corvid-guide{suffix}", True)
         if args.product == "desktop":
             copy(ROOT / "LICENSE-GPL-3.0", stage / "LICENSE-GPL-3.0")
             copy(ROOT / "assets/fonts/STIX-OFL.txt", stage / "STIX-OFL.txt")
@@ -249,14 +236,6 @@ def package(args):
             copy(args.build / f"corvid-code-reader{suffix}", stage / "plugins" / "code-reader" / f"corvid-code-reader{suffix}", True)
             copy(ROOT / "plugins/code-reader/plugin.json", stage / "plugins" / "code-reader" / "plugin.json")
             copy(ROOT / "plugins/code-reader/LICENSE", stage / "plugins" / "code-reader" / "LICENSE")
-            guide_cli_build = args.build / f"corvid-guide{suffix}"
-            if guide_cli_build.exists():
-                copy(guide_cli_build, stage / f"corvid-guide{suffix}", True)
-            elif (args.runtime / "guide-cli-manifest.json").exists():
-                gc_binary = verify_runtime_file(args.runtime / f"corvid-guide{suffix}",
-                                                args.runtime / "guide-cli-manifest.json",
-                                                native_target, version, revision)
-                copy(gc_binary, stage / f"corvid-guide{suffix}", True)
             if windows:
                 copy(args.build / "corvid-desktop-launch.exe", stage / "corvid-desktop-launch.exe", True)
             for target, directory in [
@@ -294,17 +273,11 @@ def package(args):
                 if cg_manifest.exists():
                     cg_binary = verify_runtime_file(directory / f"corvid-code-guide{suffix_for_target}", cg_manifest,
                                                     target, version, revision)
-                    extra_bins = []
-                    gc_manifest = directory / "guide-cli-manifest.json"
-                    if gc_manifest.exists():
-                        gc_binary = verify_runtime_file(directory / f"corvid-guide{suffix_for_target}", gc_manifest,
-                                                        target, version, revision)
-                        extra_bins.append((f"corvid-guide{suffix_for_target}", gc_binary))
                     plugin_dir = ROOT / "plugins/code-guide"
                     plugin_id = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))["id"]
                     archive_name = f"{plugin_id}.tar.gz"
                     archive_path = remote / "plugins" / archive_name
-                    build_plugin_archive(plugin_dir, cg_binary, target, archive_path, extra_binaries=extra_bins)
+                    build_plugin_archive(plugin_dir, cg_binary, target, archive_path)
                     remote_plugins.append({
                         "id": plugin_id,
                         "archive": archive_name,
@@ -396,7 +369,6 @@ def main():
     command.add_argument("--daemon", type=Path, required=True)
     command.add_argument("--ai-agents", type=Path)
     command.add_argument("--code-guide", type=Path)
-    command.add_argument("--guide-cli", type=Path)
     command.set_defaults(run=runtime)
     command = sub.add_parser("daemon-asset")
     command.add_argument("--target", choices=RUNTIME_TARGETS, required=True)

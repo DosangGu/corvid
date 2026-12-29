@@ -62,7 +62,7 @@ mod tests {
 
     #[test]
     fn run_display_name_follows_precedence_and_ignores_blank_overrides() {
-        use corvid_protocol::wire::ProgramStatus;
+        use corvid_plugin_sdk::{ProgramPhase, ProgramStatusSummary, ProgramWaitKind};
 
         let mut run = DeckRun::default();
         assert_eq!(run_display_name(&run, None), "Agent");
@@ -71,9 +71,15 @@ mod tests {
         run.session_title = Some("  build  ".into());
         assert_eq!(run_display_name(&run, None), "build");
 
-        run.program_status = Some(ProgramStatus {
+        run.program_status = Some(ProgramStatusSummary {
+            phase: ProgramPhase::Unspecified,
+            wait_kind: ProgramWaitKind::Unspecified,
+            progress: None,
             app: "cargo".into(),
-            ..Default::default()
+            title: String::new(),
+            message: String::new(),
+            osc_7501: false,
+            session_id: None,
         });
         assert_eq!(run_display_name(&run, None), "cargo");
 

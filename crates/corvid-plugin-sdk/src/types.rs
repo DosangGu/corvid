@@ -216,3 +216,52 @@ pub enum HostEvent {
     HubEvents(Vec<HubEvent>),
     Pane(crate::pane::PaneHostEvent),
 }
+
+const MAX_TITLE_BYTES: usize = 1024;
+
+fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Strips control and bidirectional format characters for safe terminal/UI display.
+///
+/// When `max_bytes` is `Some`, truncates at UTF-8 character boundaries without exceeding the limit.
+pub fn sanitize_display_text(text: &str, max_bytes: Option<usize>) -> String {
+    let mut result = String::new();
+    for ch in text
+        .chars()
+        .filter(|ch| !ch.is_control() && !is_bidi_format_char(*ch))
+    {
+        if let Some(limit) = max_bytes
+            && result.len() + ch.len_utf8() > limit
+        {
+            break;
+        }
+        result.push(ch);
+    }
+    result
+}
+
+/// Sanitizes a title string for display, capping its UTF-8 length at 1024 bytes.
+pub fn clean_title(text: &str) -> String {
+    sanitize_display_text(text, Some(MAX_TITLE_BYTES))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_display_text_strips_controls_bidi_and_truncates_utf8_safely() {
+        assert_eq!(
+            sanitize_display_text("hello\x1b[31m\n\u{202E}world\u{2066}!", None),
+            "hello[31mworld!"
+        );
+        // '가' is 3 bytes in UTF-8; limit 5 must keep only 1 char (3 bytes).
+        assert_eq!(sanitize_display_text("가나다", Some(5)), "가");
+        assert_eq!(clean_title(&"a".repeat(1100)).len(), 1024);
+    }
+}

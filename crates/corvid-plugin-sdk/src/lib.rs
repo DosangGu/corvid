@@ -26,7 +26,7 @@ pub use types::{
     TerminalNotificationActionSummary, TerminalNotificationObservationSummary, TerminalTarget,
     UserVarSummary, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
-    WorkspaceScmQueryRequest, WorkspaceScmQueryResponse,
+    WorkspaceScmQueryRequest, WorkspaceScmQueryResponse, clean_title, sanitize_display_text,
 };
 
 #[cfg(any(unix, test))]

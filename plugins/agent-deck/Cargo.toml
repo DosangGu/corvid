@@ -22,9 +22,7 @@ corvid-async.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 corvid-ai-agents.workspace = true
-corvid-core.workspace = true
 corvid-plugin-sdk.workspace = true
-corvid-protocol.workspace = true
 uuid.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -49,6 +47,7 @@ embed-resource.workspace = true
 [dev-dependencies]
 corvid-extension-host.workspace = true
 corvid-hub.workspace = true
+corvid-protocol.workspace = true
 tempfile.workspace = true
 resvg.workspace = true
 

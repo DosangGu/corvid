@@ -67,10 +67,6 @@ def app_bundle(stage, version):
     binaries.mkdir(parents=True)
     for name in ["corvid", "corvidd", "corvid-desktop"]:
         shutil.move(stage / name, binaries / name)
-    guide_cli = stage / "corvid-guide"
-    has_guide_cli = guide_cli.exists()
-    if has_guide_cli:
-        shutil.move(guide_cli, binaries / "corvid-guide")
     plist(app, "Corvid", "corvid-desktop", "org.corvid.desktop", version)
     copy(stage / "package.json", app / "Contents/Resources/package.json")
     shutil.move(stage / "daemon", app / "Contents/Resources/daemon")
@@ -82,8 +78,6 @@ def app_bundle(stage, version):
     copy(stage / "STIX-OFL.txt", app / "Contents/Resources/STIX-OFL.txt")
     sign(binaries / "corvid")
     sign(binaries / "corvidd")
-    if has_guide_cli:
-        sign(binaries / "corvid-guide")
     build_relaunch_helper(app)
     # Remote runtime manifests describe the exact transferred bytes. Do not re-sign them.
     plugin = stage / "plugins/agent-deck/corvid-agent-deck"

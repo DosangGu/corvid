@@ -142,11 +142,6 @@ if grep -Eq '"update_protocol":[[:space:]]*1([[:space:]]*[,}]|[[:space:]]*$)' "$
 fi
 chmod 755 "$stage/package/${payload}corvid"
 [ "$("$stage/package/${payload}corvid" --version)" = "corvid $release_version" ] || fail 'Executable version mismatch'
-has_guide_cli=false
-if [ -f "$stage/package/${payload}corvid-guide" ]; then
-    chmod 755 "$stage/package/${payload}corvid-guide"
-    has_guide_cli=true
-fi
 if [ "$product" = desktop ]; then
     chmod 755 "$stage/package/${payload}corvid-desktop"
     if [ "$platform" = Darwin ]; then
@@ -196,7 +191,6 @@ else
 fi
 commands=corvid
 if [ "$product" = desktop ]; then commands='corvid corvid-desktop'; fi
-if "$has_guide_cli"; then commands="$commands corvid-guide"; fi
 for name in $commands; do
     destination="$bin_dir/$name"
     if [ -e "$destination" ] || [ -L "$destination" ]; then
