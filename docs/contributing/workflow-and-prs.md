@@ -50,8 +50,8 @@ for multi-PR features and on-demand patch releases.
   bundled-plugin discovery (`workspace_plugins_dir` in `corvid-extension-host`)
   and `target/debug` test paths.
 - **Periodic disk reclamation**: When disk space actually needs trimming, prune
-  only stale unused artifacts (for example via `cargo-sweep`) instead of wiping
-  `target/` or deleting worktrees after every task.
+  only stale unused artifacts instead of wiping `target/` or deleting worktrees
+  after every task.
 
 ### Feature Integration Branches (`feature/<name>`)
 
