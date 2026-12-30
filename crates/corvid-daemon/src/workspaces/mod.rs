@@ -1997,7 +1997,7 @@ impl Registry {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn insert_test_terminal(&mut self, id: Uuid, location: Location) {
         self.terminals.insert(id, location);
     }

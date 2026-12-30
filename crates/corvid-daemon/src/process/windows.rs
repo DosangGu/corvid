@@ -310,8 +310,10 @@ fn query_argv(handle: RawHandle) -> Vec<String> {
     let raw_bytes =
         unsafe { std::slice::from_raw_parts(us.Buffer.cast::<u8>(), us.Length as usize) };
     let mut wide: Vec<u16> = raw_bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
         .collect();
     wide.push(0);
 
@@ -423,8 +425,10 @@ fn read_process_cwd(pid: u32, expected_created: u64) -> Option<PathBuf> {
         return None;
     }
     let wide: Vec<u16> = raw_bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
         .collect();
     let mut dir_str = OsString::from_wide(&wide).to_string_lossy().into_owned();
     if dir_str.len() > 3 && dir_str.ends_with('\\') {
