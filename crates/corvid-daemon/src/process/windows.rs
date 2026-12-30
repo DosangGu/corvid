@@ -585,6 +585,7 @@ pub(super) fn sample_process(
     Some((cwd, fg))
 }
 
+#[cfg(test)]
 pub(crate) fn birth_token(pid: u32) -> Option<u64> {
     open_live_process(pid).ok().map(|(_, created)| created)
 }

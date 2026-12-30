@@ -28,10 +28,8 @@ mod common {
     use super::windows as platform;
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) use super::unix::interactive_shell;
-    pub(crate) use platform::{
-        birth_token, inspect_program_owner, is_ancestor, is_same_live_process,
-    };
+    pub(crate) use super::unix::{birth_token, interactive_shell};
+    pub(crate) use platform::{inspect_program_owner, is_ancestor, is_same_live_process};
 
     const PROBE_SPACING: Duration = Duration::from_millis(50);
     const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
