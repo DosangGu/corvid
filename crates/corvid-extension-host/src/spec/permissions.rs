@@ -13,12 +13,16 @@ pub enum PluginPermission {
     ReadTerminals,
     #[serde(rename = "read.user_vars")]
     ReadUserVars,
+    #[serde(rename = "read.terminal_process")]
+    ReadTerminalProcess,
     #[serde(rename = "action.focus")]
     ActionFocus,
     #[serde(rename = "action.launch_pane")]
     ActionLaunchPane,
     #[serde(rename = "action.restore_session")]
     ActionRestoreSession,
+    #[serde(rename = "action.register_resume")]
+    ActionRegisterResume,
     #[serde(rename = "read.workspace_files")]
     ReadWorkspaceFiles,
     #[serde(rename = "read.workspace_git")]
@@ -80,9 +84,11 @@ impl PluginPermission {
         Self::ReadHosts,
         Self::ReadTerminals,
         Self::ReadUserVars,
+        Self::ReadTerminalProcess,
         Self::ActionFocus,
         Self::ActionLaunchPane,
         Self::ActionRestoreSession,
+        Self::ActionRegisterResume,
         Self::ReadWorkspaceFiles,
         Self::ReadWorkspaceGit,
         Self::WritePrComment,
@@ -102,9 +108,11 @@ impl PluginPermission {
             Self::ReadHosts => "read.hosts",
             Self::ReadTerminals => "read.terminals",
             Self::ReadUserVars => "read.user_vars",
+            Self::ReadTerminalProcess => "read.terminal_process",
             Self::ActionFocus => "action.focus",
             Self::ActionLaunchPane => "action.launch_pane",
             Self::ActionRestoreSession => "action.restore_session",
+            Self::ActionRegisterResume => "action.register_resume",
             Self::ReadWorkspaceFiles => "read.workspace_files",
             Self::ReadWorkspaceGit => "read.workspace_git",
             Self::WritePrComment => "write.pr_comment",
@@ -125,9 +133,11 @@ impl PluginPermission {
             "read.hosts" => Some(Self::ReadHosts),
             "read.terminals" => Some(Self::ReadTerminals),
             "read.user_vars" => Some(Self::ReadUserVars),
+            "read.terminal_process" => Some(Self::ReadTerminalProcess),
             "action.focus" => Some(Self::ActionFocus),
             "action.launch_pane" => Some(Self::ActionLaunchPane),
             "action.restore_session" => Some(Self::ActionRestoreSession),
+            "action.register_resume" => Some(Self::ActionRegisterResume),
             "read.workspace_files" => Some(Self::ReadWorkspaceFiles),
             "read.workspace_git" => Some(Self::ReadWorkspaceGit),
             "write.pr_comment" => Some(Self::WritePrComment),
@@ -147,12 +157,14 @@ impl PluginPermission {
     /// Returns the target scope axis for this permission.
     pub const fn target_scope(self) -> PermissionTargetScope {
         match self {
-            Self::ReadHosts | Self::ReadTerminals | Self::ReadUserVars => {
-                PermissionTargetScope::HostSet
-            }
-            Self::ActionFocus | Self::ActionLaunchPane | Self::ActionRestoreSession => {
-                PermissionTargetScope::Daemon
-            }
+            Self::ReadHosts
+            | Self::ReadTerminals
+            | Self::ReadUserVars
+            | Self::ReadTerminalProcess => PermissionTargetScope::HostSet,
+            Self::ActionFocus
+            | Self::ActionLaunchPane
+            | Self::ActionRestoreSession
+            | Self::ActionRegisterResume => PermissionTargetScope::Daemon,
             Self::ReadWorkspaceFiles | Self::ReadWorkspaceGit | Self::WritePrComment => {
                 PermissionTargetScope::Workspace
             }
@@ -174,11 +186,13 @@ impl PluginPermission {
             Self::ReadHosts
             | Self::ReadTerminals
             | Self::ReadUserVars
+            | Self::ReadTerminalProcess
             | Self::ReadWorkspaceFiles
             | Self::ReadWorkspaceGit => CapabilityBoundary::ReadOnly,
             Self::ActionFocus
             | Self::ActionLaunchPane
             | Self::ActionRestoreSession
+            | Self::ActionRegisterResume
             | Self::WritePrComment => CapabilityBoundary::Mutating,
             Self::NetHttp | Self::ServiceProvide | Self::ServiceConsume => {
                 CapabilityBoundary::ExternalIo

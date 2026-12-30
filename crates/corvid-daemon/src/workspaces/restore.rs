@@ -105,9 +105,7 @@ impl Workspaces {
                     let prepared = registry
                         .check_not_closing(location)
                         .and_then(|()| {
-                            prepare_pane_launch(
-                                registry.metadata.saved_program_resume(location.pane),
-                            )
+                            prepare_pane_launch(registry.metadata.effective_resume(location.pane))
                         })
                         .and_then(|(launch, cwd_required)| {
                             workspaces
@@ -268,14 +266,11 @@ impl Workspaces {
                     {
                         continue;
                     }
-                    let Some(saved_program) = registry
-                        .metadata
-                        .saved_program_resume(location.pane)
-                        .filter(SavedProgramResume::matches_current_user)
+                    let Some(_saved_program) = registry.metadata.effective_resume(location.pane)
                     else {
                         continue;
                     };
-                    let resume_info = Some(saved_program.summary());
+                    let resume_info = registry.metadata.effective_resume_summary(location.pane);
                     let guard = registry
                         .metadata
                         .auto_restore_guard(location.pane)
@@ -365,7 +360,7 @@ impl Workspaces {
                             .check_not_closing(location)
                             .and_then(|()| {
                                 prepare_pane_launch(
-                                    registry.metadata.saved_program_resume(location.pane),
+                                    registry.metadata.effective_resume(location.pane),
                                 )
                             })
                             .and_then(|(launch, cwd_required)| {
@@ -446,11 +441,8 @@ impl Registry {
         {
             return attempt.result.clone();
         }
-        let saved_program = self
-            .metadata
-            .saved_program_resume(location.pane)
-            .filter(SavedProgramResume::matches_current_user);
-        let resume_info = saved_program.as_ref().map(SavedProgramResume::summary);
+        let saved_program = self.metadata.effective_resume(location.pane);
+        let resume_info = self.metadata.effective_resume_summary(location.pane);
         if self.has_live_at(location) {
             let mut result =
                 pane_result_with_info(location, PaneRestoreStatus::Existing, resume_info);
@@ -485,7 +477,7 @@ fn prepare_pane_launch(program_resume: Option<SavedProgramResume>) -> Reply<(Lau
     let Some(resume) = program_resume.filter(SavedProgramResume::matches_current_user) else {
         return Err(ProtocolFault::new(
             "InvalidResumeRecord",
-            "no saved OSC 7577 resume command is available for this pane",
+            "no saved resume command is available for this pane",
         ));
     };
     prepare_program_resume_launch(&resume)
@@ -502,7 +494,7 @@ fn prepare_program_resume_launch(resume: &SavedProgramResume) -> Reply<(Launch, 
     {
         return Err(ProtocolFault::new(
             "InvalidResumeRecord",
-            "saved OSC 7577 resume command is invalid; open a shell to continue",
+            "saved resume command is invalid; open a shell to continue",
         ));
     }
     let cwd = match resume.cwd.as_deref() {
@@ -1504,6 +1496,239 @@ mod tests {
 
         workspaces.shutdown().await?;
         drop(store_task);
+        Ok(())
+    }
+
+    #[compio::test]
+    async fn plugin_resume_overrides_osc_7577_and_clear_restores_fallback() -> anyhow::Result<()> {
+        let layout = Layout::empty_terminal();
+        let pane = layout.primary().unwrap();
+        let abs_dir = if cfg!(windows) { r"C:\tmp" } else { "/tmp" };
+        let metadata = MetadataUpdates::in_memory(layout);
+        let workspaces = Workspaces::new(metadata.clone());
+        let term_id = Uuid::new_v4();
+        workspaces
+            .transaction(move |registry, _| {
+                registry.terminals.insert(term_id, pane);
+            })
+            .await;
+
+        // 1. Report an OSC 7577 record.
+        let mut obs = super::super::RegistryObservation::default();
+        obs.program_resume_events
+            .push(corvid_vt::ProgramResumeEvent::Reported(
+                corvid_vt::ProgramResumeRecord {
+                    pid: std::process::id(),
+                    reported_unix_secs: 1_795_543_200,
+                    argv: vec!["codex".into(), "resume".into(), "thr_osc".into()],
+                    cwd: Some(abs_dir.into()),
+                },
+            ));
+        workspaces
+            .transaction(move |registry, _| {
+                registry.record_terminal_observation(term_id, obs);
+            })
+            .await;
+        let summary = metadata.effective_resume_summary(pane.pane).unwrap();
+        assert_eq!(summary.program, "codex");
+        assert!(summary.osc_7577);
+        assert!(summary.source_plugin_id.is_none());
+
+        // 2. Plugin registration takes precedence over OSC 7577.
+        workspaces
+            .register_plugin_resume(crate::workspaces::RegisterPluginResumeSpec {
+                plugin_id: "corvid.ai-agents".into(),
+                pane_id: pane.pane,
+                argv: vec!["claude".into(), "--resume".into(), "ses_plugin".into()],
+                cwd: Some(abs_dir.into()),
+                cwd_required: true,
+                owner_pid: None,
+            })
+            .await
+            .unwrap();
+        let summary = metadata.effective_resume_summary(pane.pane).unwrap();
+        assert_eq!(summary.program, "claude");
+        assert!(!summary.osc_7577);
+        assert_eq!(
+            summary.source_plugin_id.as_deref(),
+            Some("corvid.ai-agents")
+        );
+        assert_eq!(
+            metadata.effective_resume(pane.pane).unwrap().argv,
+            vec!["claude", "--resume", "ses_plugin"]
+        );
+
+        // 3. Cross-plugin clear is ignored.
+        workspaces
+            .clear_plugin_resume(crate::workspaces::ClearPluginResumeSpec {
+                plugin_id: "other.plugin".into(),
+                pane_id: pane.pane,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            metadata
+                .effective_resume_summary(pane.pane)
+                .unwrap()
+                .program,
+            "claude"
+        );
+
+        // 4. Owner clear restores fallback to surviving OSC 7577.
+        workspaces
+            .clear_plugin_resume(crate::workspaces::ClearPluginResumeSpec {
+                plugin_id: "corvid.ai-agents".into(),
+                pane_id: pane.pane,
+            })
+            .await
+            .unwrap();
+        let summary = metadata.effective_resume_summary(pane.pane).unwrap();
+        assert_eq!(summary.program, "codex");
+        assert!(summary.osc_7577);
+        assert!(summary.source_plugin_id.is_none());
+
+        // 5. Re-register plugin resume, then OSC 7577 clear=1 clears both.
+        workspaces
+            .register_plugin_resume(crate::workspaces::RegisterPluginResumeSpec {
+                plugin_id: "corvid.ai-agents".into(),
+                pane_id: pane.pane,
+                argv: vec!["agy".into(), "--resume".into(), "conv_1".into()],
+                cwd: Some(abs_dir.into()),
+                cwd_required: true,
+                owner_pid: None,
+            })
+            .await
+            .unwrap();
+        let mut clear_obs = super::super::RegistryObservation::default();
+        clear_obs
+            .program_resume_events
+            .push(corvid_vt::ProgramResumeEvent::Cleared {
+                pid: std::process::id(),
+                reported_unix_secs: 1_795_543_201,
+            });
+        workspaces
+            .transaction(move |registry, _| {
+                registry.record_terminal_observation(term_id, clear_obs);
+            })
+            .await;
+        assert!(metadata.effective_resume_summary(pane.pane).is_none());
+
+        // 6. Shell wrapper argv0 is rejected.
+        let err = workspaces
+            .register_plugin_resume(crate::workspaces::RegisterPluginResumeSpec {
+                plugin_id: "corvid.ai-agents".into(),
+                pane_id: pane.pane,
+                argv: vec!["/bin/bash".into(), "-c".into(), "claude".into()],
+                cwd: Some(abs_dir.into()),
+                cwd_required: false,
+                owner_pid: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "InvalidArgument");
+
+        // 7. Re-register without owner_pid, then clean PTY exit clears plugin resume.
+        workspaces
+            .register_plugin_resume(crate::workspaces::RegisterPluginResumeSpec {
+                plugin_id: "corvid.ai-agents".into(),
+                pane_id: pane.pane,
+                argv: vec!["agy".into(), "--resume".into(), "conv_2".into()],
+                cwd: Some(abs_dir.into()),
+                cwd_required: false,
+                owner_pid: None,
+            })
+            .await
+            .unwrap();
+        workspaces
+            .transaction(move |registry, _| {
+                registry.terminal_closed_with_exit(term_id, None, true, true, None);
+            })
+            .await;
+        assert!(metadata.effective_resume_summary(pane.pane).is_none());
+
+        workspaces.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[compio::test]
+    async fn plugin_resume_persists_across_restart_and_auto_restores() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = dir.path().join("st");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work)?;
+
+        let program = dir.path().join("plugin-restored-agent");
+        std::fs::write(&program, "#!/bin/sh\nsleep 2\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+        }
+
+        let layout = Layout::empty_terminal();
+        let pane = layout.primary().unwrap();
+        let directory = StateDirectory::create_all(&st)?;
+        let state_lock = directory.lock_storage()?;
+        let (mut view, metadata, store_task) = metadata::start(directory, state_lock)?;
+        metadata.update(Arc::new(layout));
+
+        let workspaces = Workspaces::new(metadata.clone());
+        let term_id = Uuid::new_v4();
+        workspaces
+            .transaction(move |registry, _| {
+                registry.terminals.insert(term_id, pane);
+            })
+            .await;
+        workspaces
+            .register_plugin_resume(crate::workspaces::RegisterPluginResumeSpec {
+                plugin_id: "corvid.ai-agents".into(),
+                pane_id: pane.pane,
+                argv: vec![program.to_string_lossy().into_owned()],
+                cwd: Some(work.to_string_lossy().into_owned()),
+                cwd_required: true,
+                owner_pid: None,
+            })
+            .await
+            .unwrap();
+        assert!(view.wait_saved().await);
+        workspaces.shutdown().await?;
+        drop(workspaces);
+        drop(view);
+        drop(metadata);
+        let _ = store_task.finish().await;
+
+        // Boot 2: auto_restore_on_startup launches the plugin-registered command.
+        let directory2 = StateDirectory::create_all(&st)?;
+        let state_lock2 = directory2.lock_storage()?;
+        let (view2, metadata2, store_task2) = metadata::start(directory2, state_lock2)?;
+        let workspaces2 = Workspaces::new(metadata2.clone());
+        workspaces2
+            .auto_restore_on_startup(AutoRestorePolicy::Osc7577, view2)
+            .await;
+        let inspected = workspaces2
+            .restore_workspace(
+                &RestoreWorkspace {
+                    workspace_id: pane.workspace.to_string(),
+                    pane_id: None,
+                    mode: SessionRestoreMode::Inspect as i32,
+                },
+                "inspect-plugin-auto-restore",
+            )
+            .await?;
+        assert_eq!(inspected.panes[0].status(), PaneRestoreStatus::Resumed);
+        assert_eq!(
+            inspected.panes[0]
+                .resume_info
+                .as_ref()
+                .and_then(|r| r.source_plugin_id.as_deref()),
+            Some("corvid.ai-agents")
+        );
+
+        workspaces2.shutdown().await?;
+        drop(workspaces2);
+        drop(metadata2);
+        let _ = store_task2.finish().await;
         Ok(())
     }
 }

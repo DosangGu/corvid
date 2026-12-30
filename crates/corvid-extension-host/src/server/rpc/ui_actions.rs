@@ -1,9 +1,10 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
-    DismissPluginNotification, FocusDesktopTarget, LaunchPluginPane,
-    PluginLaunchTarget as WirePluginLaunchTarget, Pong, RegisterPluginCommands,
+    ClearPaneResume, DismissPluginNotification, FocusDesktopTarget, LaunchPluginPane,
+    PluginLaunchTarget as WirePluginLaunchTarget, Pong, RegisterPaneResume, RegisterPluginCommands,
     RequestSessionRestore, SendPluginNotification, SessionRestoreMode,
 };
 use corvid_protocol::{valid_launch_plugin_pane, valid_register_plugin_commands};
@@ -263,6 +264,86 @@ pub(super) fn request_session_restore(
         None
     });
     err.or(Some(Body::Pong(Pong {})))
+}
+
+pub(super) fn register_pane_resume(ctx: &RpcContext<'_>, req: RegisterPaneResume) -> Option<Body> {
+    if let Err(body) = ctx.require_permission(
+        PluginPermission::ActionRegisterResume,
+        "session was not granted action.register_resume permission",
+    ) {
+        return Some(*body);
+    }
+    let host_uuid = match parse_optional_uuid(req.host_id.as_deref(), "host_id") {
+        Ok(id) => id,
+        Err(body) => return Some(*body),
+    };
+    let epoch_ok = Uuid::parse_str(&req.epoch).is_ok();
+    let pane_ok = Uuid::parse_str(&req.pane_id).is_ok();
+    if req.plugin_id != ctx.plugin_id || !epoch_ok || !pane_ok || req.argv.is_empty() {
+        return Some(fault_body(
+            "InvalidArgument",
+            "invalid RegisterPaneResume payload",
+        ));
+    }
+    let pid = ctx.plugin_id.to_owned();
+    let mediator = match ctx.handle.with_state(move |inner| {
+        inner.registry.authorize_target(
+            &pid,
+            PluginPermission::ActionRegisterResume,
+            host_uuid,
+            None,
+        )?;
+        Ok::<_, corvid_protocol::ProtocolFault>(Arc::clone(&inner.mediator))
+    }) {
+        Ok(mediator) => mediator,
+        Err(fault) => return Some(Body::Error(fault.into_wire())),
+    };
+    let caller = ctx.plugin_id.to_owned();
+    ctx.spawn_bg("corvid-ext-register-resume", move || {
+        mediator
+            .register_pane_resume(&caller, req)
+            .map(|()| Body::Pong(Pong {}))
+    })
+}
+
+pub(super) fn clear_pane_resume(ctx: &RpcContext<'_>, req: ClearPaneResume) -> Option<Body> {
+    if let Err(body) = ctx.require_permission(
+        PluginPermission::ActionRegisterResume,
+        "session was not granted action.register_resume permission",
+    ) {
+        return Some(*body);
+    }
+    let host_uuid = match parse_optional_uuid(req.host_id.as_deref(), "host_id") {
+        Ok(id) => id,
+        Err(body) => return Some(*body),
+    };
+    let epoch_ok = Uuid::parse_str(&req.epoch).is_ok();
+    let pane_ok = Uuid::parse_str(&req.pane_id).is_ok();
+    if req.plugin_id != ctx.plugin_id || !epoch_ok || !pane_ok {
+        return Some(fault_body(
+            "InvalidArgument",
+            "invalid ClearPaneResume payload",
+        ));
+    }
+    let pid = ctx.plugin_id.to_owned();
+    let mediator = match ctx.handle.with_state(move |inner| {
+        inner.registry.authorize_target(
+            &pid,
+            PluginPermission::ActionRegisterResume,
+            host_uuid,
+            None,
+        )?;
+        Ok::<_, corvid_protocol::ProtocolFault>(Arc::clone(&inner.mediator))
+    }) {
+        Ok(mediator) => mediator,
+        Err(fault) => return Some(Body::Error(fault.into_wire())),
+    };
+    let caller = ctx.plugin_id.to_owned();
+    ctx.spawn_bg("corvid-ext-clear-resume", move || {
+        mediator
+            .clear_pane_resume(&caller, req)
+            .map(|()| Body::Pong(Pong {}))
+    })
 }
 
 fn valid_notification_token(value: &str) -> bool {

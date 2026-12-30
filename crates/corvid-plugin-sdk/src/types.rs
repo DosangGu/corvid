@@ -8,7 +8,7 @@ pub use corvid_hub::dto::{
     ExecutionContextEntrySummary, HostConnection, HostInfo, HubEvent, HubTopic, ProgramPhase,
     ProgramResumeSummary, ProgramStatusSummary, ProgramWaitKind, ReportedDirectorySummary,
     TerminalInfo, TerminalKey, TerminalNotificationActionSummary,
-    TerminalNotificationObservationSummary, TerminalTarget, UserVarSummary,
+    TerminalNotificationObservationSummary, TerminalProcessInfo, TerminalTarget, UserVarSummary,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +83,29 @@ pub struct RestoreSessionRequest {
     pub mode: RestoreSessionMode,
     #[serde(default)]
     pub host_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterPaneResumeRequest {
+    #[serde(default)]
+    pub host_id: Option<Uuid>,
+    pub epoch: Uuid,
+    pub pane_id: Uuid,
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub cwd_required: bool,
+    #[serde(default)]
+    pub owner_pid: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearPaneResumeRequest {
+    #[serde(default)]
+    pub host_id: Option<Uuid>,
+    pub epoch: Uuid,
+    pub pane_id: Uuid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

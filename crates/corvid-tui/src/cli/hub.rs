@@ -122,7 +122,14 @@ async fn run_async(options: Options) -> Result<u32> {
                         || "-".to_owned(),
                         |info| {
                             let prog = corvid_core::layout::clean_title(&info.program);
-                            if info.osc_7577 {
+                            if let Some(plugin) = info
+                                .source_plugin_id
+                                .as_deref()
+                                .map(corvid_core::layout::clean_title)
+                                .filter(|s| !s.is_empty())
+                            {
+                                format!("{prog}({plugin})")
+                            } else if info.osc_7577 {
                                 format!("{prog}(osc7577)")
                             } else {
                                 prog

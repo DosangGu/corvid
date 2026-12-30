@@ -391,6 +391,7 @@ impl DaemonPlugins {
         )?;
         ext_handle.set_mediator(Arc::new(DaemonMediator {
             host_id,
+            epoch,
             metadata,
             workspaces: Arc::clone(&workspaces),
         }));
@@ -640,11 +641,87 @@ fn host_label() -> String {
 
 struct DaemonMediator {
     host_id: Uuid,
+    epoch: Uuid,
     metadata: MetadataView,
     workspaces: Arc<Workspaces>,
 }
 
 impl ExtensionHostMediator for DaemonMediator {
+    fn register_pane_resume(
+        &self,
+        caller_plugin_id: &str,
+        req: corvid_protocol::wire::RegisterPaneResume,
+    ) -> Result<(), ProtocolFault> {
+        if let Some(raw_host) = req.host_id.as_deref() {
+            let requested = Uuid::parse_str(raw_host)
+                .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid host_id"))?;
+            if requested != self.host_id {
+                return Err(ProtocolFault::new(
+                    "HostMismatch",
+                    &format!(
+                        "target host '{requested}' does not match daemon host '{}'",
+                        self.host_id
+                    ),
+                ));
+            }
+        }
+        let epoch = Uuid::parse_str(&req.epoch)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid epoch"))?;
+        if epoch != self.epoch {
+            return Err(ProtocolFault::new(
+                "EpochMismatch",
+                "server epoch does not match live daemon",
+            ));
+        }
+        let pane_id = Uuid::parse_str(&req.pane_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid pane_id"))?;
+        self.workspaces.register_plugin_resume_blocking(
+            crate::workspaces::RegisterPluginResumeSpec {
+                plugin_id: caller_plugin_id.to_owned(),
+                pane_id,
+                argv: req.argv,
+                cwd: req.cwd,
+                cwd_required: req.cwd_required,
+                owner_pid: req.owner_pid,
+            },
+        )
+    }
+
+    fn clear_pane_resume(
+        &self,
+        caller_plugin_id: &str,
+        req: corvid_protocol::wire::ClearPaneResume,
+    ) -> Result<(), ProtocolFault> {
+        if let Some(raw_host) = req.host_id.as_deref() {
+            let requested = Uuid::parse_str(raw_host)
+                .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid host_id"))?;
+            if requested != self.host_id {
+                return Err(ProtocolFault::new(
+                    "HostMismatch",
+                    &format!(
+                        "target host '{requested}' does not match daemon host '{}'",
+                        self.host_id
+                    ),
+                ));
+            }
+        }
+        let epoch = Uuid::parse_str(&req.epoch)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid epoch"))?;
+        if epoch != self.epoch {
+            return Err(ProtocolFault::new(
+                "EpochMismatch",
+                "server epoch does not match live daemon",
+            ));
+        }
+        let pane_id = Uuid::parse_str(&req.pane_id)
+            .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid pane_id"))?;
+        self.workspaces
+            .clear_plugin_resume_blocking(crate::workspaces::ClearPluginResumeSpec {
+                plugin_id: caller_plugin_id.to_owned(),
+                pane_id,
+            })
+    }
+
     fn open_plugin_pane(
         &self,
         caller_plugin_id: &str,

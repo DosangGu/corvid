@@ -460,6 +460,7 @@ fn validates_plugin_pane_snapshot_metadata_and_terminal_exclusion() {
                 reported_unix_secs: 1,
                 arg_count: 1,
                 osc_7577: true,
+                source_plugin_id: None,
             }),
             body: Some(NodeBody::PaneId("pane".into())),
             ..Default::default()

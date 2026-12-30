@@ -310,6 +310,8 @@ impl Session {
                 | Body::WorkspaceScmQueryRequest(_)
                 | Body::SendPluginNotification(_)
                 | Body::DismissPluginNotification(_)
+                | Body::RegisterPaneResume(_)
+                | Body::ClearPaneResume(_)
                 | Body::SubscribeHubEvents(_)
                 | Body::ListHubHosts(_)
                 | Body::ListHubTerminals(_)
@@ -342,7 +344,9 @@ impl Session {
                 | Body::CallService(_)
                 | Body::SubscribeRemoteService(_)
                 | Body::UnsubscribeRemoteService(_)
-                | Body::ControlOpenPluginPane(_),
+                | Body::ControlOpenPluginPane(_)
+                | Body::ControlRegisterPaneResume(_)
+                | Body::ControlClearPaneResume(_),
             ) => Ok(body),
             (PeerRole::Tui, Body::Attach(attach)) => {
                 match AttachRole::try_from(attach.requested_role) {

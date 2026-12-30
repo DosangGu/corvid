@@ -95,10 +95,16 @@ pub(super) fn parse_stat(bytes: &[u8], pid: u32) -> Option<Stat> {
     let _process_group: i32 = fields.next()?.parse().ok()?;
     let _session = fields.next()?;
     let _tty: i32 = fields.next()?.parse().ok()?;
-    let _foreground_group = fields.next()?;
+    let foreground_group = fields
+        .next()?
+        .parse::<i32>()
+        .ok()
+        .and_then(|pg| u32::try_from(pg).ok())
+        .filter(|&pg| pg > 0);
     let birth = BirthIdentity::from_raw(fields.nth(13)?.parse().ok()?);
     Some(Stat {
         parent_pid,
+        foreground_group,
         birth,
         exited: matches!(state, "Z" | "X" | "x"),
         uid: None,

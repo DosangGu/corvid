@@ -259,6 +259,13 @@ pub fn run() -> ExitCode {
                     let program = corvid_core::layout::clean_title(&info.program);
                     if program.is_empty() {
                         String::new()
+                    } else if let Some(plugin) = info
+                        .source_plugin_id
+                        .as_deref()
+                        .map(corvid_core::layout::clean_title)
+                        .filter(|s| !s.is_empty())
+                    {
+                        format!(" ({program}, {plugin})")
                     } else if info.osc_7577 {
                         format!(" ({program}, osc7577)")
                     } else {

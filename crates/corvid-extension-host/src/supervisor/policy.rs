@@ -58,6 +58,11 @@ pub(super) fn build_sandbox_policy(
 ) -> SandboxPolicy {
     let mut extra_ro_dirs =
         config_subdir_extra_ro_dirs(&plugin.manifest.sandbox.read_config_subdirs);
+    for dir in home_subdir_extra_ro_dirs(&plugin.manifest.sandbox.read_home_subdirs) {
+        if !extra_ro_dirs.contains(&dir) {
+            extra_ro_dirs.push(dir);
+        }
+    }
     if let Some(app_bundle) = macos_app_bundle_dir(executable)
         && !extra_ro_dirs.contains(&app_bundle)
     {
@@ -186,6 +191,32 @@ fn config_subdir_extra_ro_dirs(subdirs: &[String]) -> Vec<PathBuf> {
     dirs
 }
 
+fn home_subdir_extra_ro_dirs(subdirs: &[String]) -> Vec<PathBuf> {
+    if subdirs.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty());
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+    let Some(home) = home.map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for subdir in subdirs {
+        let mut candidate = home.clone();
+        for seg in subdir.split('/') {
+            candidate.push(seg);
+        }
+        if candidate.exists() && !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
 fn macos_app_bundle_dir(executable: &Path) -> Option<PathBuf> {
     let macos_dir = executable.parent()?;
     if macos_dir.file_name() != Some(std::ffi::OsStr::new("MacOS")) {
@@ -246,6 +277,7 @@ mod tests {
                     profile: None,
                     allow_http_domains: Vec::new(),
                     read_config_subdirs: vec!["providers".into()],
+                    read_home_subdirs: Vec::new(),
                 },
                 provides: BTreeSet::new(),
                 requires: BTreeSet::new(),
@@ -265,5 +297,23 @@ mod tests {
         );
         assert!(policy.plugin_id == "community.reader");
         let _ = policy.extra_ro_dirs;
+
+        let home_dir = temp.path().join("home");
+        let claude_sessions = home_dir.join(".claude").join("sessions");
+        std::fs::create_dir_all(&claude_sessions).unwrap();
+        let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let prev_home = std::env::var_os(home_var);
+        // SAFETY: unit test restores the previous environment variable right below.
+        unsafe { std::env::set_var(home_var, &home_dir) };
+        let home_roots = home_subdir_extra_ro_dirs(&[".claude/sessions".into(), "missing".into()]);
+        if let Some(prev) = prev_home {
+            // SAFETY: restoring prior value saved above.
+            unsafe { std::env::set_var(home_var, prev) };
+        } else {
+            // SAFETY: removing variable unset prior to test.
+            unsafe { std::env::remove_var(home_var) };
+        }
+        assert!(home_roots.contains(&claude_sessions));
+        assert!(!home_roots.contains(&home_dir.join("missing")));
     }
 }

@@ -57,6 +57,7 @@ pub struct HubTerminalRecord {
     pub program_status_observed_unix_ms: Option<u64>,
     pub last_input_unix_ms: Option<u64>,
     pub last_notification: Option<corvid_protocol::wire::TerminalNotificationObservation>,
+    pub process: Option<corvid_protocol::wire::TerminalProcessInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -217,6 +218,7 @@ mod tests {
             program_status_observed_unix_ms: Some(observed_unix_ms),
             last_input_unix_ms: None,
             last_notification: None,
+            process: None,
         }
     }
 

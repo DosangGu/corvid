@@ -678,6 +678,58 @@ impl HostClient {
             .await
     }
 
+    fn register_pane_resume_body(&self, request: crate::types::RegisterPaneResumeRequest) -> Body {
+        Body::RegisterPaneResume(corvid_protocol::wire::RegisterPaneResume {
+            plugin_id: self.plugin_id.clone(),
+            host_id: request.host_id.map(|id| id.to_string()),
+            epoch: request.epoch.to_string(),
+            pane_id: request.pane_id.to_string(),
+            argv: request.argv,
+            cwd: request.cwd,
+            cwd_required: request.cwd_required,
+            owner_pid: request.owner_pid,
+        })
+    }
+
+    pub fn register_pane_resume(
+        &self,
+        request: crate::types::RegisterPaneResumeRequest,
+    ) -> Result<(), SdkError> {
+        self.call_rpc_sync(self.register_pane_resume_body(request), decode_unit)
+    }
+
+    pub async fn register_pane_resume_async(
+        &self,
+        request: crate::types::RegisterPaneResumeRequest,
+    ) -> Result<(), SdkError> {
+        self.call_rpc_async(self.register_pane_resume_body(request), decode_unit)
+            .await
+    }
+
+    fn clear_pane_resume_body(&self, request: crate::types::ClearPaneResumeRequest) -> Body {
+        Body::ClearPaneResume(corvid_protocol::wire::ClearPaneResume {
+            plugin_id: self.plugin_id.clone(),
+            host_id: request.host_id.map(|id| id.to_string()),
+            epoch: request.epoch.to_string(),
+            pane_id: request.pane_id.to_string(),
+        })
+    }
+
+    pub fn clear_pane_resume(
+        &self,
+        request: crate::types::ClearPaneResumeRequest,
+    ) -> Result<(), SdkError> {
+        self.call_rpc_sync(self.clear_pane_resume_body(request), decode_unit)
+    }
+
+    pub async fn clear_pane_resume_async(
+        &self,
+        request: crate::types::ClearPaneResumeRequest,
+    ) -> Result<(), SdkError> {
+        self.call_rpc_async(self.clear_pane_resume_body(request), decode_unit)
+            .await
+    }
+
     fn notify_body(&self, notification: PluginNotification) -> Body {
         let (focus_target, action_id) = match notification.action {
             Some(PluginNotificationAction::FocusTerminal(target)) => (

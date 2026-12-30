@@ -880,6 +880,7 @@ mod tests {
                 program_status_observed_unix_ms: Some(1_000),
                 last_input_unix_ms: None,
                 last_notification: None,
+                process: None,
             },
         );
         Arc::new(Inventory {

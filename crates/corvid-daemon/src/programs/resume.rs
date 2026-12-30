@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -12,7 +12,7 @@ use crate::sync::metadata::SavedProgramResume;
 /// Grace period before clearing an OSC 7577 record after its owning PID exits
 /// while the PTY remains alive (per OSC 7577 rev 0.6, 1-2 seconds protects
 /// against logout/shutdown exit ordering races).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const OWNER_EXIT_GRACE: Duration = Duration::from_secs(2);
 const MAX_RECORDS_PER_TERMINAL: usize = 16;
 
@@ -20,19 +20,49 @@ const MAX_RECORDS_PER_TERMINAL: usize = 16;
 struct LiveOwnerRecord {
     record: ProgramResumeRecord,
     owner_uid: Option<u32>,
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
     birth: Option<u64>,
     os_cwd: Option<PathBuf>,
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
     exited_at: Option<Instant>,
     order: u64,
 }
 
+#[derive(Clone, Debug)]
+struct PluginOwnerLiveness {
+    plugin_id: String,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
+    pid: u32,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
+    birth: Option<u64>,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
+    exited_at: Option<Instant>,
+}
+
 #[derive(Default)]
 struct TerminalResumeState {
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
     pty_root_pid: Option<u32>,
     records: HashMap<u32, LiveOwnerRecord>,
+    plugin_owner: Option<PluginOwnerLiveness>,
 }
 
 /// Native daemon-side manager for authenticated OSC 7577 program resume records.
@@ -55,7 +85,49 @@ impl ProgramResumeTracker {
     pub(crate) fn has_records(&self, terminal_id: Uuid) -> bool {
         self.terminals
             .get(&terminal_id)
-            .is_some_and(|state| !state.records.is_empty())
+            .is_some_and(|state| !state.records.is_empty() || state.plugin_owner.is_some())
+    }
+
+    pub(crate) fn set_plugin_owner(
+        &mut self,
+        terminal_id: Uuid,
+        plugin_id: String,
+        pid: u32,
+        now: Instant,
+    ) {
+        let state = self.terminals.entry(terminal_id).or_default();
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let (birth, exited_at) = match crate::process::inspect_program_owner(pid) {
+            Ok(owner) => (Some(owner.birth.wire_value()), None),
+            Err(crate::process::OwnerLookupError::Gone) => (None, state.pty_root_pid.map(|_| now)),
+            Err(crate::process::OwnerLookupError::Unavailable) => (None, None),
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let (birth, exited_at) = {
+            let _ = now;
+            (None, None)
+        };
+        state.plugin_owner = Some(PluginOwnerLiveness {
+            plugin_id,
+            pid,
+            birth,
+            exited_at,
+        });
+    }
+
+    pub(crate) fn clear_plugin_owner(
+        &mut self,
+        terminal_id: Uuid,
+        expected_plugin_id: Option<&str>,
+    ) {
+        if let Some(state) = self.terminals.get_mut(&terminal_id)
+            && state
+                .plugin_owner
+                .as_ref()
+                .is_some_and(|owner| expected_plugin_id.is_none_or(|p| owner.plugin_id == p))
+        {
+            state.plugin_owner = None;
+        }
     }
 
     /// Applies one authenticated OSC 7577 event from `corvid-vt`.
@@ -78,13 +150,15 @@ impl ProgramResumeTracker {
                     return None;
                 }
                 let current_uid = current_user_uid();
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 let (birth, os_cwd, exited_at) =
                     match crate::process::inspect_program_owner(record.pid) {
                         Ok(owner) => {
-                            if let (Some(owner_uid), Some(expected_uid)) = (owner.uid, current_uid)
-                                && owner_uid != expected_uid
-                            {
+                            let same_uid = match (owner.uid, current_uid) {
+                                (Some(owner_uid), Some(expected_uid)) => owner_uid == expected_uid,
+                                _ => true,
+                            };
+                            if !owner.same_user || !same_uid {
                                 // Reject reports owned by a different user and drop
                                 // any existing record for that owner PID.
                                 state.records.remove(&record.pid);
@@ -101,7 +175,7 @@ impl ProgramResumeTracker {
                         }
                         Err(crate::process::OwnerLookupError::Unavailable) => (None, None, None),
                     };
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                 let (birth, os_cwd, exited_at) = {
                     let _ = now;
                     (None, None, None)
@@ -152,7 +226,7 @@ impl ProgramResumeTracker {
         terminal_id: Uuid,
         now: Instant,
     ) -> Option<Option<SavedProgramResume>> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let state = self.terminals.get_mut(&terminal_id)?;
             if state.records.is_empty() || state.pty_root_pid.is_none() {
@@ -175,7 +249,40 @@ impl ProgramResumeTracker {
             });
             removed_any.then(|| select_winner(&state.records))
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = (terminal_id, now);
+            None
+        }
+    }
+
+    /// Checks the tracked `owner_pid` for a plugin-registered resume and returns
+    /// `Some(plugin_id)` when it has been gone for at least [`OWNER_EXIT_GRACE`]
+    /// while the PTY remains alive.
+    pub(crate) fn sweep_exited_plugin_owner(
+        &mut self,
+        terminal_id: Uuid,
+        now: Instant,
+    ) -> Option<String> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let state = self.terminals.get_mut(&terminal_id)?;
+            state.pty_root_pid?;
+            let owner = state.plugin_owner.as_mut()?;
+            if crate::process::is_same_live_process(owner.pid, owner.birth) {
+                owner.exited_at = None;
+                return None;
+            }
+            let exited_at = *owner.exited_at.get_or_insert(now);
+            if now.duration_since(exited_at) >= OWNER_EXIT_GRACE {
+                let plugin_id = owner.plugin_id.clone();
+                state.plugin_owner = None;
+                Some(plugin_id)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = (terminal_id, now);
             None
@@ -184,11 +291,12 @@ impl ProgramResumeTracker {
 
     /// Drops in-memory state when a terminal closes.
     ///
-    /// Returns `true` when the persisted OSC 7577 record for this pane should
-    /// also be cleared (i.e. normal clean exit with code 0 and no signal).
+    /// Returns `true` when the persisted OSC 7577 / plugin resume records for this
+    /// pane should also be cleared (i.e. normal clean exit with code 0 and no signal).
     pub(crate) fn terminal_closed(&mut self, terminal_id: Uuid, clean_exit: bool) -> bool {
         let had = self.terminals.remove(&terminal_id);
-        clean_exit && had.is_some_and(|state| !state.records.is_empty())
+        clean_exit
+            && had.is_some_and(|state| !state.records.is_empty() || state.plugin_owner.is_some())
     }
 }
 
@@ -199,7 +307,7 @@ fn select_winner(records: &HashMap<u32, LiveOwnerRecord>) -> Option<SavedProgram
     let candidates: Vec<&LiveOwnerRecord> = records.values().collect();
     // Prefer an ancestor owner over any of its descendants (OSC 7577 rev 0.6).
     let preferred: Vec<&LiveOwnerRecord> = {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let non_descendants: Vec<&LiveOwnerRecord> = candidates
                 .iter()
@@ -217,7 +325,7 @@ fn select_winner(records: &HashMap<u32, LiveOwnerRecord>) -> Option<SavedProgram
                 non_descendants
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             candidates
         }
@@ -316,7 +424,7 @@ mod tests {
         assert_eq!(cleared, Some(None));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn sweeps_gone_owner_only_after_grace_window() {
         let mut tracker = ProgramResumeTracker::default();
@@ -356,5 +464,27 @@ mod tests {
             tracker.sweep_exited_owners(term, t0 + Duration::from_secs(3)),
             Some(None)
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn plugin_owner_liveness_sweeps_only_after_grace_window() {
+        let mut tracker = ProgramResumeTracker::default();
+        let term = Uuid::new_v4();
+        let t0 = Instant::now();
+
+        tracker.register_terminal(term, Some(std::process::id()));
+        tracker.set_plugin_owner(term, "corvid.ai-agents".into(), u32::MAX - 1, t0);
+        assert!(tracker.has_records(term));
+
+        assert_eq!(
+            tracker.sweep_exited_plugin_owner(term, t0 + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            tracker.sweep_exited_plugin_owner(term, t0 + Duration::from_secs(3)),
+            Some("corvid.ai-agents".to_owned())
+        );
+        assert!(!tracker.has_records(term));
     }
 }

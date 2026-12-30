@@ -17,14 +17,15 @@ pub use pane::{
     PresentOptions,
 };
 pub use types::{
-    CapabilityBoundary, ExecutionContextEntrySummary, FocusTarget, HostConnection, HostEvent,
-    HostInfo, HttpHeader, HttpRequest, HttpResponse, HubEvent, HubTopic, PaneLaunchRequest,
-    PaneLaunchTarget, PermissionTargetScope, PluginCommand, PluginManifest, PluginNotification,
-    PluginNotificationAction, PluginPermission, PluginTrust, ProgramPhase, ProgramResumeSummary,
-    ProgramStatusSummary, ProgramWaitKind, ReportedDirectorySummary, RestoreSessionMode,
-    RestoreSessionRequest, ServiceCall, ServiceEvent, TerminalInfo, TerminalKey,
-    TerminalNotificationActionSummary, TerminalNotificationObservationSummary, TerminalTarget,
-    UserVarSummary, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+    CapabilityBoundary, ClearPaneResumeRequest, ExecutionContextEntrySummary, FocusTarget,
+    HostConnection, HostEvent, HostInfo, HttpHeader, HttpRequest, HttpResponse, HubEvent, HubTopic,
+    PaneLaunchRequest, PaneLaunchTarget, PermissionTargetScope, PluginCommand, PluginManifest,
+    PluginNotification, PluginNotificationAction, PluginPermission, PluginTrust, ProgramPhase,
+    ProgramResumeSummary, ProgramStatusSummary, ProgramWaitKind, RegisterPaneResumeRequest,
+    ReportedDirectorySummary, RestoreSessionMode, RestoreSessionRequest, ServiceCall, ServiceEvent,
+    TerminalInfo, TerminalKey, TerminalNotificationActionSummary,
+    TerminalNotificationObservationSummary, TerminalProcessInfo, TerminalTarget, UserVarSummary,
+    WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
     WorkspaceScmQueryRequest, WorkspaceScmQueryResponse, clean_title, sanitize_display_text,
 };

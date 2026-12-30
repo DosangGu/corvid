@@ -164,6 +164,12 @@ message Envelope {
 
     // Daemon-authoritative plugin pane placement over control.sock (tag 295)
     ControlOpenPluginPane control_open_plugin_pane = 295;
+
+    // Plugin-registered pane resume (tags 296..=299)
+    RegisterPaneResume register_pane_resume = 296;
+    ClearPaneResume clear_pane_resume = 297;
+    ControlRegisterPaneResume control_register_pane_resume = 298;
+    ControlClearPaneResume control_clear_pane_resume = 299;
   }
 }
 
@@ -461,6 +467,15 @@ message TerminalState {
   optional uint64 last_input_unix_ms = 15;
   // Latest passive OSC 9 / 777 / 99 notification observed on this PTY.
   optional TerminalNotificationObservation last_notification = 16;
+  // Foreground process metadata observed on this PTY (gated by read.terminal_process).
+  optional TerminalProcessInfo process = 17;
+}
+
+message TerminalProcessInfo {
+  uint32 pid = 1;
+  string executable = 2;
+  repeated string argv = 3;
+  optional string cwd = 4;
 }
 
 // Passive observation of an OSC 9 / 777 / 99 terminal notification on a PTY.
@@ -490,6 +505,7 @@ message ProgramResumeInfo {
   uint64 reported_unix_secs = 3;
   uint32 arg_count = 5;
   bool osc_7577 = 6;
+  optional string source_plugin_id = 7;
 }
 
 message UserVar {
@@ -1085,6 +1101,7 @@ message HubTerminalRecord {
   optional uint64 last_input_unix_ms = 16;
   optional TerminalNotificationObservation last_notification = 17;
   optional string workspace_label = 18;
+  optional TerminalProcessInfo process = 19;
 }
 
 message HubEventItem {
@@ -1483,6 +1500,40 @@ message ControlOpenPluginPane {
   string workspace_id = 7;
   optional string source_pane_id = 8;
   SplitAxis split_axis = 9;
+}
+
+message RegisterPaneResume {
+  string plugin_id = 1;
+  optional string host_id = 2;
+  string epoch = 3;
+  string pane_id = 4;
+  repeated string argv = 5;
+  optional string cwd = 6;
+  bool cwd_required = 7;
+  optional uint32 owner_pid = 8;
+}
+
+message ClearPaneResume {
+  string plugin_id = 1;
+  optional string host_id = 2;
+  string epoch = 3;
+  string pane_id = 4;
+}
+
+message ControlRegisterPaneResume {
+  string plugin_id = 1;
+  string epoch = 2;
+  string pane_id = 3;
+  repeated string argv = 4;
+  optional string cwd = 5;
+  bool cwd_required = 6;
+  optional uint32 owner_pid = 7;
+}
+
+message ControlClearPaneResume {
+  string plugin_id = 1;
+  string epoch = 2;
+  string pane_id = 3;
 }
 
 message PluginPaneOpened {

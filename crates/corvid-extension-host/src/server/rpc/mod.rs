@@ -153,6 +153,8 @@ pub(super) async fn handle_rpc(
         Body::RegisterPluginCommands(req) => ui_actions::register_plugin_commands(&ctx, req),
         Body::LaunchPluginPane(req) => ui_actions::launch_plugin_pane(&ctx, req),
         Body::RequestSessionRestore(req) => ui_actions::request_session_restore(&ctx, req),
+        Body::RegisterPaneResume(req) => ui_actions::register_pane_resume(&ctx, req),
+        Body::ClearPaneResume(req) => ui_actions::clear_pane_resume(&ctx, req),
         Body::SendPluginNotification(req) => ui_actions::send_plugin_notification(&ctx, req),
         Body::DismissPluginNotification(req) => ui_actions::dismiss_plugin_notification(&ctx, req),
         Body::ListHubHosts(_) => hub::list_hub_hosts(&ctx),
