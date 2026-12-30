@@ -250,7 +250,7 @@ impl Worker {
         if terminal.session.local_render_held() {
             consider_deadline(now + Duration::from_millis(50));
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if terminal.exit.is_none()
             && let Some(deadline) = terminal.process.next_probe_deadline()
         {
@@ -278,7 +278,7 @@ impl Worker {
             terminal.last_resume_sweep = Instant::now();
             obs.sweep_program_resumes = true;
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if terminal.exit.is_none() {
             let sample = terminal.process.sample(false);
             obs.cwd = sample.cwd;

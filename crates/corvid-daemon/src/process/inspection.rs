@@ -7,31 +7,10 @@
 use std::io;
 use std::path::PathBuf;
 
+pub(super) use super::BirthIdentity;
 use super::Stat;
 
 pub(super) const ARGUMENT_LIMIT: usize = 4096;
-
-/// Equality evidence within a boot, not a portable timestamp or duration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub(crate) struct BirthIdentity(u64);
-
-#[allow(dead_code)]
-impl BirthIdentity {
-    pub(crate) fn from_raw(value: u64) -> Self {
-        Self(value)
-    }
-
-    pub(super) fn verify(self, expected: Self) -> Observation<()> {
-        (self == expected)
-            .then_some(())
-            .ok_or(ObservationError::Changed)
-    }
-
-    /// Preserve the existing wire field without assigning it a time unit.
-    pub(crate) fn wire_value(self) -> u64 {
-        self.0
-    }
-}
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

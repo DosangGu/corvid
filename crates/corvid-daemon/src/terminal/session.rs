@@ -215,6 +215,11 @@ impl TerminalSession {
     }
 
     #[cfg(windows)]
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.pty.process_key().map(|key| key.pid)
+    }
+
+    #[cfg(windows)]
     pub(super) fn process_key(&self) -> Option<crate::process::ProcessKey> {
         self.pty.process_key()
     }

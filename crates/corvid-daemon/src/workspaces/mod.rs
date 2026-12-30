@@ -42,7 +42,7 @@ use corvid_protocol::{COMMAND_TIMEOUT, ProtocolFault};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use uuid::Uuid;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::process::ProbeBudget;
 use crate::programs::resume::ProgramResumeTracker;
 use crate::sync::metadata::MetadataUpdates;
@@ -228,7 +228,7 @@ enum ReservedSwitch {
 pub(crate) struct Workspaces {
     registry: RegistryActor,
     metadata: MetadataUpdates,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     probes: Arc<ProbeBudget>,
     host: Option<HostConfig>,
     plugins: crate::plugins::PluginBridge,
@@ -461,7 +461,7 @@ impl Workspaces {
                 snapshots: snapshots.clone(),
             }),
             metadata,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             probes: Arc::new(ProbeBudget::default()),
             host: None,
             plugins: crate::plugins::PluginBridge::default(),
@@ -599,7 +599,7 @@ impl Workspaces {
             location,
             metadata: self.metadata.clone(),
             registry: self.registry.downgrade(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             probes: Arc::clone(&self.probes),
             host: self.host.clone(),
             plugins: self.plugins.clone(),
@@ -2775,6 +2775,11 @@ fn is_shell_wrapper_argv0(argv0: &str) -> bool {
             | "powershell.exe"
             | "pwsh"
             | "pwsh.exe"
+            | "sh.exe"
+            | "bash.exe"
+            | "zsh.exe"
+            | "fish.exe"
+            | "nu.exe"
     )
 }
 
@@ -2851,12 +2856,14 @@ fn apply_register_plugin_resume(
     }
 
     if let Some(pid) = spec.owner_pid {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         match crate::process::inspect_program_owner(pid) {
             Ok(owner) => {
-                if let (Some(owner_uid), Some(expected_uid)) = (owner.uid, current_uid)
-                    && owner_uid != expected_uid
-                {
+                let same_uid = match (owner.uid, current_uid) {
+                    (Some(owner_uid), Some(expected_uid)) => owner_uid == expected_uid,
+                    _ => true,
+                };
+                if !owner.same_user || !same_uid {
                     return Err(ProtocolFault::new(
                         "PermissionDenied",
                         "owner_pid belongs to a different user",

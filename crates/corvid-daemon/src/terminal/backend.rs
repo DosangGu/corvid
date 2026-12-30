@@ -448,7 +448,7 @@ impl Backend {
         matches!(self, Self::Hosted(client) if client.retained)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) fn pid(&self) -> Option<u32> {
         match self {
             Self::Local(session) => session.pid(),
@@ -456,11 +456,19 @@ impl Backend {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) fn expected_parent_pid(&self) -> Option<u32> {
-        match self {
-            Self::Local(_) => Some(std::process::id()),
-            Self::Hosted(client) => client.host_pid,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            match self {
+                Self::Local(_) => Some(std::process::id()),
+                Self::Hosted(client) => client.host_pid,
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = self;
+            None
         }
     }
 

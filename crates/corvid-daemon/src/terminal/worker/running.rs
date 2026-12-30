@@ -11,7 +11,7 @@ use crate::workspaces::{RegistryObservation, WeakRegistry};
 
 use super::super::backend::Backend;
 use super::super::handle::terminal_fault;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use super::super::launch::TerminalProcess;
 use super::super::launch::{Launch, LaunchScope, RetainedTerminal, local_hostname};
 
@@ -36,7 +36,7 @@ pub(in crate::terminal) struct Running {
     pub(super) exit: Option<ExitStatus>,
     pub(super) notified_client: Option<Uuid>,
     stopped: bool,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) process: TerminalProcess,
 }
 
@@ -117,12 +117,11 @@ impl Running {
             (session, process, shell)
         };
         #[cfg(windows)]
-        let (session, shell) = {
+        let (session, process, shell) = {
             let shell = launch.argv.is_empty();
-            (
-                Self::start_native(launch, viewport, scope, id, cold_seed)?,
-                shell,
-            )
+            let session = Self::start_native(launch, viewport, scope, id, cold_seed)?;
+            let process = TerminalProcess::started(&session, scope, id);
+            (session, process, shell)
         };
         Ok(Self {
             id,
@@ -145,7 +144,7 @@ impl Running {
             exit: None,
             notified_client: None,
             stopped: false,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             process,
         })
     }
@@ -166,8 +165,10 @@ impl Running {
             let location = scope.location;
             let host_version = started.host_version();
             let host_outdated = started.host_outdated();
+            let pty_pid = started.pid();
             scope.registry.defer(move |registry| {
                 registry.terminal_started(id, location, host_version, host_outdated);
+                registry.register_program_resume_terminal(id, pty_pid);
                 if let Some(cwd) = cwd {
                     registry.record_cwd(id, &cwd, CwdSource::LaunchDirectory);
                 }
@@ -230,14 +231,14 @@ impl Running {
         let host = scope.host.as_ref();
         let root = &host.ok_or_else(terminal_fault)?.root;
         let session = Backend::recover(host, root, &saved)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let process = TerminalProcess::started(&session, scope, saved.id);
         let location = scope.location;
         let host_version = session.host_version();
         let host_outdated = session.host_outdated();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let pty_pid = session.pid();
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let pty_pid = None;
         scope
             .registry
@@ -267,7 +268,7 @@ impl Running {
             exit: None,
             notified_client: None,
             stopped: false,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             process,
         })
     }
@@ -318,7 +319,7 @@ impl Running {
         }
         self.dirty |= tick.output;
         if let Some(status) = tick.exit {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             {
                 self.process.clear_probe();
             }
@@ -329,7 +330,7 @@ impl Running {
             }
             self.exit = Some(status);
         } else {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             {
                 let sample = self.process.sample(tick.output);
                 obs.cwd = sample.cwd;

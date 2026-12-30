@@ -9,7 +9,7 @@ use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use super::backend::Backend;
 use super::host::HostConfig;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -17,7 +17,7 @@ use super::shell_env;
 use super::ui::composition::Composition;
 use super::ui::keys::Keymap;
 use super::ui::status::TuiViewport;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::process::{Probe, ProbeBudget};
 use crate::sync::metadata::MetadataUpdates;
 use crate::workspaces::WeakRegistry;
@@ -35,7 +35,7 @@ pub(crate) struct LaunchScope {
     pub(crate) location: Location,
     pub(crate) metadata: MetadataUpdates,
     pub(crate) registry: WeakRegistry,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) probes: Arc<ProbeBudget>,
     pub(crate) host: Option<HostConfig>,
     pub(crate) plugins: crate::plugins::PluginBridge,
@@ -110,13 +110,14 @@ pub(super) fn local_hostname() -> Option<&'static str> {
         .as_deref()
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) struct TerminalProcess {
     probe: Option<Probe>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl TerminalProcess {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn spawn(
         launch: Launch,
         viewport: Viewport,

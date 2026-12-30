@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -12,7 +12,7 @@ use crate::sync::metadata::SavedProgramResume;
 /// Grace period before clearing an OSC 7577 record after its owning PID exits
 /// while the PTY remains alive (per OSC 7577 rev 0.6, 1-2 seconds protects
 /// against logout/shutdown exit ordering races).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const OWNER_EXIT_GRACE: Duration = Duration::from_secs(2);
 const MAX_RECORDS_PER_TERMINAL: usize = 16;
 
@@ -20,10 +20,16 @@ const MAX_RECORDS_PER_TERMINAL: usize = 16;
 struct LiveOwnerRecord {
     record: ProgramResumeRecord,
     owner_uid: Option<u32>,
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
     birth: Option<u64>,
     os_cwd: Option<PathBuf>,
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
     exited_at: Option<Instant>,
     order: u64,
 }
@@ -31,17 +37,29 @@ struct LiveOwnerRecord {
 #[derive(Clone, Debug)]
 struct PluginOwnerLiveness {
     plugin_id: String,
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
     pid: u32,
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
     birth: Option<u64>,
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
     exited_at: Option<Instant>,
 }
 
 #[derive(Default)]
 struct TerminalResumeState {
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
     pty_root_pid: Option<u32>,
     records: HashMap<u32, LiveOwnerRecord>,
     plugin_owner: Option<PluginOwnerLiveness>,
@@ -78,13 +96,13 @@ impl ProgramResumeTracker {
         now: Instant,
     ) {
         let state = self.terminals.entry(terminal_id).or_default();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let (birth, exited_at) = match crate::process::inspect_program_owner(pid) {
             Ok(owner) => (Some(owner.birth.wire_value()), None),
             Err(crate::process::OwnerLookupError::Gone) => (None, state.pty_root_pid.map(|_| now)),
             Err(crate::process::OwnerLookupError::Unavailable) => (None, None),
         };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let (birth, exited_at) = {
             let _ = now;
             (None, None)
@@ -132,13 +150,15 @@ impl ProgramResumeTracker {
                     return None;
                 }
                 let current_uid = current_user_uid();
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 let (birth, os_cwd, exited_at) =
                     match crate::process::inspect_program_owner(record.pid) {
                         Ok(owner) => {
-                            if let (Some(owner_uid), Some(expected_uid)) = (owner.uid, current_uid)
-                                && owner_uid != expected_uid
-                            {
+                            let same_uid = match (owner.uid, current_uid) {
+                                (Some(owner_uid), Some(expected_uid)) => owner_uid == expected_uid,
+                                _ => true,
+                            };
+                            if !owner.same_user || !same_uid {
                                 // Reject reports owned by a different user and drop
                                 // any existing record for that owner PID.
                                 state.records.remove(&record.pid);
@@ -155,7 +175,7 @@ impl ProgramResumeTracker {
                         }
                         Err(crate::process::OwnerLookupError::Unavailable) => (None, None, None),
                     };
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                 let (birth, os_cwd, exited_at) = {
                     let _ = now;
                     (None, None, None)
@@ -206,7 +226,7 @@ impl ProgramResumeTracker {
         terminal_id: Uuid,
         now: Instant,
     ) -> Option<Option<SavedProgramResume>> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let state = self.terminals.get_mut(&terminal_id)?;
             if state.records.is_empty() || state.pty_root_pid.is_none() {
@@ -229,7 +249,7 @@ impl ProgramResumeTracker {
             });
             removed_any.then(|| select_winner(&state.records))
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = (terminal_id, now);
             None
@@ -244,7 +264,7 @@ impl ProgramResumeTracker {
         terminal_id: Uuid,
         now: Instant,
     ) -> Option<String> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let state = self.terminals.get_mut(&terminal_id)?;
             state.pty_root_pid?;
@@ -262,7 +282,7 @@ impl ProgramResumeTracker {
                 None
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = (terminal_id, now);
             None
@@ -287,7 +307,7 @@ fn select_winner(records: &HashMap<u32, LiveOwnerRecord>) -> Option<SavedProgram
     let candidates: Vec<&LiveOwnerRecord> = records.values().collect();
     // Prefer an ancestor owner over any of its descendants (OSC 7577 rev 0.6).
     let preferred: Vec<&LiveOwnerRecord> = {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let non_descendants: Vec<&LiveOwnerRecord> = candidates
                 .iter()
@@ -305,7 +325,7 @@ fn select_winner(records: &HashMap<u32, LiveOwnerRecord>) -> Option<SavedProgram
                 non_descendants
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             candidates
         }
@@ -404,7 +424,7 @@ mod tests {
         assert_eq!(cleared, Some(None));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn sweeps_gone_owner_only_after_grace_window() {
         let mut tracker = ProgramResumeTracker::default();
@@ -446,7 +466,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn plugin_owner_liveness_sweeps_only_after_grace_window() {
         let mut tracker = ProgramResumeTracker::default();
