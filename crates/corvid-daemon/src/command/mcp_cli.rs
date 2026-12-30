@@ -13,6 +13,9 @@ pub struct Options {
     /// Override target Corvid workspace ID (defaults to CORVID_WORKSPACE_ID).
     #[arg(long)]
     workspace_id: Option<Uuid>,
+    /// Keep cached MCP tool schemas available for long-lived shared MCP servers before Corvid starts.
+    #[arg(long)]
+    shared: bool,
     #[command(subcommand)]
     command: Option<CliCommand>,
 }
@@ -32,6 +35,9 @@ enum CliCommand {
         /// Skip installing the `corvid-code-reader` SKILL.md alongside MCP registration.
         #[arg(long)]
         no_skill: bool,
+        /// Register `corvid mcp --shared` for long-lived shared MCP servers.
+        #[arg(long)]
+        shared: bool,
     },
     /// Remove `corvid` MCP registration (and Skill) from an AI CLI.
     Uninstall {
@@ -65,9 +71,14 @@ pub fn run(options: Options, runtime_override: Option<PathBuf>) -> Result<()> {
         CliCommand::Serve => McpCommand::Serve,
         CliCommand::Status => McpCommand::Status,
         CliCommand::Config => McpCommand::Config,
-        CliCommand::Install { agent, no_skill } => McpCommand::Install {
+        CliCommand::Install {
+            agent,
+            no_skill,
+            shared,
+        } => McpCommand::Install {
             agent: McpAgent::from(agent),
             no_skill,
+            shared,
         },
         CliCommand::Uninstall { agent, no_skill } => McpCommand::Uninstall {
             agent: McpAgent::from(agent),
@@ -78,6 +89,7 @@ pub fn run(options: Options, runtime_override: Option<PathBuf>) -> Result<()> {
         McpOptions {
             host_id: options.host_id,
             workspace_id: options.workspace_id,
+            shared: options.shared,
             command,
         },
         runtime_override,

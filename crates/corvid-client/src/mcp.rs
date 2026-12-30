@@ -1,17 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::future::Future;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use corvid_protocol::paths::{StateRole, state_directory};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::ControlEndpoint;
 
 const CORVID_MCP_SERVICE_ID: &str = "corvid.mcp.v1";
+const CATALOG_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
 const CODE_READER_SKILL_MD: &str = r#"---
 name: corvid-code-reader
@@ -44,6 +49,7 @@ are absent), proceed with a normal text response.
 pub struct McpOptions {
     pub host_id: Option<Uuid>,
     pub workspace_id: Option<Uuid>,
+    pub shared: bool,
     pub command: Option<McpCommand>,
 }
 
@@ -52,8 +58,15 @@ pub enum McpCommand {
     Serve,
     Status,
     Config,
-    Install { agent: McpAgent, no_skill: bool },
-    Uninstall { agent: McpAgent, no_skill: bool },
+    Install {
+        agent: McpAgent,
+        no_skill: bool,
+        shared: bool,
+    },
+    Uninstall {
+        agent: McpAgent,
+        no_skill: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,21 +95,29 @@ impl McpAgent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ResolvedContext {
-    bound: bool,
-    host_id: Option<Uuid>,
-    workspace_id: Option<Uuid>,
-    pane_id: Option<Uuid>,
+enum BindingMode {
+    Pinned {
+        host_id: Option<Uuid>,
+        workspace_id: Uuid,
+        pane_id: Option<Uuid>,
+    },
+    Dynamic {
+        host_id: Option<Uuid>,
+        cwd: Option<String>,
+        shared: bool,
+    },
 }
 
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
 trait McpTransport {
-    fn call(
-        &self,
+    fn call<'a>(
+        &'a self,
         host_id: Option<Uuid>,
-        service_id: &str,
-        method: &str,
+        service_id: &'a str,
+        method: &'a str,
         payload: Value,
-    ) -> Result<Value>;
+    ) -> BoxFuture<'a, Result<Value>>;
 }
 
 struct ControlMcpTransport {
@@ -104,48 +125,102 @@ struct ControlMcpTransport {
 }
 
 impl McpTransport for ControlMcpTransport {
-    fn call(
-        &self,
+    fn call<'a>(
+        &'a self,
         host_id: Option<Uuid>,
-        service_id: &str,
-        method: &str,
+        service_id: &'a str,
+        method: &'a str,
         payload: Value,
-    ) -> Result<Value> {
-        let payload_json = serde_json::to_vec(&payload)?;
-        let endpoint = ControlEndpoint::Local(self.runtime_dir.clone());
-        let service_id = service_id.to_owned();
-        let method = method.to_owned();
-        let resp = corvid_async::task::block_on(async move {
-            endpoint
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async move {
+            let payload_json = serde_json::to_vec(&payload)?;
+            let endpoint = ControlEndpoint::Local(self.runtime_dir.clone());
+            let resp = endpoint
                 .call_remote_service(
                     Some("corvid.mcp"),
                     host_id,
-                    &service_id,
-                    &method,
+                    service_id,
+                    method,
                     payload_json,
                 )
-                .await
-        })??;
-        if !resp.ok {
-            bail!(
-                "{}: {}",
-                resp.error_code.unwrap_or_else(|| "ServiceError".into()),
-                resp.error_message
-                    .unwrap_or_else(|| "request failed".into())
-            );
-        }
-        if resp.payload_json.is_empty() {
-            return Ok(Value::Null);
-        }
-        Ok(serde_json::from_slice(&resp.payload_json)?)
+                .await?;
+            if !resp.ok {
+                bail!(
+                    "{}: {}",
+                    resp.error_code.unwrap_or_else(|| "ServiceError".into()),
+                    resp.error_message
+                        .unwrap_or_else(|| "request failed".into())
+                );
+            }
+            if resp.payload_json.is_empty() {
+                return Ok(Value::Null);
+            }
+            Ok(serde_json::from_slice(&resp.payload_json)?)
+        })
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct ProviderCatalog {
+    #[serde(default)]
     tools: Vec<Value>,
+    #[serde(default)]
     tool_routes: HashMap<String, String>,
+    #[serde(default)]
     instructions: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ActiveAgentResp {
+    #[serde(default)]
+    workspace_id: Option<Uuid>,
+    #[serde(default)]
+    pane_id: Option<Uuid>,
+    #[serde(default)]
+    live_agent_count: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct McpSessionState {
+    binding: BindingMode,
+    client_name: Option<String>,
+    client_supports_roots: bool,
+    roots: Vec<String>,
+    initialized: bool,
+    next_server_req_id: u64,
+    pending_roots_req_ids: HashSet<String>,
+    catalog: ProviderCatalog,
+    last_fingerprint: Option<String>,
+    cache_path: Option<PathBuf>,
+}
+
+impl McpSessionState {
+    fn new(binding: BindingMode, cache_path: Option<PathBuf>) -> Self {
+        Self {
+            binding,
+            client_name: None,
+            client_supports_roots: false,
+            roots: Vec::new(),
+            initialized: false,
+            next_server_req_id: 1,
+            pending_roots_req_ids: HashSet::new(),
+            catalog: ProviderCatalog::default(),
+            last_fingerprint: None,
+            cache_path,
+        }
+    }
+
+    fn alloc_roots_list_request(&mut self) -> Value {
+        let req_id = format!("corvid-roots-{}", self.next_server_req_id);
+        self.next_server_req_id += 1;
+        self.pending_roots_req_ids.insert(req_id.clone());
+        json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "roots/list",
+            "params": {}
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -161,6 +236,15 @@ fn env_uuid(key: &str) -> Option<Uuid> {
         .and_then(|v| Uuid::parse_str(&v).ok())
 }
 
+fn env_bool(key: &str) -> bool {
+    std::env::var(key).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 fn resolve_runtime_dir(runtime_override: Option<PathBuf>) -> Result<PathBuf> {
     match runtime_override {
         Some(dir) => Ok(dir),
@@ -171,56 +255,168 @@ fn resolve_runtime_dir(runtime_override: Option<PathBuf>) -> Result<PathBuf> {
     }
 }
 
-fn resolve_context(
+fn default_catalog_cache_path() -> Option<PathBuf> {
+    state_directory(StateRole::Daemon, None)
+        .ok()
+        .map(|dir| dir.join("mcp-catalog-cache.json"))
+}
+
+fn build_initial_binding(
     cli_host: Option<Uuid>,
     cli_ws: Option<Uuid>,
     env_host: Option<Uuid>,
     env_ws: Option<Uuid>,
     env_pane: Option<Uuid>,
-    cwd: Option<&str>,
-    transport: &dyn McpTransport,
-) -> ResolvedContext {
+    cwd: Option<String>,
+    shared: bool,
+) -> BindingMode {
     let host_id = cli_host.or(env_host);
-    let ws = cli_ws.or(env_ws);
-    if let Some(workspace_id) = ws {
-        return ResolvedContext {
-            bound: true,
+    if let Some(workspace_id) = cli_ws.or(env_ws) {
+        BindingMode::Pinned {
             host_id,
-            workspace_id: Some(workspace_id),
+            workspace_id,
             pane_id: env_pane,
-        };
-    }
-
-    #[derive(Deserialize)]
-    struct ActiveAgentResp {
-        workspace_id: Option<Uuid>,
-        pane_id: Option<Uuid>,
-    }
-    let query = json!({ "cwd": cwd });
-    if let Ok(val) = transport.call(None, CORVID_MCP_SERVICE_ID, "resolve_active_agent", query)
-        && let Ok(parsed) = serde_json::from_value::<ActiveAgentResp>(val)
-        && let Some(workspace_id) = parsed.workspace_id
-    {
-        return ResolvedContext {
-            bound: true,
+        }
+    } else {
+        BindingMode::Dynamic {
             host_id,
-            workspace_id: Some(workspace_id),
-            pane_id: parsed.pane_id,
-        };
-    }
-
-    ResolvedContext {
-        bound: false,
-        host_id: None,
-        workspace_id: None,
-        pane_id: None,
+            cwd,
+            shared,
+        }
     }
 }
 
-fn discover_providers(ctx: &ResolvedContext, transport: &dyn McpTransport) -> ProviderCatalog {
-    if !ctx.bound {
-        return ProviderCatalog::default();
+fn load_catalog_cache(path: &Path) -> Option<ProviderCatalog> {
+    let bytes = std::fs::read(path).ok()?;
+    let catalog: ProviderCatalog = serde_json::from_slice(&bytes).ok()?;
+    (!catalog.tools.is_empty()).then_some(catalog)
+}
+
+fn save_catalog_cache(path: &Path, catalog: &ProviderCatalog) {
+    if catalog.tools.is_empty() {
+        return;
     }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(catalog) else {
+        return;
+    };
+    let tmp = parent.join(format!(".mcp-catalog-cache.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_err() {
+        return;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn catalog_fingerprint(catalog: &ProviderCatalog) -> String {
+    serde_json::to_string(&json!({
+        "instructions": catalog.instructions,
+        "tools": catalog.tools,
+    }))
+    .unwrap_or_default()
+}
+
+fn percent_decode_bytes(input: &str) -> String {
+    let raw = input.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut idx = 0;
+    while idx < raw.len() {
+        if raw[idx] == b'%'
+            && idx + 2 < raw.len()
+            && let Ok(hex_str) = std::str::from_utf8(&raw[idx + 1..idx + 3])
+            && let Ok(byte) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(byte);
+            idx += 3;
+            continue;
+        }
+        out.push(raw[idx]);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn file_uri_to_path(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let path_part = if let Some(after_local) = rest.strip_prefix("localhost/") {
+            format!("/{after_local}")
+        } else if rest.starts_with('/') {
+            rest.to_owned()
+        } else {
+            return None;
+        };
+        let mut decoded = percent_decode_bytes(&path_part);
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            decoded.remove(0);
+        }
+        (!decoded.is_empty()).then_some(decoded)
+    } else if Path::new(trimmed).is_absolute() {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn extract_relative_path_hint(args: &Value) -> Option<String> {
+    let candidates = [
+        args.get("target")
+            .and_then(|t| t.get("relative_path"))
+            .and_then(Value::as_str),
+        args.get("steps")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|step| step.get("target"))
+            .and_then(|t| t.get("relative_path"))
+            .and_then(Value::as_str),
+        args.get("relative_path").and_then(Value::as_str),
+        args.get("path").and_then(Value::as_str),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn resolve_dynamic_agent(
+    state: &McpSessionState,
+    cwd: Option<&str>,
+    relative_path_hint: Option<&str>,
+    transport: &dyn McpTransport,
+) -> Result<ActiveAgentResp> {
+    let query = json!({
+        "cwd": cwd,
+        "roots": state.roots,
+        "client_name": state.client_name,
+        "relative_path_hint": relative_path_hint,
+    });
+    let val = transport
+        .call(None, CORVID_MCP_SERVICE_ID, "resolve_active_agent", query)
+        .await?;
+    Ok(serde_json::from_value(val)?)
+}
+
+fn agent_is_active(resp: &ActiveAgentResp) -> bool {
+    resp.workspace_id.is_some() || resp.live_agent_count.is_some_and(|count| count > 0)
+}
+
+async fn discover_live_providers(
+    host_id: Option<Uuid>,
+    transport: &dyn McpTransport,
+) -> Result<ProviderCatalog> {
     #[derive(Deserialize)]
     struct ProviderListResp {
         #[serde(default)]
@@ -238,22 +434,18 @@ fn discover_providers(ctx: &ResolvedContext, transport: &dyn McpTransport) -> Pr
         tools: Vec<Value>,
     }
 
-    let Ok(raw) = transport.call(None, CORVID_MCP_SERVICE_ID, "list_providers", json!({})) else {
-        return ProviderCatalog::default();
-    };
-    let Ok(list) = serde_json::from_value::<ProviderListResp>(raw) else {
-        return ProviderCatalog::default();
-    };
+    let raw = transport
+        .call(None, CORVID_MCP_SERVICE_ID, "list_providers", json!({}))
+        .await?;
+    let list: ProviderListResp = serde_json::from_value(raw)?;
 
     let mut catalog = ProviderCatalog::default();
     let mut instruction_blocks: Vec<String> = Vec::new();
     for provider in list.providers {
-        let Ok(resp) = transport.call(
-            ctx.host_id,
-            &provider.service_id,
-            "mcp.list_tools",
-            json!({}),
-        ) else {
+        let Ok(resp) = transport
+            .call(host_id, &provider.service_id, "mcp.list_tools", json!({}))
+            .await
+        else {
             continue;
         };
         let Ok(parsed) = serde_json::from_value::<ListToolsResp>(resp) else {
@@ -279,38 +471,189 @@ fn discover_providers(ctx: &ResolvedContext, transport: &dyn McpTransport) -> Pr
     if !instruction_blocks.is_empty() {
         catalog.instructions = Some(instruction_blocks.join("\n\n"));
     }
-    catalog
+    Ok(catalog)
 }
 
-fn handle_mcp_message(
-    msg: &Value,
-    ctx: &ResolvedContext,
-    catalog: &mut ProviderCatalog,
+async fn discover_effective_catalog(
+    state: &McpSessionState,
     transport: &dyn McpTransport,
-) -> Option<Value> {
+) -> (ProviderCatalog, bool, Option<ActiveAgentResp>) {
+    match &state.binding {
+        BindingMode::Pinned { host_id, .. } => {
+            let catalog = discover_live_providers(*host_id, transport)
+                .await
+                .unwrap_or_default();
+            if let Some(path) = &state.cache_path {
+                save_catalog_cache(path, &catalog);
+            }
+            (catalog, true, None)
+        }
+        BindingMode::Dynamic {
+            host_id,
+            cwd,
+            shared,
+        } => {
+            let active = resolve_dynamic_agent(state, cwd.as_deref(), None, transport)
+                .await
+                .ok();
+            if active.as_ref().is_some_and(agent_is_active) {
+                let catalog = discover_live_providers(*host_id, transport)
+                    .await
+                    .unwrap_or_default();
+                if let Some(path) = &state.cache_path {
+                    save_catalog_cache(path, &catalog);
+                }
+                return (catalog, true, active);
+            }
+            if *shared
+                && let Some(path) = &state.cache_path
+                && let Some(cached) = load_catalog_cache(path)
+            {
+                return (cached, false, active);
+            }
+            (ProviderCatalog::default(), false, active)
+        }
+    }
+}
+
+async fn resolve_call_context(
+    state: &McpSessionState,
+    arguments: &Value,
+    transport: &dyn McpTransport,
+) -> Result<(Option<Uuid>, Uuid, Option<Uuid>)> {
+    match &state.binding {
+        BindingMode::Pinned {
+            host_id,
+            workspace_id,
+            pane_id,
+        } => Ok((*host_id, *workspace_id, *pane_id)),
+        BindingMode::Dynamic { host_id, cwd, .. } => {
+            let hint = extract_relative_path_hint(arguments);
+            let resolved =
+                resolve_dynamic_agent(state, cwd.as_deref(), hint.as_deref(), transport).await;
+
+            if let Some(explicit_ws) = arguments
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+            {
+                let pane_id = resolved
+                    .ok()
+                    .filter(|resp| resp.workspace_id == Some(explicit_ws))
+                    .and_then(|resp| resp.pane_id);
+                return Ok((*host_id, explicit_ws, pane_id));
+            }
+
+            let Ok(resp) = resolved else {
+                bail!("corvid MCP tools are only active inside a Corvid workspace");
+            };
+            if let Some(ws) = resp.workspace_id {
+                return Ok((*host_id, ws, resp.pane_id));
+            }
+            if resp.live_agent_count.unwrap_or(0) > 1 {
+                bail!(
+                    "multiple Corvid workspaces have active agents; focus the target workspace in Corvid or pass workspace_id explicitly"
+                );
+            }
+            bail!("corvid MCP tools are only active inside a Corvid workspace")
+        }
+    }
+}
+
+fn json_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+async fn handle_mcp_message_async(
+    msg: &Value,
+    state: &mut McpSessionState,
+    transport: &dyn McpTransport,
+) -> Vec<Value> {
     let id = msg.get("id").cloned();
-    let method = msg.get("method").and_then(Value::as_str)?;
+    let method = msg.get("method").and_then(Value::as_str);
+
+    if method.is_none() {
+        if let Some(req_id) = id.as_ref().and_then(json_id_key)
+            && state.pending_roots_req_ids.remove(&req_id)
+            && let Some(roots) = msg
+                .get("result")
+                .and_then(|r| r.get("roots"))
+                .and_then(Value::as_array)
+        {
+            state.roots = roots
+                .iter()
+                .filter_map(|entry| entry.get("uri").and_then(Value::as_str))
+                .filter_map(file_uri_to_path)
+                .collect();
+            let (catalog, _, _) = discover_effective_catalog(state, transport).await;
+            let fp = catalog_fingerprint(&catalog);
+            let changed = state.last_fingerprint.as_ref() != Some(&fp);
+            state.catalog = catalog;
+            state.last_fingerprint = Some(fp);
+            if changed && state.initialized {
+                return vec![json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed"
+                })];
+            }
+        }
+        return Vec::new();
+    }
+
+    let method = method.unwrap_or_default();
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    if method == "notifications/initialized" || id.is_none() {
-        return None;
+    if method == "notifications/initialized" {
+        state.initialized = true;
+        if state.client_supports_roots {
+            return vec![state.alloc_roots_list_request()];
+        }
+        return Vec::new();
     }
-    let req_id = id?;
+    if method == "notifications/roots/list_changed" {
+        if state.client_supports_roots {
+            return vec![state.alloc_roots_list_request()];
+        }
+        return Vec::new();
+    }
+    let Some(req_id) = id else {
+        return Vec::new();
+    };
 
     let result = match method {
         "initialize" => {
-            if ctx.bound && catalog.tools.is_empty() {
-                *catalog = discover_providers(ctx, transport);
+            if let Some(name) = params
+                .get("clientInfo")
+                .and_then(|c| c.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                state.client_name = Some(name.to_owned());
             }
+            state.client_supports_roots = params
+                .get("capabilities")
+                .and_then(|c| c.get("roots"))
+                .is_some_and(|r| !r.is_null());
+
+            let (catalog, _, _) = discover_effective_catalog(state, transport).await;
+            let fp = catalog_fingerprint(&catalog);
+            state.catalog = catalog;
+            state.last_fingerprint = Some(fp);
+
             let mut init = json!({
                 "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
+                "capabilities": { "tools": { "listChanged": true } },
                 "serverInfo": {
                     "name": "corvid",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             });
-            if let Some(instructions) = &catalog.instructions
+            if let Some(instructions) = &state.catalog.instructions
                 && let Some(obj) = init.as_object_mut()
             {
                 obj.insert("instructions".to_owned(), json!(instructions));
@@ -319,102 +662,167 @@ fn handle_mcp_message(
         }
         "ping" => Ok(json!({})),
         "tools/list" => {
-            if ctx.bound {
-                *catalog = discover_providers(ctx, transport);
-            }
-            Ok(json!({ "tools": catalog.tools }))
+            let (catalog, _, _) = discover_effective_catalog(state, transport).await;
+            let fp = catalog_fingerprint(&catalog);
+            state.catalog = catalog;
+            state.last_fingerprint = Some(fp);
+            Ok(json!({ "tools": state.catalog.tools }))
         }
         "tools/call" => {
-            if !ctx.bound {
-                Err(anyhow::anyhow!(
-                    "corvid MCP tools are only active inside a Corvid workspace"
-                ))
-            } else {
-                let tool = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let arguments = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                if !catalog.tool_routes.contains_key(tool) {
-                    *catalog = discover_providers(ctx, transport);
-                }
-                match catalog.tool_routes.get(tool) {
-                    Some(service_id) => transport
-                        .call(
-                            ctx.host_id,
-                            service_id,
-                            "mcp.call_tool",
-                            json!({
-                                "name": tool,
-                                "arguments": arguments,
-                                "context": {
-                                    "host_id": ctx.host_id,
-                                    "workspace_id": ctx.workspace_id,
-                                    "pane_id": ctx.pane_id,
-                                }
+            let tool = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            match resolve_call_context(state, &arguments, transport).await {
+                Err(err) => Err(err),
+                Ok((host_id, workspace_id, pane_id)) => {
+                    if !state.catalog.tool_routes.contains_key(tool)
+                        && let Ok(live) = discover_live_providers(host_id, transport).await
+                    {
+                        if let Some(path) = &state.cache_path {
+                            save_catalog_cache(path, &live);
+                        }
+                        state.last_fingerprint = Some(catalog_fingerprint(&live));
+                        state.catalog = live;
+                    }
+                    match state.catalog.tool_routes.get(tool) {
+                        Some(service_id) => transport
+                            .call(
+                                host_id,
+                                service_id,
+                                "mcp.call_tool",
+                                json!({
+                                    "name": tool,
+                                    "arguments": arguments,
+                                    "context": {
+                                        "host_id": host_id,
+                                        "workspace_id": workspace_id,
+                                        "pane_id": pane_id,
+                                    }
+                                }),
+                            )
+                            .await
+                            .map(|value| {
+                                json!({
+                                    "content": [{
+                                        "type": "text",
+                                        "text": serde_json::to_string_pretty(&value).unwrap_or_default()
+                                    }]
+                                })
                             }),
-                        )
-                        .map(|value| {
-                            json!({
-                                "content": [{
-                                    "type": "text",
-                                    "text": serde_json::to_string_pretty(&value).unwrap_or_default()
-                                }]
-                            })
-                        }),
-                    None => Err(anyhow::anyhow!("unknown MCP tool '{tool}'")),
+                        None => Err(anyhow::anyhow!("unknown MCP tool '{tool}'")),
+                    }
                 }
             }
         }
         other => Err(anyhow::anyhow!("unknown JSON-RPC method '{other}'")),
     };
 
-    Some(match result {
+    let response = match result {
         Ok(res) => json!({ "jsonrpc": "2.0", "id": req_id, "result": res }),
         Err(err) => json!({
             "jsonrpc": "2.0",
             "id": req_id,
             "error": { "code": -32000, "message": err.to_string() }
         }),
-    })
+    };
+    vec![response]
 }
 
-fn serve_mcp_stdio(
-    reader: impl BufRead,
+fn write_json_messages(writer: &mut impl Write, messages: &[Value]) -> Result<()> {
+    for msg in messages {
+        serde_json::to_writer(&mut *writer, msg)?;
+        writeln!(writer)?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+async fn check_catalog_changed(
+    state: &mut McpSessionState,
+    transport: &dyn McpTransport,
+) -> Option<Value> {
+    if !state.initialized {
+        return None;
+    }
+    let (catalog, _, _) = discover_effective_catalog(state, transport).await;
+    let fp = catalog_fingerprint(&catalog);
+    if state.last_fingerprint.as_ref() == Some(&fp) {
+        return None;
+    }
+    state.catalog = catalog;
+    state.last_fingerprint = Some(fp);
+    Some(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/tools/list_changed"
+    }))
+}
+
+fn serve_mcp_stdio_async(
     mut writer: impl Write,
-    ctx: &ResolvedContext,
+    state: &mut McpSessionState,
     transport: &dyn McpTransport,
 ) -> Result<()> {
-    let mut catalog = discover_providers(ctx, transport);
-    for line in reader.lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(err) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("parse error: {err}") }
-                });
-                serde_json::to_writer(&mut writer, &err_resp)?;
-                writeln!(writer)?;
-                writer.flush()?;
-                continue;
+    let (line_tx, mut line_rx) = corvid_async::mpsc::channel::<io::Result<String>>(64);
+    let _reader_thread = std::thread::Builder::new()
+        .name("corvid-mcp-stdin".to_owned())
+        .spawn(move || {
+            let stdin = io::stdin().lock();
+            for line in stdin.lines() {
+                if line_tx.send_blocking(line).is_err() {
+                    break;
+                }
             }
-        };
-        if let Some(resp) = handle_mcp_message(&parsed, ctx, &mut catalog, transport) {
-            serde_json::to_writer(&mut writer, &resp)?;
-            writeln!(writer)?;
-            writer.flush()?;
+        })
+        .context("spawning MCP stdin reader thread")?;
+
+    corvid_async::task::block_on(async {
+        let mut watch = corvid_async::time::interval(CATALOG_WATCH_INTERVAL);
+        watch.set_missed_tick_behavior(corvid_async::time::MissedTickBehavior::Delay);
+        let _ = watch.tick().await;
+
+        loop {
+            corvid_async::select! {
+                incoming = line_rx.recv() => {
+                    let Some(line_res) = incoming else {
+                        break;
+                    };
+                    let line = line_res?;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let parsed: Value = match serde_json::from_str(trimmed) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let err_resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": Value::Null,
+                                "error": { "code": -32700, "message": format!("parse error: {err}") }
+                            });
+                            write_json_messages(&mut writer, &[err_resp])?;
+                            continue;
+                        }
+                    };
+                    let outgoing = handle_mcp_message_async(&parsed, state, transport).await;
+                    if !outgoing.is_empty() {
+                        write_json_messages(&mut writer, &outgoing)?;
+                    }
+                }
+                _ = watch.tick() => {
+                    if let Some(notification) = check_catalog_changed(state, transport).await {
+                        write_json_messages(&mut writer, &[notification])?;
+                    }
+                }
+            }
         }
-    }
+        Ok::<(), anyhow::Error>(())
+    })??;
     Ok(())
 }
 
@@ -611,44 +1019,39 @@ fn resolve_agent_cli_in(
     None
 }
 
-fn build_install_command(agent: McpAgent, exe_path: &Path) -> (&'static str, Vec<String>) {
+fn build_install_command(
+    agent: McpAgent,
+    exe_path: &Path,
+    shared: bool,
+) -> (&'static str, Vec<String>) {
     let exe = exe_path.to_string_lossy().into_owned();
+    let mut mcp_args = vec![exe, "mcp".to_owned()];
+    if shared {
+        mcp_args.push("--shared".to_owned());
+    }
     match agent {
-        McpAgent::Claude => (
-            "claude",
-            vec![
+        McpAgent::Claude => {
+            let mut args = vec![
                 "mcp".into(),
                 "add".into(),
                 "--scope".into(),
                 "user".into(),
                 "corvid".into(),
                 "--".into(),
-                exe,
-                "mcp".into(),
-            ],
-        ),
-        McpAgent::Codex => (
-            "codex",
-            vec![
-                "mcp".into(),
-                "add".into(),
-                "corvid".into(),
-                "--".into(),
-                exe,
-                "mcp".into(),
-            ],
-        ),
-        McpAgent::Agy => (
-            "agy",
-            vec![
-                "mcp".into(),
-                "add".into(),
-                "corvid".into(),
-                "--".into(),
-                exe,
-                "mcp".into(),
-            ],
-        ),
+            ];
+            args.extend(mcp_args);
+            ("claude", args)
+        }
+        McpAgent::Codex => {
+            let mut args = vec!["mcp".into(), "add".into(), "corvid".into(), "--".into()];
+            args.extend(mcp_args);
+            ("codex", args)
+        }
+        McpAgent::Agy => {
+            let mut args = vec!["mcp".into(), "add".into(), "corvid".into(), "--".into()];
+            args.extend(mcp_args);
+            ("agy", args)
+        }
     }
 }
 
@@ -763,10 +1166,11 @@ fn install_with_runner(
     agent: McpAgent,
     exe_path: &Path,
     no_skill: bool,
+    shared: bool,
     home: Option<&Path>,
     mut runner: impl FnMut(&str, &[String]) -> Result<AgentCliOutcome>,
 ) -> Result<String> {
-    let (program, install_args) = build_install_command(agent, exe_path);
+    let (program, install_args) = build_install_command(agent, exe_path, shared);
     let mut outcome = runner(program, &install_args)?;
     if !outcome.success && is_already_exists_error(&outcome.detail) {
         let (rm_program, rm_args) = build_uninstall_command(agent);
@@ -840,25 +1244,27 @@ pub fn run(options: McpOptions, runtime_override: Option<PathBuf>) -> Result<u32
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
-    let ctx = resolve_context(
+    let shared = options.shared || env_bool("CORVID_MCP_SHARED");
+    let binding = build_initial_binding(
         options.host_id,
         options.workspace_id,
         env_uuid("CORVID_HOST_ID"),
         env_uuid("CORVID_WORKSPACE_ID"),
         env_uuid("CORVID_PANE_ID"),
-        cwd.as_deref(),
-        &transport,
+        cwd,
+        shared,
     );
+    let mut state = McpSessionState::new(binding, default_catalog_cache_path());
 
     match options.command.unwrap_or(McpCommand::Serve) {
         McpCommand::Serve => {
-            let stdin = io::stdin().lock();
             let stdout = io::stdout().lock();
-            serve_mcp_stdio(stdin, stdout, &ctx, &transport)?;
+            serve_mcp_stdio_async(stdout, &mut state, &transport)?;
         }
         McpCommand::Status => {
             let exe = current_corvid_executable()?;
-            let catalog = discover_providers(&ctx, &transport);
+            let (catalog, live, active) =
+                corvid_async::task::block_on(discover_effective_catalog(&state, &transport))?;
             let tool_names: Vec<&str> = catalog
                 .tools
                 .iter()
@@ -866,20 +1272,41 @@ pub fn run(options: McpOptions, runtime_override: Option<PathBuf>) -> Result<u32
                 .collect();
             println!("Executable: {}", exe.display());
             println!("Runtime dir: {}", runtime_dir.display());
-            println!(
-                "Context: {}",
-                if ctx.bound {
-                    let host_label = if ctx.host_id.is_some() {
-                        "remote"
-                    } else {
-                        "local"
-                    };
-                    let pane_label = if ctx.pane_id.is_some() { "set" } else { "none" };
-                    format!("bound (host={host_label}, pane={pane_label})")
-                } else {
-                    "unbound (inactive outside Corvid)".to_owned()
+            match &state.binding {
+                BindingMode::Pinned {
+                    host_id, pane_id, ..
+                } => {
+                    let host_label = if host_id.is_some() { "remote" } else { "local" };
+                    let pane_label = if pane_id.is_some() { "set" } else { "none" };
+                    println!("Context: pinned (host={host_label}, pane={pane_label})");
                 }
-            );
+                BindingMode::Dynamic {
+                    host_id, shared, ..
+                } => {
+                    let host_label = if host_id.is_some() { "remote" } else { "local" };
+                    let live_count = active
+                        .as_ref()
+                        .and_then(|a| a.live_agent_count)
+                        .unwrap_or(0);
+                    let target_label = if active.as_ref().and_then(|a| a.workspace_id).is_some() {
+                        "resolved"
+                    } else if live_count > 1 {
+                        "ambiguous (awaiting focus/roots)"
+                    } else {
+                        "inactive outside Corvid"
+                    };
+                    let source_label = if live {
+                        "live"
+                    } else if *shared && !catalog.tools.is_empty() {
+                        "cached"
+                    } else {
+                        "none"
+                    };
+                    println!(
+                        "Context: dynamic (host={host_label}, shared={shared}, live_agents={live_count}, target={target_label}, catalog={source_label})"
+                    );
+                }
+            }
             println!(
                 "Exposed tools ({}): {}",
                 tool_names.len(),
@@ -915,14 +1342,26 @@ pub fn run(options: McpOptions, runtime_override: Option<PathBuf>) -> Result<u32
                     }
                 }))?
             );
+            println!("\nLong-lived shared MCP servers (add \"--shared\" to args):");
+            println!("  [\"{exe_str}\", \"mcp\", \"--shared\"]");
             println!("\nCodex CLI:");
             println!("  codex mcp add corvid -- \"{exe_str}\" mcp");
         }
-        McpCommand::Install { agent, no_skill } => {
+        McpCommand::Install {
+            agent,
+            no_skill,
+            shared,
+        } => {
             let exe = current_corvid_executable()?;
             let home = user_home_dir().ok();
-            let message =
-                install_with_runner(agent, &exe, no_skill, home.as_deref(), run_agent_cli)?;
+            let message = install_with_runner(
+                agent,
+                &exe,
+                no_skill,
+                shared,
+                home.as_deref(),
+                run_agent_cli,
+            )?;
             println!("{message}");
         }
         McpCommand::Uninstall { agent, no_skill } => {
@@ -942,76 +1381,118 @@ mod tests {
     type CallRecord = (Option<Uuid>, String, String, Value);
 
     struct MockTransport {
-        providers: Vec<Value>,
-        tools_by_service: HashMap<String, Value>,
-        active_agent: Option<(Uuid, Uuid)>,
+        providers: RefCell<Vec<Value>>,
+        tools_by_service: RefCell<HashMap<String, Value>>,
+        active_agent: RefCell<ActiveAgentResp>,
+        daemon_online: RefCell<bool>,
         calls: RefCell<Vec<CallRecord>>,
     }
 
-    impl McpTransport for MockTransport {
-        fn call(
-            &self,
-            host_id: Option<Uuid>,
-            service_id: &str,
-            method: &str,
-            payload: Value,
-        ) -> Result<Value> {
-            self.calls.borrow_mut().push((
-                host_id,
-                service_id.to_owned(),
-                method.to_owned(),
-                payload,
-            ));
-            match (service_id, method) {
-                (CORVID_MCP_SERVICE_ID, "resolve_active_agent") => Ok(match self.active_agent {
-                    Some((ws, pane)) => json!({ "workspace_id": ws, "pane_id": pane }),
-                    None => json!({ "workspace_id": null, "pane_id": null }),
-                }),
-                (CORVID_MCP_SERVICE_ID, "list_providers") => {
-                    Ok(json!({ "providers": self.providers }))
-                }
-                (svc, "mcp.list_tools") => self
-                    .tools_by_service
-                    .get(svc)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("missing service {svc}")),
-                (svc, "mcp.call_tool") => Ok(json!({ "routed_to": svc })),
-                _ => bail!("unexpected call {service_id}::{method}"),
+    impl MockTransport {
+        fn new(
+            providers: Vec<Value>,
+            tools_by_service: HashMap<String, Value>,
+            active_agent: Option<(Uuid, Uuid)>,
+        ) -> Self {
+            let active = match active_agent {
+                Some((ws, pane)) => ActiveAgentResp {
+                    workspace_id: Some(ws),
+                    pane_id: Some(pane),
+                    live_agent_count: Some(1),
+                },
+                None => ActiveAgentResp {
+                    workspace_id: None,
+                    pane_id: None,
+                    live_agent_count: Some(0),
+                },
+            };
+            Self {
+                providers: RefCell::new(providers),
+                tools_by_service: RefCell::new(tools_by_service),
+                active_agent: RefCell::new(active),
+                daemon_online: RefCell::new(true),
+                calls: RefCell::new(Vec::new()),
             }
+        }
+    }
+
+    impl McpTransport for MockTransport {
+        fn call<'a>(
+            &'a self,
+            host_id: Option<Uuid>,
+            service_id: &'a str,
+            method: &'a str,
+            payload: Value,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                self.calls.borrow_mut().push((
+                    host_id,
+                    service_id.to_owned(),
+                    method.to_owned(),
+                    payload.clone(),
+                ));
+                if !*self.daemon_online.borrow() {
+                    bail!("daemon socket unavailable");
+                }
+                match (service_id, method) {
+                    (CORVID_MCP_SERVICE_ID, "resolve_active_agent") => {
+                        let active = self.active_agent.borrow();
+                        Ok(json!({
+                            "workspace_id": active.workspace_id,
+                            "pane_id": active.pane_id,
+                            "live_agent_count": active.live_agent_count,
+                        }))
+                    }
+                    (CORVID_MCP_SERVICE_ID, "list_providers") => {
+                        Ok(json!({ "providers": self.providers.borrow().clone() }))
+                    }
+                    (svc, "mcp.list_tools") => self
+                        .tools_by_service
+                        .borrow()
+                        .get(svc)
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("missing service {svc}")),
+                    (svc, "mcp.call_tool") => Ok(json!({ "routed_to": svc })),
+                    _ => bail!("unexpected call {service_id}::{method}"),
+                }
+            })
         }
     }
 
     #[test]
     fn outside_corvid_exposes_no_tools_or_instructions() {
-        let transport = MockTransport {
-            providers: vec![
-                json!({ "plugin_id": "corvid.code-guide", "service_id": "code.guide.v1" }),
-            ],
-            tools_by_service: HashMap::new(),
-            active_agent: None,
-            calls: RefCell::new(Vec::new()),
-        };
-        let ctx = resolve_context(None, None, None, None, None, Some("/tmp"), &transport);
-        assert!(!ctx.bound);
+        let transport = MockTransport::new(
+            vec![json!({ "plugin_id": "corvid.code-guide", "service_id": "code.guide.v1" })],
+            HashMap::new(),
+            None,
+        );
+        let binding =
+            build_initial_binding(None, None, None, None, None, Some("/tmp".to_owned()), false);
+        let mut state = McpSessionState::new(binding, None);
 
-        let mut catalog = discover_providers(&ctx, &transport);
-        let init = handle_mcp_message(
-            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
-            &ctx,
-            &mut catalog,
-            &transport,
-        )
-        .unwrap();
-        assert!(init["result"].get("instructions").is_none());
+        corvid_async::task::block_on(async {
+            let init = handle_mcp_message_async(
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+                &mut state,
+                &transport,
+            )
+            .await
+            .pop()
+            .unwrap();
+            assert!(init["result"].get("instructions").is_none());
+            assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
 
-        let list = handle_mcp_message(
-            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-            &ctx,
-            &mut catalog,
-            &transport,
-        )
+            let list = handle_mcp_message_async(
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+                &mut state,
+                &transport,
+            )
+            .await
+            .pop()
+            .unwrap();
+            assert_eq!(list["result"]["tools"], json!([]));
+        })
         .unwrap();
-        assert_eq!(list["result"]["tools"], json!([]));
     }
 
     #[test]
@@ -1033,68 +1514,340 @@ mod tests {
                 "tools": [{ "name": "render_mermaid" }]
             }),
         );
-        let transport = MockTransport {
-            providers: vec![
+        let transport = MockTransport::new(
+            vec![
                 json!({ "plugin_id": "corvid.code-guide", "service_id": "code.guide.v1" }),
                 json!({ "plugin_id": "community.diagrams", "service_id": "diagram.preview.v1" }),
             ],
             tools_by_service,
-            active_agent: None,
-            calls: RefCell::new(Vec::new()),
-        };
-        let ctx = resolve_context(None, None, None, Some(ws), Some(pane), None, &transport);
-        assert!(ctx.bound);
+            None,
+        );
+        let binding = build_initial_binding(None, None, None, Some(ws), Some(pane), None, false);
+        let mut state = McpSessionState::new(binding, None);
 
-        let mut catalog = discover_providers(&ctx, &transport);
-        let init = handle_mcp_message(
-            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
-            &ctx,
-            &mut catalog,
-            &transport,
-        )
+        corvid_async::task::block_on(async {
+            let init = handle_mcp_message_async(
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+                &mut state,
+                &transport,
+            )
+            .await
+            .pop()
+            .unwrap();
+            let instr = init["result"]["instructions"].as_str().unwrap();
+            assert!(instr.contains("Guide instructions"));
+            assert!(instr.contains("Diagram instructions"));
+
+            let list = handle_mcp_message_async(
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+                &mut state,
+                &transport,
+            )
+            .await
+            .pop()
+            .unwrap();
+            assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2);
+
+            let call = handle_mcp_message_async(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "render_mermaid",
+                        "arguments": { "source": "graph TD; A-->B;" }
+                    }
+                }),
+                &mut state,
+                &transport,
+            )
+            .await
+            .pop()
+            .unwrap();
+            let text = call["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("diagram.preview.v1"));
+            let calls = transport.calls.borrow();
+            let last = calls.last().unwrap();
+            assert_eq!(last.1, "diagram.preview.v1");
+            assert_eq!(last.2, "mcp.call_tool");
+            assert_eq!(last.3["context"]["workspace_id"], ws.to_string());
+            assert_eq!(last.3["context"]["pane_id"], pane.to_string());
+        })
         .unwrap();
-        let instr = init["result"]["instructions"].as_str().unwrap();
-        assert!(instr.contains("Guide instructions"));
-        assert!(instr.contains("Diagram instructions"));
+    }
 
-        let list = handle_mcp_message(
-            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-            &ctx,
-            &mut catalog,
-            &transport,
-        )
-        .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2);
-
-        let call = handle_mcp_message(
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "render_mermaid",
-                    "arguments": { "source": "graph TD; A-->B;" }
-                }
+    #[test]
+    fn dynamic_mode_rebinds_and_emits_list_changed_when_corvid_starts_later() {
+        let mut tools_by_service = HashMap::new();
+        tools_by_service.insert(
+            "code.guide.v1".to_owned(),
+            json!({
+                "instructions": "Guide instructions",
+                "tools": [{ "name": "focus_code" }]
             }),
-            &ctx,
-            &mut catalog,
-            &transport,
-        )
+        );
+        let transport = MockTransport::new(
+            vec![json!({ "plugin_id": "corvid.code-guide", "service_id": "code.guide.v1" })],
+            tools_by_service,
+            None,
+        );
+        *transport.daemon_online.borrow_mut() = false;
+
+        let binding = build_initial_binding(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("/home/user".to_owned()),
+            false,
+        );
+        let mut state = McpSessionState::new(binding, None);
+
+        corvid_async::task::block_on(async {
+            let init = handle_mcp_message_async(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": { "name": "antigravity" },
+                        "capabilities": { "roots": { "listChanged": true } }
+                    }
+                }),
+                &mut state,
+                &transport,
+            )
+            .await;
+            assert_eq!(init.len(), 1);
+            assert_eq!(state.client_name.as_deref(), Some("antigravity"));
+            assert!(state.client_supports_roots);
+
+            let initialized = handle_mcp_message_async(
+                &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                &mut state,
+                &transport,
+            )
+            .await;
+            assert_eq!(initialized.len(), 1);
+            assert_eq!(initialized[0]["method"], "roots/list");
+            let roots_req_id = initialized[0]["id"].clone();
+
+            let roots_reply = handle_mcp_message_async(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": roots_req_id,
+                    "result": { "roots": [{ "uri": "file:///work/my%20repo", "name": "my repo" }] }
+                }),
+                &mut state,
+                &transport,
+            )
+            .await;
+            assert!(roots_reply.is_empty());
+            assert_eq!(state.roots, vec!["/work/my repo"]);
+
+            // Before Corvid starts, watcher sees no change.
+            assert!(check_catalog_changed(&mut state, &transport).await.is_none());
+
+            // Now Corvid starts with an active workspace/agent.
+            let ws = Uuid::new_v4();
+            let pane = Uuid::new_v4();
+            *transport.daemon_online.borrow_mut() = true;
+            *transport.active_agent.borrow_mut() = ActiveAgentResp {
+                workspace_id: Some(ws),
+                pane_id: Some(pane),
+                live_agent_count: Some(1),
+            };
+
+            let notif = check_catalog_changed(&mut state, &transport)
+                .await
+                .expect("should emit notifications/tools/list_changed");
+            assert_eq!(notif["method"], "notifications/tools/list_changed");
+
+            let list = handle_mcp_message_async(
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+                &mut state,
+                &transport,
+            )
+            .await
+            .pop()
+            .unwrap();
+            assert_eq!(list["result"]["tools"][0]["name"], "focus_code");
+
+            let call = handle_mcp_message_async(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "focus_code",
+                        "arguments": {
+                            "target": { "relative_path": "src/lib.rs", "start_line": 1, "end_line": 2 }
+                        }
+                    }
+                }),
+                &mut state,
+                &transport,
+            )
+            .await
+            .pop()
+            .unwrap();
+            assert!(call.get("result").is_some());
+            let calls = transport.calls.borrow();
+            let resolve_call = calls
+                .iter()
+                .rev()
+                .find(|(_, _, m, _)| m == "resolve_active_agent")
+                .unwrap();
+            assert_eq!(resolve_call.3["roots"], json!(["/work/my repo"]));
+            assert_eq!(resolve_call.3["client_name"], "antigravity");
+            assert_eq!(resolve_call.3["relative_path_hint"], "src/lib.rs");
+        })
         .unwrap();
-        let text = call["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("diagram.preview.v1"));
-        let calls = transport.calls.borrow();
-        let last = calls.last().unwrap();
-        assert_eq!(last.1, "diagram.preview.v1");
-        assert_eq!(last.2, "mcp.call_tool");
-        assert_eq!(last.3["context"]["workspace_id"], ws.to_string());
-        assert_eq!(last.3["context"]["pane_id"], pane.to_string());
+    }
+
+    #[test]
+    fn shared_mode_serves_cached_tools_offline_and_routes_when_daemon_returns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("mcp-catalog-cache.json");
+
+        let mut tools_by_service = HashMap::new();
+        tools_by_service.insert(
+            "code.guide.v1".to_owned(),
+            json!({
+                "instructions": "Guide instructions",
+                "tools": [{ "name": "focus_code" }]
+            }),
+        );
+        let ws = Uuid::new_v4();
+        let pane = Uuid::new_v4();
+        let transport = MockTransport::new(
+            vec![json!({ "plugin_id": "corvid.code-guide", "service_id": "code.guide.v1" })],
+            tools_by_service,
+            Some((ws, pane)),
+        );
+
+        // First run while daemon is online populates the cache.
+        let binding_online = build_initial_binding(None, None, None, None, None, None, true);
+        let mut online_state = McpSessionState::new(binding_online, Some(cache_path.clone()));
+        corvid_async::task::block_on(async {
+            let _ = handle_mcp_message_async(
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+                &mut online_state,
+                &transport,
+            )
+            .await;
+        })
+        .unwrap();
+        assert!(cache_path.exists());
+
+        // Next shared server starts before daemon is online: still exposes cached tools.
+        *transport.daemon_online.borrow_mut() = false;
+        let binding_shared = build_initial_binding(None, None, None, None, None, None, true);
+        let mut shared_state = McpSessionState::new(binding_shared, Some(cache_path));
+        corvid_async::task::block_on(async {
+            let list = handle_mcp_message_async(
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+                &mut shared_state,
+                &transport,
+            )
+            .await
+            .pop()
+            .unwrap();
+            assert_eq!(list["result"]["tools"][0]["name"], "focus_code");
+
+            // Calling while daemon is offline returns a clear error.
+            let offline_call = handle_mcp_message_async(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "focus_code", "arguments": {} }
+                }),
+                &mut shared_state,
+                &transport,
+            )
+            .await
+            .pop()
+            .unwrap();
+            assert!(offline_call.get("error").is_some());
+
+            // Once daemon starts, call succeeds dynamically.
+            *transport.daemon_online.borrow_mut() = true;
+            let live_call = handle_mcp_message_async(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": { "name": "focus_code", "arguments": {} }
+                }),
+                &mut shared_state,
+                &transport,
+            )
+            .await
+            .pop()
+            .unwrap();
+            assert!(live_call.get("result").is_some());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn dynamic_mode_exposes_tools_when_multiple_agents_active_and_reports_ambiguity_on_call() {
+        let mut tools_by_service = HashMap::new();
+        tools_by_service.insert(
+            "code.guide.v1".to_owned(),
+            json!({
+                "tools": [{ "name": "focus_code" }]
+            }),
+        );
+        let transport = MockTransport::new(
+            vec![json!({ "plugin_id": "corvid.code-guide", "service_id": "code.guide.v1" })],
+            tools_by_service,
+            None,
+        );
+        *transport.active_agent.borrow_mut() = ActiveAgentResp {
+            workspace_id: None,
+            pane_id: None,
+            live_agent_count: Some(2),
+        };
+        let binding = build_initial_binding(None, None, None, None, None, None, false);
+        let mut state = McpSessionState::new(binding, None);
+
+        corvid_async::task::block_on(async {
+            let list = handle_mcp_message_async(
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+                &mut state,
+                &transport,
+            )
+            .await
+            .pop()
+            .unwrap();
+            assert_eq!(list["result"]["tools"][0]["name"], "focus_code");
+
+            let call = handle_mcp_message_async(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "focus_code", "arguments": {} }
+                }),
+                &mut state,
+                &transport,
+            )
+            .await
+            .pop()
+            .unwrap();
+            let err_msg = call["error"]["message"].as_str().unwrap();
+            assert!(err_msg.contains("multiple Corvid workspaces"));
+        })
+        .unwrap();
     }
 
     #[test]
     fn builds_additive_agent_commands_and_installs_skill_files() {
         let exe = Path::new("/Applications/Corvid.app/Contents/MacOS/corvid");
-        let (prog, args) = build_install_command(McpAgent::Claude, exe);
+        let (prog, args) = build_install_command(McpAgent::Claude, exe, false);
         assert_eq!(prog, "claude");
         assert_eq!(
             args,
@@ -1109,9 +1862,20 @@ mod tests {
                 "mcp",
             ]
         );
-        let (agy_prog, agy_args) = build_install_command(McpAgent::Agy, exe);
+        let (agy_prog, agy_args) = build_install_command(McpAgent::Agy, exe, true);
         assert_eq!(agy_prog, "agy");
-        assert_eq!(agy_args[..4], ["mcp", "add", "corvid", "--"]);
+        assert_eq!(
+            agy_args,
+            vec![
+                "mcp",
+                "add",
+                "corvid",
+                "--",
+                "/Applications/Corvid.app/Contents/MacOS/corvid",
+                "mcp",
+                "--shared",
+            ]
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         let installed = install_skill(McpAgent::Agy, tmp.path()).unwrap();
@@ -1200,6 +1964,7 @@ mod tests {
         let message = install_with_runner(
             McpAgent::Claude,
             exe,
+            false,
             false,
             Some(tmp.path()),
             |program, args| {
