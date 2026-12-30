@@ -1503,6 +1503,7 @@ mod tests {
     async fn plugin_resume_overrides_osc_7577_and_clear_restores_fallback() -> anyhow::Result<()> {
         let layout = Layout::empty_terminal();
         let pane = layout.primary().unwrap();
+        let abs_dir = if cfg!(windows) { r"C:\tmp" } else { "/tmp" };
         let metadata = MetadataUpdates::in_memory(layout);
         let workspaces = Workspaces::new(metadata.clone());
         let term_id = Uuid::new_v4();
@@ -1520,7 +1521,7 @@ mod tests {
                     pid: std::process::id(),
                     reported_unix_secs: 1_795_543_200,
                     argv: vec!["codex".into(), "resume".into(), "thr_osc".into()],
-                    cwd: Some("/tmp".into()),
+                    cwd: Some(abs_dir.into()),
                 },
             ));
         workspaces
@@ -1539,7 +1540,7 @@ mod tests {
                 plugin_id: "corvid.ai-agents".into(),
                 pane_id: pane.pane,
                 argv: vec!["claude".into(), "--resume".into(), "ses_plugin".into()],
-                cwd: Some("/tmp".into()),
+                cwd: Some(abs_dir.into()),
                 cwd_required: true,
                 owner_pid: None,
             })
@@ -1592,7 +1593,7 @@ mod tests {
                 plugin_id: "corvid.ai-agents".into(),
                 pane_id: pane.pane,
                 argv: vec!["agy".into(), "--resume".into(), "conv_1".into()],
-                cwd: Some("/tmp".into()),
+                cwd: Some(abs_dir.into()),
                 cwd_required: true,
                 owner_pid: None,
             })
@@ -1618,7 +1619,7 @@ mod tests {
                 plugin_id: "corvid.ai-agents".into(),
                 pane_id: pane.pane,
                 argv: vec!["/bin/bash".into(), "-c".into(), "claude".into()],
-                cwd: Some("/tmp".into()),
+                cwd: Some(abs_dir.into()),
                 cwd_required: false,
                 owner_pid: None,
             })
@@ -1632,7 +1633,7 @@ mod tests {
                 plugin_id: "corvid.ai-agents".into(),
                 pane_id: pane.pane,
                 argv: vec!["agy".into(), "--resume".into(), "conv_2".into()],
-                cwd: Some("/tmp".into()),
+                cwd: Some(abs_dir.into()),
                 cwd_required: false,
                 owner_pid: None,
             })

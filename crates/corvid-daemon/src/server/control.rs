@@ -1787,7 +1787,7 @@ mod tests {
                     "--resume".to_owned(),
                     "ses_1".to_owned(),
                 ],
-                cwd: Some("/tmp".to_owned()),
+                cwd: Some(if cfg!(windows) { r"C:\tmp" } else { "/tmp" }.to_owned()),
                 cwd_required: true,
                 owner_pid: None,
             })
