@@ -31,6 +31,7 @@ struct LiveOwnerRecord {
 #[derive(Clone, Debug)]
 struct PluginOwnerLiveness {
     plugin_id: String,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pid: u32,
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     birth: Option<u64>,
