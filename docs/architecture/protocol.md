@@ -195,6 +195,7 @@ during Hello. Peer authentication follows §8.1.
 | `SnapshotWatch` | Atomic snapshot plus changes after its barrier (§9) |
 | `GetSnapshot` | Consistent one-shot snapshot (`Workspace`, `Tab`, `Pane`, `TerminalState`, `Client`); must not be followed by a separate unguarded Subscribe |
 | `GetSnapshotPolicy`, `SetSnapshotPolicy`, `ClearSnapshots` | Query/update opt-in cold scrollback policy and purge saved pane snapshots (`cold_snapshot.v1`) |
+| `ControlRegisterPaneResume`, `ControlClearPaneResume` | Register or clear a shell-free plugin-managed resume command for a live pane in the current epoch (`plugin_resume.v1`) |
 | `FocusViewTerminal` | Exact existing-client selection targeting a live `terminal_id` |
 | `RegisterClientBinding`, `UnregisterClientBinding` | Explicit single-use pairing or removal of one controller/client association; no input rights |
 | `Ping` | Link health only |

@@ -50,6 +50,7 @@ fn sample_terminal(host_id: Uuid, epoch: Uuid, term_id: Uuid) -> HubTerminalReco
             reported_unix_secs: 1_700_000_000,
             arg_count: 2,
             osc_7577: true,
+            source_plugin_id: None,
         }),
         reported_directory: None,
         execution_context: None,
@@ -57,6 +58,7 @@ fn sample_terminal(host_id: Uuid, epoch: Uuid, term_id: Uuid) -> HubTerminalReco
         program_status_observed_unix_ms: Some(1000),
         last_input_unix_ms: None,
         last_notification: None,
+        process: None,
     }
 }
 
@@ -1150,4 +1152,162 @@ fn sdk_remote_service_event_streaming_grant_scoping_and_disconnect_cleanup() {
 
     drop(stop_tx);
     server_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn host_client_roundtrips_register_and_clear_pane_resume_and_terminal_process() {
+    use std::sync::Mutex;
+
+    use corvid_extension_host::ExtensionHostMediator;
+    use corvid_protocol::ProtocolFault;
+    use corvid_protocol::wire::{
+        ClearPaneResume, RegisterPaneResume, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
+        WorkspaceListDirRequest, WorkspaceListDirResponse, WorkspaceReadFileRequest,
+        WorkspaceReadFileResponse,
+    };
+
+    #[derive(Default)]
+    struct ResumeMediator {
+        registered: Mutex<Vec<(String, RegisterPaneResume)>>,
+        cleared: Mutex<Vec<(String, ClearPaneResume)>>,
+    }
+
+    impl ExtensionHostMediator for ResumeMediator {
+        fn register_pane_resume(
+            &self,
+            caller_plugin_id: &str,
+            req: RegisterPaneResume,
+        ) -> Result<(), ProtocolFault> {
+            self.registered
+                .lock()
+                .unwrap()
+                .push((caller_plugin_id.to_owned(), req));
+            Ok(())
+        }
+
+        fn clear_pane_resume(
+            &self,
+            caller_plugin_id: &str,
+            req: ClearPaneResume,
+        ) -> Result<(), ProtocolFault> {
+            self.cleared
+                .lock()
+                .unwrap()
+                .push((caller_plugin_id.to_owned(), req));
+            Ok(())
+        }
+
+        fn workspace_read_file(
+            &self,
+            _req: WorkspaceReadFileRequest,
+        ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
+            unreachable!()
+        }
+
+        fn workspace_list_dir(
+            &self,
+            _req: WorkspaceListDirRequest,
+        ) -> Result<WorkspaceListDirResponse, ProtocolFault> {
+            unreachable!()
+        }
+
+        fn workspace_git_query(
+            &self,
+            _req: WorkspaceGitQueryRequest,
+        ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
+            unreachable!()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ext_dir = dir.path().join("ext");
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ext_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let plugin_dir = plugins_dir.join("resume-sdk-test");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.resume-sdk-test",
+            "name": "Resume SDK Test",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "resume-sdk-test" },
+            "permissions": ["read.terminals", "read.terminal_process", "action.register_resume"]
+        }"#,
+    )
+    .unwrap();
+
+    let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let mediator = Arc::new(ResumeMediator::default());
+    let (ext_server, ext_handle, _events) =
+        ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    ext_handle.set_mediator(Arc::clone(&mediator) as _);
+
+    let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
+    let (ready_tx, ready_rx) = async_channel::bounded::<()>(1);
+    let server_thread = std::thread::spawn(move || {
+        let rt = compio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let _ = ext_server.run(stop_rx, Some(ready_tx)).await;
+        });
+    });
+    ready_rx.recv_blocking().unwrap();
+
+    let perms = &[
+        PluginPermission::ReadTerminals,
+        PluginPermission::ReadTerminalProcess,
+        PluginPermission::ActionRegisterResume,
+    ];
+    let (client, _events) =
+        HostClient::connect(&ext_dir, "corvid.resume-sdk-test", "0.1.0", perms).unwrap();
+
+    let host_id = Uuid::new_v4();
+    let epoch = Uuid::new_v4();
+    let pane_id = Uuid::new_v4();
+
+    client
+        .register_pane_resume(corvid_plugin_sdk::RegisterPaneResumeRequest {
+            host_id: Some(host_id),
+            epoch,
+            pane_id,
+            argv: vec!["claude".into(), "--resume".into(), "ses_sdk".into()],
+            cwd: Some("/work".into()),
+            cwd_required: true,
+            owner_pid: Some(4242),
+        })
+        .unwrap();
+
+    let registered = mediator.registered.lock().unwrap();
+    assert_eq!(registered.len(), 1);
+    assert_eq!(registered[0].0, "corvid.resume-sdk-test");
+    assert_eq!(registered[0].1.argv, vec!["claude", "--resume", "ses_sdk"]);
+    assert_eq!(registered[0].1.owner_pid, Some(4242));
+    drop(registered);
+
+    client
+        .clear_pane_resume(corvid_plugin_sdk::ClearPaneResumeRequest {
+            host_id: Some(host_id),
+            epoch,
+            pane_id,
+        })
+        .unwrap();
+
+    let cleared = mediator.cleared.lock().unwrap();
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(cleared[0].1.pane_id, pane_id.to_string());
+
+    drop(client);
+    drop(stop_tx);
+    let _ = server_thread.join();
 }

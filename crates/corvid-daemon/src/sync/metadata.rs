@@ -8,7 +8,9 @@ use anyhow::{Result, bail, ensure};
 use corvid_async::watch;
 use corvid_core::layout::Layout;
 use corvid_core::layout::Location;
-use corvid_protocol::wire::{ProgramResumeInfo, ProgramStatus, TerminalExitStatus};
+use corvid_protocol::wire::{
+    ProgramResumeInfo, ProgramStatus, TerminalExitStatus, TerminalProcessInfo,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::platform::{StateDirectory, StateLock};
@@ -37,6 +39,8 @@ struct Stored {
     layout: Arc<Layout>,
     #[serde(default, skip_serializing_if = "is_empty_program_resumes")]
     program_resumes: Arc<BTreeMap<Uuid, SavedProgramResume>>,
+    #[serde(default, skip_serializing_if = "is_empty_plugin_resumes")]
+    plugin_resumes: Arc<BTreeMap<Uuid, SavedPluginResume>>,
     #[serde(default, skip_serializing_if = "is_empty_auto_restore_guards")]
     auto_restore_guards: Arc<BTreeMap<Uuid, AutoRestoreGuard>>,
     #[serde(default, skip_serializing_if = "is_empty_recent_commands")]
@@ -44,6 +48,10 @@ struct Stored {
 }
 
 fn is_empty_program_resumes(map: &Arc<BTreeMap<Uuid, SavedProgramResume>>) -> bool {
+    map.is_empty()
+}
+
+fn is_empty_plugin_resumes(map: &Arc<BTreeMap<Uuid, SavedPluginResume>>) -> bool {
     map.is_empty()
 }
 
@@ -111,7 +119,54 @@ impl SavedProgramResume {
             reported_unix_secs: self.reported_unix_secs,
             arg_count: u32::try_from(self.argv.len()).unwrap_or(u32::MAX),
             osc_7577: true,
+            source_plugin_id: None,
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct SavedPluginResume {
+    pub(crate) plugin_id: String,
+    pub(crate) argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cwd: Option<String>,
+    #[serde(default)]
+    pub(crate) cwd_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_uid: Option<u32>,
+    pub(crate) reported_unix_secs: u64,
+}
+
+impl SavedPluginResume {
+    pub(crate) fn matches_current_user(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.owner_uid
+                .is_none_or(|uid| uid == nix::unistd::geteuid().as_raw())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.owner_uid;
+            true
+        }
+    }
+
+    pub(crate) fn to_saved_program_resume(&self) -> SavedProgramResume {
+        SavedProgramResume {
+            argv: self.argv.clone(),
+            cwd: self.cwd.clone(),
+            cwd_required: self.cwd_required,
+            owner_uid: self.owner_uid,
+            reported_unix_secs: self.reported_unix_secs,
+        }
+    }
+
+    pub(crate) fn summary(&self) -> ProgramResumeInfo {
+        let mut summary = self.to_saved_program_resume().summary();
+        summary.osc_7577 = false;
+        let plugin_id = sanitize_bounded_display(&self.plugin_id, 128);
+        summary.source_plugin_id = (!plugin_id.is_empty()).then_some(plugin_id);
+        summary
     }
 }
 
@@ -132,6 +187,7 @@ impl Stored {
         Self {
             layout: Arc::new(layout),
             program_resumes: Arc::default(),
+            plugin_resumes: Arc::default(),
             auto_restore_guards: Arc::default(),
             recent_commands: Arc::default(),
         }
@@ -140,6 +196,7 @@ impl Stored {
     fn same_revision(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.layout, &other.layout)
             && Arc::ptr_eq(&self.program_resumes, &other.program_resumes)
+            && Arc::ptr_eq(&self.plugin_resumes, &other.plugin_resumes)
             && Arc::ptr_eq(&self.auto_restore_guards, &other.auto_restore_guards)
             && Arc::ptr_eq(&self.recent_commands, &other.recent_commands)
     }
@@ -220,6 +277,7 @@ pub(crate) struct DisplayLayout {
     pub(crate) reported_directories: Arc<HashMap<Uuid, corvid_protocol::wire::ReportedDirectory>>,
     pub(crate) execution_contexts: Arc<HashMap<Uuid, corvid_protocol::wire::ExecutionContext>>,
     pub(crate) user_vars: Arc<HashMap<Uuid, Vec<corvid_protocol::wire::UserVar>>>,
+    pub(crate) processes: Arc<HashMap<Uuid, TerminalProcessInfo>>,
 }
 
 #[derive(Clone)]
@@ -234,8 +292,83 @@ impl MetadataUpdates {
         self.1.subscribe()
     }
 
+    #[cfg(test)]
     pub(crate) fn saved_program_resume(&self, pane: Uuid) -> Option<SavedProgramResume> {
         self.0.borrow().program_resumes.get(&pane).cloned()
+    }
+
+    pub(crate) fn effective_resume(&self, pane: Uuid) -> Option<SavedProgramResume> {
+        let stored = self.0.borrow();
+        if let Some(plugin) = stored
+            .plugin_resumes
+            .get(&pane)
+            .filter(|resume| resume.matches_current_user() && !resume.argv.is_empty())
+        {
+            return Some(plugin.to_saved_program_resume());
+        }
+        stored
+            .program_resumes
+            .get(&pane)
+            .filter(|resume| resume.matches_current_user() && !resume.argv.is_empty())
+            .cloned()
+    }
+
+    pub(crate) fn effective_resume_summary(&self, pane: Uuid) -> Option<ProgramResumeInfo> {
+        let stored = self.0.borrow();
+        if let Some(plugin) = stored
+            .plugin_resumes
+            .get(&pane)
+            .filter(|resume| resume.matches_current_user() && !resume.argv.is_empty())
+        {
+            return Some(plugin.summary());
+        }
+        stored
+            .program_resumes
+            .get(&pane)
+            .filter(|resume| resume.matches_current_user() && !resume.argv.is_empty())
+            .map(SavedProgramResume::summary)
+    }
+
+    pub(crate) fn observe_plugin_resume(
+        &self,
+        location: Location,
+        resume: SavedPluginResume,
+    ) -> bool {
+        let mut changed = false;
+        self.0.send_if_modified(|stored| {
+            if !stored.layout.contains(location) {
+                return false;
+            }
+            if stored.plugin_resumes.get(&location.pane) == Some(&resume) {
+                return false;
+            }
+            Arc::make_mut(&mut stored.plugin_resumes).insert(location.pane, resume);
+            if stored.auto_restore_guards.contains_key(&location.pane) {
+                Arc::make_mut(&mut stored.auto_restore_guards).remove(&location.pane);
+            }
+            changed = true;
+            true
+        });
+        changed
+    }
+
+    pub(crate) fn clear_plugin_resume(&self, pane: Uuid, expected_plugin_id: Option<&str>) -> bool {
+        let mut changed = false;
+        self.0.send_if_modified(|stored| {
+            let Some(existing) = stored.plugin_resumes.get(&pane) else {
+                return false;
+            };
+            if expected_plugin_id.is_some_and(|expected| existing.plugin_id != expected) {
+                return false;
+            }
+            Arc::make_mut(&mut stored.plugin_resumes).remove(&pane);
+            if stored.auto_restore_guards.contains_key(&pane) {
+                Arc::make_mut(&mut stored.auto_restore_guards).remove(&pane);
+            }
+            changed = true;
+            true
+        });
+        changed
     }
 
     pub(crate) fn auto_restore_guard(&self, pane: Uuid) -> Option<AutoRestoreGuard> {
@@ -328,12 +461,16 @@ impl MetadataUpdates {
         let mut changed = false;
         self.0.send_if_modified(|stored| {
             let had_7577 = stored.program_resumes.contains_key(&pane);
+            let had_plugin = stored.plugin_resumes.contains_key(&pane);
             let had_guard = stored.auto_restore_guards.contains_key(&pane);
-            if !had_7577 && !had_guard {
+            if !had_7577 && !had_plugin && !had_guard {
                 return false;
             }
             if had_7577 {
                 Arc::make_mut(&mut stored.program_resumes).remove(&pane);
+            }
+            if had_plugin {
+                Arc::make_mut(&mut stored.plugin_resumes).remove(&pane);
             }
             if had_guard {
                 Arc::make_mut(&mut stored.auto_restore_guards).remove(&pane);
@@ -348,6 +485,11 @@ impl MetadataUpdates {
         let stored = self.0.borrow();
         let mut summaries = HashMap::new();
         for (&pane, resume) in stored.program_resumes.iter() {
+            if resume.matches_current_user() && !resume.argv.is_empty() {
+                summaries.insert(pane, resume.summary());
+            }
+        }
+        for (&pane, resume) in stored.plugin_resumes.iter() {
             if resume.matches_current_user() && !resume.argv.is_empty() {
                 summaries.insert(pane, resume.summary());
             }
@@ -370,6 +512,7 @@ impl MetadataUpdates {
             reported_directories: Arc::default(),
             execution_contexts: Arc::default(),
             user_vars: Arc::default(),
+            processes: Arc::default(),
         };
         Self(updates, watch::channel(display).0, flush)
     }
@@ -465,6 +608,17 @@ impl MetadataUpdates {
         });
     }
 
+    pub(crate) fn publish_process(&self, pane: Uuid, process: Option<TerminalProcessInfo>) {
+        self.1.send_modify(|display| {
+            let all_processes = Arc::make_mut(&mut display.processes);
+            if let Some(process) = process {
+                all_processes.insert(pane, process);
+            } else {
+                all_processes.remove(&pane);
+            }
+        });
+    }
+
     pub(crate) fn display(&self) -> DisplayLayout {
         self.1.borrow().clone()
     }
@@ -490,6 +644,13 @@ impl MetadataUpdates {
                 .any(|pane| !panes.contains(pane))
             {
                 Arc::make_mut(&mut stored.program_resumes).retain(|pane, _| panes.contains(pane));
+            }
+            if stored
+                .plugin_resumes
+                .keys()
+                .any(|pane| !panes.contains(pane))
+            {
+                Arc::make_mut(&mut stored.plugin_resumes).retain(|pane, _| panes.contains(pane));
             }
             if stored
                 .auto_restore_guards

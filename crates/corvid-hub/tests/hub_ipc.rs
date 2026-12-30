@@ -54,6 +54,7 @@ fn sample_terminal(
         program_status_observed_unix_ms: Some(1234),
         last_input_unix_ms: None,
         last_notification: None,
+        process: None,
     }
 }
 
@@ -99,6 +100,7 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
             reported_unix_secs: 1_700_000_000,
             arg_count: 2,
             osc_7577: true,
+            source_plugin_id: None,
         }),
         reported_directory: None,
         execution_context: None,
@@ -106,6 +108,7 @@ async fn hub_server_serves_queries_event_bus_and_safe_actions_while_rejecting_in
         program_status_observed_unix_ms: None,
         last_input_unix_ms: None,
         last_notification: None,
+        process: None,
     };
     handle.upsert_host_snapshot(
         host_a,

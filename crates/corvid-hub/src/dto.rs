@@ -165,6 +165,8 @@ pub struct ProgramResumeSummary {
     pub reported_unix_secs: u64,
     pub arg_count: u32,
     pub osc_7577: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_plugin_id: Option<String>,
 }
 
 impl From<corvid_protocol::wire::ProgramResumeInfo> for ProgramResumeSummary {
@@ -175,6 +177,28 @@ impl From<corvid_protocol::wire::ProgramResumeInfo> for ProgramResumeSummary {
             reported_unix_secs: value.reported_unix_secs,
             arg_count: value.arg_count,
             osc_7577: value.osc_7577,
+            source_plugin_id: value.source_plugin_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalProcessInfo {
+    pub pid: u32,
+    pub executable: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+impl From<corvid_protocol::wire::TerminalProcessInfo> for TerminalProcessInfo {
+    fn from(value: corvid_protocol::wire::TerminalProcessInfo) -> Self {
+        Self {
+            pid: value.pid,
+            executable: value.executable,
+            argv: value.argv,
+            cwd: value.cwd,
         }
     }
 }
@@ -316,6 +340,8 @@ pub struct TerminalInfo {
     pub last_input_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_notification: Option<TerminalNotificationObservationSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<TerminalProcessInfo>,
 }
 
 impl From<HubTerminalRecord> for TerminalInfo {
@@ -350,6 +376,7 @@ impl From<HubTerminalRecord> for TerminalInfo {
             last_notification: value
                 .last_notification
                 .map(TerminalNotificationObservationSummary::from),
+            process: value.process.map(TerminalProcessInfo::from),
         }
     }
 }
@@ -453,6 +480,7 @@ mod tests {
                     reported_unix_secs: 100,
                     arg_count: 1,
                     osc_7577: true,
+                    source_plugin_id: None,
                 }),
                 reported_directory: Some(corvid_protocol::wire::ReportedDirectory {
                     host: None,
@@ -474,6 +502,7 @@ mod tests {
                 program_status_observed_unix_ms: Some(123),
                 last_input_unix_ms: Some(456),
                 last_notification: None,
+                process: None,
             },
         ));
         let term_json = serde_json::to_string(&term_event).unwrap();

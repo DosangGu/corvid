@@ -56,6 +56,7 @@ pub fn extract_host_snapshot_from_entities<'a>(
                 program_status_observed_unix_ms: projected_terminal.program_status_observed_unix_ms,
                 last_input_unix_ms: projected_terminal.last_input_unix_ms,
                 last_notification: projected_terminal.last_notification,
+                process: projected_terminal.process,
             },
         );
     }

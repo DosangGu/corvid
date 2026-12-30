@@ -1200,6 +1200,7 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
+            processes: Default::default(),
         };
         let motion = HeaderMotion::default();
         let mut terminal = vt100::Parser::new(outer.rows, outer.cols, 0);
@@ -1235,6 +1236,7 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
+            processes: Default::default(),
         };
         let motion = HeaderMotion::default();
         let view = Composition::new(outer, &layout, second, None, Some(&display));
@@ -1409,6 +1411,7 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
+            processes: Default::default(),
         };
         let view = Composition::new(outer, &layout, top_right, None, Some(&display));
         let ansi = view.paint(
@@ -1455,6 +1458,7 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
+            processes: Default::default(),
         };
         let motion = HeaderMotion::default();
 
@@ -1493,6 +1497,7 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
+            processes: Default::default(),
         };
         let running_view = Composition::new(outer, &layout, location, None, Some(&running_display));
         assert_eq!(running_view.tabs[0].title, "Shell");
@@ -1541,6 +1546,7 @@ mod tests {
             reported_directories: Default::default(),
             execution_contexts: Default::default(),
             user_vars: Default::default(),
+            processes: Default::default(),
         };
         let outer = Viewport::new(100, 12).unwrap();
         let view = Composition::new(outer, &layout, plugin_loc, None, Some(&display));

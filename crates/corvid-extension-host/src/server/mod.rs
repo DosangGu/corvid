@@ -300,6 +300,28 @@ pub trait ExtensionHostMediator: Send + Sync {
         ))
     }
 
+    fn register_pane_resume(
+        &self,
+        _plugin_id: &str,
+        _req: corvid_protocol::wire::RegisterPaneResume,
+    ) -> Result<(), ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "plugin pane resume registration is unavailable on this host",
+        ))
+    }
+
+    fn clear_pane_resume(
+        &self,
+        _plugin_id: &str,
+        _req: corvid_protocol::wire::ClearPaneResume,
+    ) -> Result<(), ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "plugin pane resume clearing is unavailable on this host",
+        ))
+    }
+
     fn workspace_read_file(
         &self,
         req: WorkspaceReadFileRequest,
@@ -334,6 +356,28 @@ impl ExtensionHostMediator for UnavailableMediator {
         Err(ProtocolFault::new(
             "UnsupportedCapability",
             "opening plugin panes is unavailable on this host",
+        ))
+    }
+
+    fn register_pane_resume(
+        &self,
+        _plugin_id: &str,
+        _req: corvid_protocol::wire::RegisterPaneResume,
+    ) -> Result<(), ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "plugin pane resume registration is unavailable on this host",
+        ))
+    }
+
+    fn clear_pane_resume(
+        &self,
+        _plugin_id: &str,
+        _req: corvid_protocol::wire::ClearPaneResume,
+    ) -> Result<(), ProtocolFault> {
+        Err(ProtocolFault::new(
+            "UnsupportedCapability",
+            "plugin pane resume clearing is unavailable on this host",
         ))
     }
 

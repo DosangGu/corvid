@@ -443,6 +443,44 @@ impl ControlEndpoint {
         }
     }
 
+    pub async fn register_pane_resume(
+        &self,
+        req: corvid_protocol::wire::ControlRegisterPaneResume,
+    ) -> Result<()> {
+        match self
+            .request_control_exchange(
+                corvid_protocol::PLUGIN_RESUME_CAPABILITY,
+                "target host daemon does not support plugin pane resume registration",
+                COMMAND_TIMEOUT,
+                None,
+                Body::ControlRegisterPaneResume(req),
+            )
+            .await?
+        {
+            Body::Pong(_) => Ok(()),
+            _ => bail!("unexpected response to ControlRegisterPaneResume"),
+        }
+    }
+
+    pub async fn clear_pane_resume(
+        &self,
+        req: corvid_protocol::wire::ControlClearPaneResume,
+    ) -> Result<()> {
+        match self
+            .request_control_exchange(
+                corvid_protocol::PLUGIN_RESUME_CAPABILITY,
+                "target host daemon does not support plugin pane resume clearing",
+                COMMAND_TIMEOUT,
+                None,
+                Body::ControlClearPaneResume(req),
+            )
+            .await?
+        {
+            Body::Pong(_) => Ok(()),
+            _ => bail!("unexpected response to ControlClearPaneResume"),
+        }
+    }
+
     pub async fn subscribe_remote_service_stream(
         &self,
         caller_plugin_id: Option<&str>,

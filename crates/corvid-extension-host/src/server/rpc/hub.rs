@@ -36,9 +36,10 @@ fn hub_event_host_id(event: &corvid_hub::HubEvent) -> Uuid {
 fn redact_hub_events(
     events: Vec<corvid_hub::HubEvent>,
     allow_user_vars: bool,
+    allow_terminal_process: bool,
     allowed_hosts: Option<&BTreeSet<Uuid>>,
 ) -> Vec<corvid_hub::HubEvent> {
-    if allow_user_vars && allowed_hosts.is_none() {
+    if allow_user_vars && allow_terminal_process && allowed_hosts.is_none() {
         return events;
     }
     events
@@ -47,8 +48,15 @@ fn redact_hub_events(
             allowed_hosts.is_none_or(|allowed| allowed.contains(&hub_event_host_id(event)))
         })
         .map(|event| match event {
-            corvid_hub::HubEvent::TerminalUpserted(mut term) if !allow_user_vars => {
-                term.user_vars.clear();
+            corvid_hub::HubEvent::TerminalUpserted(mut term)
+                if !allow_user_vars || !allow_terminal_process =>
+            {
+                if !allow_user_vars {
+                    term.user_vars.clear();
+                }
+                if !allow_terminal_process {
+                    term.process = None;
+                }
                 corvid_hub::HubEvent::TerminalUpserted(term)
             }
             other => other,
@@ -151,6 +159,12 @@ pub(super) fn list_hub_terminals(ctx: &RpcContext<'_>, query: ListHubTerminals) 
         ctx.granted,
         PluginPermission::ReadUserVars,
     );
+    let allow_terminal_process = has_hub_perm(
+        ctx.handle,
+        ctx.plugin_id,
+        ctx.granted,
+        PluginPermission::ReadTerminalProcess,
+    );
     let raw_terminals: Vec<_> = hub
         .terminals(filter)
         .into_iter()
@@ -158,6 +172,9 @@ pub(super) fn list_hub_terminals(ctx: &RpcContext<'_>, query: ListHubTerminals) 
         .map(|mut term| {
             if !allow_user_vars {
                 term.user_vars.clear();
+            }
+            if !allow_terminal_process {
+                term.process = None;
             }
             hub_wire::terminal_to_wire(&term)
         })
@@ -278,6 +295,12 @@ pub(super) fn subscribe_hub_events(
         ctx.granted,
         PluginPermission::ReadUserVars,
     );
+    let allow_terminal_process = has_hub_perm(
+        ctx.handle,
+        ctx.plugin_id,
+        ctx.granted,
+        PluginPermission::ReadTerminalProcess,
+    );
     let pid = ctx.plugin_id.to_owned();
     let allowed_hosts = ctx.handle.with_state(move |inner| {
         inner
@@ -292,7 +315,12 @@ pub(super) fn subscribe_hub_events(
     }
 
     let (sub_id, rx, initial) = hub.subscribe(&requested_topics, sub.replay_initial);
-    let initial = redact_hub_events(initial, allow_user_vars, allowed_hosts.as_ref());
+    let initial = redact_hub_events(
+        initial,
+        allow_user_vars,
+        allow_terminal_process,
+        allowed_hosts.as_ref(),
+    );
     let sub_id_cell = Arc::new(AtomicU64::new(sub_id));
     let mut initial_batches =
         hub_wire::chunk_hub_event_batches(&initial, MAX_HUB_EVENTS_PER_BATCH).into_iter();
@@ -306,6 +334,7 @@ pub(super) fn subscribe_hub_events(
         rx,
         remaining_initial,
         allow_user_vars,
+        allow_terminal_process,
         allowed_hosts,
     );
     *ctx.hub_sub = Some((hub, sub_id_cell, forward_task));
@@ -321,6 +350,7 @@ fn spawn_hub_forwarder(
     mut rx: corvid_hub::service::HubEventReceiver,
     remaining_initial: Vec<HubEventBatch>,
     allow_user_vars: bool,
+    allow_terminal_process: bool,
     allowed_hosts: Option<BTreeSet<Uuid>>,
 ) -> corvid_async::task::JoinHandle<()> {
     corvid_async::task::spawn(async move {
@@ -336,7 +366,12 @@ fn spawn_hub_forwarder(
         while let Some(ev) = rx.recv().await {
             match ev {
                 SubscriberEvent::Batch(batch) => {
-                    let batch = redact_hub_events(batch, allow_user_vars, allowed_hosts.as_ref());
+                    let batch = redact_hub_events(
+                        batch,
+                        allow_user_vars,
+                        allow_terminal_process,
+                        allowed_hosts.as_ref(),
+                    );
                     for wire_batch in
                         hub_wire::chunk_hub_event_batches(&batch, MAX_HUB_EVENTS_PER_BATCH)
                     {
@@ -354,8 +389,12 @@ fn spawn_hub_forwarder(
                     forward_hub.unsubscribe(old_id);
                     let (new_id, new_rx, resync_initial) =
                         forward_hub.subscribe(&forward_topics, true);
-                    let resync_initial =
-                        redact_hub_events(resync_initial, allow_user_vars, allowed_hosts.as_ref());
+                    let resync_initial = redact_hub_events(
+                        resync_initial,
+                        allow_user_vars,
+                        allow_terminal_process,
+                        allowed_hosts.as_ref(),
+                    );
                     forward_sub_id.store(new_id, Ordering::Release);
                     rx = new_rx;
                     for wire_batch in

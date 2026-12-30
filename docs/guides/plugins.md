@@ -53,9 +53,12 @@ Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.j
   - `action.launch_pane`: Allows a plugin to request launching a validated command directly into a new tab or split pane (`HostClient::launch_pane` / `HostClient::launch_pane_async`).
   - `ui.surface`: Allows a plugin to open an independent surface window and focus Desktop targets.
   - `ui.notifications`: Allows a plugin to request host-mediated native OS notifications (`HostClient::notify`, `HostClient::notify_async`) and dismissals (`HostClient::dismiss_notification`, `HostClient::dismiss_notification_async`) via `PluginNotification` and `PluginNotificationAction` (`FocusTerminal` or `InvokeAction`). Corvid Desktop namespaces notification IDs per plugin (`plugin:<plugin_id>:<id>`), enforces permission, validation, and rate limits (10 notifications per 10 seconds) in `ExtensionServer`, and gates delivery through **Settings → Notifications → Plugin notifications**.
-- **Native OSC terminal state permissions**:
+- **Native OSC terminal state & resume permissions**:
   - `read.terminals`: Grants `list_terminals` / `HubTopic::Terminals`, exposing normalized per-pane native OSC state (`program_status`, sanitized `program_resume`, `reported_directory`, `execution_context`) for both live terminals and empty rebooted panes carrying persisted resume metadata (`is_live = false`, `terminal_id = null`).
   - `read.user_vars`: Required *in addition to* `read.terminals` to receive `OSC 1337;SetUserVar` entries; otherwise `ExtensionServer` strips `user_vars` on both queries and event streams.
+  - `read.terminal_process`: Required *in addition to* `read.terminals` to receive foreground process metadata (`TerminalInfo.process`); otherwise `ExtensionServer` strips `process` on both queries and event streams.
+  - `action.register_resume`: Allows a plugin to register or clear a validated, shell-free resume command (`HostClient::register_pane_resume` / `clear_pane_resume`) for a live pane in the current epoch, taking priority over `OSC 7577`.
+  - `sandbox.read_home_subdirs`: Optional manifest `sandbox` list of bounded relative subdirectories under `$HOME` (`%USERPROFILE%` on Windows) mounted read-only (rejecting `..`, absolute paths, and sensitive credential directories such as `.ssh`, `.gnupg`, `.aws`).
   - `storage.private`: Grants isolated per-plugin private persistence via `HostClient::storage_get` / `storage_set` / `storage_delete`.
   - Bundled `corvid.ai-agents` uses `read.terminals`, `read.user_vars`, and `storage.private` to track/persist AI-agent `SavedSession` records (`OSC 7501 session=` and `SetUserVar`) and expose unified `list_resumable_sessions`, `list_saved_sessions`, `resolve_pane_resume`, and `forget_saved_session` on `ai.sessions.v1`.
 

@@ -318,6 +318,20 @@ pub(crate) struct OpenPluginPaneSpec {
     pub(crate) split_axis: corvid_core::layout::Axis,
 }
 
+pub(crate) struct RegisterPluginResumeSpec {
+    pub(crate) plugin_id: String,
+    pub(crate) pane_id: Uuid,
+    pub(crate) argv: Vec<String>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) cwd_required: bool,
+    pub(crate) owner_pid: Option<u32>,
+}
+
+pub(crate) struct ClearPluginResumeSpec {
+    pub(crate) plugin_id: String,
+    pub(crate) pane_id: Uuid,
+}
+
 impl Workspaces {
     pub(crate) async fn open_plugin_pane(&self, spec: OpenPluginPaneSpec) -> Reply<Location> {
         self.registry
@@ -328,6 +342,33 @@ impl Workspaces {
     pub(crate) fn open_plugin_pane_blocking(&self, spec: OpenPluginPaneSpec) -> Reply<Location> {
         self.registry
             .request_blocking(move |registry| apply_open_plugin_pane(registry, spec))
+            .unwrap_or_else(|| Err(ProtocolFault::new("Offline", "workspace registry stopped")))
+    }
+
+    pub(crate) async fn register_plugin_resume(&self, spec: RegisterPluginResumeSpec) -> Reply<()> {
+        self.registry
+            .request(move |registry| apply_register_plugin_resume(registry, spec))
+            .await
+    }
+
+    pub(crate) fn register_plugin_resume_blocking(
+        &self,
+        spec: RegisterPluginResumeSpec,
+    ) -> Reply<()> {
+        self.registry
+            .request_blocking(move |registry| apply_register_plugin_resume(registry, spec))
+            .unwrap_or_else(|| Err(ProtocolFault::new("Offline", "workspace registry stopped")))
+    }
+
+    pub(crate) async fn clear_plugin_resume(&self, spec: ClearPluginResumeSpec) -> Reply<()> {
+        self.registry
+            .request(move |registry| apply_clear_plugin_resume(registry, spec))
+            .await
+    }
+
+    pub(crate) fn clear_plugin_resume_blocking(&self, spec: ClearPluginResumeSpec) -> Reply<()> {
+        self.registry
+            .request_blocking(move |registry| apply_clear_plugin_resume(registry, spec))
             .unwrap_or_else(|| Err(ProtocolFault::new("Offline", "workspace registry stopped")))
     }
 
@@ -568,7 +609,7 @@ impl Workspaces {
         }
     }
 
-    async fn transaction<T: Send + 'static>(
+    pub(crate) async fn transaction<T: Send + 'static>(
         &self,
         apply: impl FnOnce(&mut Registry, &Self) -> T + Send + 'static,
     ) -> T {
@@ -1956,6 +1997,11 @@ impl Registry {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_test_terminal(&mut self, id: Uuid, location: Location) {
+        self.terminals.insert(id, location);
+    }
+
     pub(crate) fn register_program_resume_terminal(&mut self, id: Uuid, pty_root_pid: Option<u32>) {
         self.program_resumes.register_terminal(id, pty_root_pid);
     }
@@ -2031,6 +2077,11 @@ impl Registry {
             self.record_cwd(id, &cwd, CwdSource::ProcessDirectory);
         }
 
+        if let Some(process) = obs.process {
+            self.metadata.publish_process(location.pane, process);
+            emit_terminal = true;
+        }
+
         if !obs.program_resume_events.is_empty()
             || (obs.sweep_program_resumes && self.program_resumes.has_records(id))
         {
@@ -2070,21 +2121,31 @@ impl Registry {
             {
                 next_resume = Some(updated);
             }
+            let mut meta_changed = false;
             if let Some(updated) = next_resume {
-                let next_summary = updated.as_ref().map(|saved| saved.summary());
-                let meta_changed = if explicit_clear && updated.is_none() {
+                meta_changed |= if explicit_clear && updated.is_none() {
+                    self.program_resumes.clear_plugin_owner(id, None);
                     self.metadata.clear_program_resume(location.pane)
                 } else {
                     self.metadata.observe_program_resume(location, updated)
                 };
-                if next_summary != program_resume {
-                    self.metadata
-                        .publish_program_resume(location.pane, next_summary);
-                    emit_terminal = true;
-                }
-                if meta_changed {
-                    emit_layout = true;
-                }
+            }
+            if obs.sweep_program_resumes
+                && let Some(expired_plugin_id) =
+                    self.program_resumes.sweep_exited_plugin_owner(id, now)
+            {
+                meta_changed |= self
+                    .metadata
+                    .clear_plugin_resume(location.pane, Some(&expired_plugin_id));
+            }
+            let next_summary = self.metadata.effective_resume_summary(location.pane);
+            if next_summary != program_resume {
+                self.metadata
+                    .publish_program_resume(location.pane, next_summary);
+                emit_terminal = true;
+            }
+            if meta_changed {
+                emit_layout = true;
             }
         }
 
@@ -2254,7 +2315,8 @@ impl Registry {
                 .publish_reported_directory(location.pane, None);
             self.metadata.publish_execution_context(location.pane, None);
             self.metadata.publish_user_vars(location.pane, Vec::new());
-            if clear_resume {
+            self.metadata.publish_process(location.pane, None);
+            if clear_resume || clean_exit {
                 self.metadata.clear_program_resume(location.pane);
             }
             if self.titles.contains_key(&location.pane) {
@@ -2458,6 +2520,7 @@ pub(crate) struct RegistryObservation {
     pub(crate) execution_context: Option<Option<corvid_protocol::wire::ExecutionContext>>,
     pub(crate) user_vars: Option<Vec<corvid_protocol::wire::UserVar>>,
     pub(crate) cwd: Option<PathBuf>,
+    pub(crate) process: Option<Option<corvid_protocol::wire::TerminalProcessInfo>>,
     pub(crate) notifications: Vec<corvid_protocol::wire::TerminalNotification>,
     pub(crate) program_resume_events: Vec<corvid_vt::ProgramResumeEvent>,
     pub(crate) sweep_program_resumes: bool,
@@ -2472,6 +2535,7 @@ impl RegistryObservation {
             && self.execution_context.is_none()
             && self.user_vars.is_none()
             && self.cwd.is_none()
+            && self.process.is_none()
             && self.notifications.is_empty()
             && self.program_resume_events.is_empty()
             && !self.sweep_program_resumes
@@ -2504,6 +2568,7 @@ impl Registry {
             program_status_observed_unix_ms: obs.and_then(|o| o.program_status_observed_unix_ms),
             last_input_unix_ms: obs.and_then(|o| o.last_input_unix_ms),
             last_notification: obs.and_then(|o| o.last_notification.clone()),
+            process: display.processes.get(&location.pane).cloned(),
         };
         Some((
             Group::Terminal(id),
@@ -2684,6 +2749,221 @@ fn first_pane_in_workspace(workspace: &corvid_core::layout::Workspace) -> Option
             pane,
         })
     })
+}
+
+fn is_shell_wrapper_argv0(argv0: &str) -> bool {
+    let base = argv0
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(argv0)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "mksh"
+            | "csh"
+            | "tcsh"
+            | "nu"
+            | "cmd"
+            | "cmd.exe"
+            | "powershell"
+            | "powershell.exe"
+            | "pwsh"
+            | "pwsh.exe"
+    )
+}
+
+fn apply_register_plugin_resume(
+    registry: &mut Registry,
+    spec: RegisterPluginResumeSpec,
+) -> Reply<()> {
+    if !corvid_protocol::valid_plugin_id(&spec.plugin_id) {
+        return Err(ProtocolFault::new("InvalidArgument", "invalid plugin_id"));
+    }
+    #[cfg(unix)]
+    let current_uid = {
+        let uid = nix::unistd::geteuid().as_raw();
+        if uid == 0 {
+            return Err(ProtocolFault::new(
+                "PermissionDenied",
+                "plugin resume registration is disabled for root",
+            ));
+        }
+        Some(uid)
+    };
+    #[cfg(not(unix))]
+    let current_uid: Option<u32> = None;
+
+    if spec.argv.is_empty()
+        || spec.argv.len() > corvid_vt::MAX_PROGRAM_RESUME_ARGV
+        || spec
+            .argv
+            .iter()
+            .any(|arg| arg.len() > 4096 || arg.chars().any(char::is_control))
+        || !corvid_vt::valid_program_resume_argv0(&spec.argv[0], cfg!(windows))
+        || is_shell_wrapper_argv0(&spec.argv[0])
+    {
+        return Err(ProtocolFault::new(
+            "InvalidArgument",
+            "invalid or shell-wrapped resume argv",
+        ));
+    }
+
+    let (&terminal_id, &location) = registry
+        .terminals
+        .iter()
+        .find(|(_, loc)| loc.pane == spec.pane_id)
+        .ok_or_else(target_gone)?;
+    let layout = registry.metadata.layout();
+    if layout.is_plugin_pane(location) {
+        return Err(ProtocolFault::new(
+            "InvalidArgument",
+            "cannot register resume on a plugin pane",
+        ));
+    }
+
+    let resolved_cwd = match spec.cwd {
+        Some(raw) => {
+            if !corvid_vt::is_program_resume_absolute_path(&raw, cfg!(windows)) {
+                return Err(ProtocolFault::new(
+                    "InvalidArgument",
+                    "resume cwd must be an absolute path",
+                ));
+            }
+            Some(raw)
+        }
+        None => layout
+            .last_cwd(location)
+            .and_then(|obs| crate::runtime::platform::decode_os_string(&obs.path))
+            .map(|os| os.to_string_lossy().into_owned())
+            .filter(|path| corvid_vt::is_program_resume_absolute_path(path, cfg!(windows))),
+    };
+    if spec.cwd_required && resolved_cwd.is_none() {
+        return Err(ProtocolFault::new(
+            "InvalidArgument",
+            "cwd_required requires a valid absolute working directory",
+        ));
+    }
+
+    if let Some(pid) = spec.owner_pid {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        match crate::process::inspect_program_owner(pid) {
+            Ok(owner) => {
+                if let (Some(owner_uid), Some(expected_uid)) = (owner.uid, current_uid)
+                    && owner_uid != expected_uid
+                {
+                    return Err(ProtocolFault::new(
+                        "PermissionDenied",
+                        "owner_pid belongs to a different user",
+                    ));
+                }
+            }
+            Err(crate::process::OwnerLookupError::Gone) => {
+                return Err(ProtocolFault::new("TargetGone", "owner_pid is not live"));
+            }
+            Err(crate::process::OwnerLookupError::Unavailable) => {}
+        }
+        registry.program_resumes.set_plugin_owner(
+            terminal_id,
+            spec.plugin_id.clone(),
+            pid,
+            std::time::Instant::now(),
+        );
+    } else {
+        registry
+            .program_resumes
+            .clear_plugin_owner(terminal_id, None);
+    }
+
+    let reported_unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let prev_summary = registry
+        .metadata
+        .display()
+        .program_resumes
+        .get(&location.pane)
+        .cloned();
+    let meta_changed = registry.metadata.observe_plugin_resume(
+        location,
+        crate::sync::metadata::SavedPluginResume {
+            plugin_id: spec.plugin_id,
+            argv: spec.argv,
+            cwd: resolved_cwd,
+            cwd_required: spec.cwd_required,
+            owner_uid: current_uid,
+            reported_unix_secs,
+        },
+    );
+    let next_summary = registry.metadata.effective_resume_summary(location.pane);
+    let mut projections = Vec::new();
+    if next_summary != prev_summary {
+        registry
+            .metadata
+            .publish_program_resume(location.pane, next_summary);
+        if let Some(projection) = registry.terminal_projection_for(terminal_id) {
+            projections.push(projection);
+        }
+    }
+    if meta_changed {
+        projections.push(registry.layout_projection());
+    }
+    if !projections.is_empty() {
+        registry.publish(projections);
+    }
+    Ok(())
+}
+
+fn apply_clear_plugin_resume(registry: &mut Registry, spec: ClearPluginResumeSpec) -> Reply<()> {
+    if !corvid_protocol::valid_plugin_id(&spec.plugin_id) {
+        return Err(ProtocolFault::new("InvalidArgument", "invalid plugin_id"));
+    }
+    let layout = registry.metadata.layout();
+    if !layout.locations().any(|loc| loc.pane == spec.pane_id) {
+        return Err(target_gone());
+    }
+    let live_terminal = registry
+        .terminals
+        .iter()
+        .find_map(|(&tid, loc)| (loc.pane == spec.pane_id).then_some(tid));
+    if let Some(tid) = live_terminal {
+        registry
+            .program_resumes
+            .clear_plugin_owner(tid, Some(&spec.plugin_id));
+    }
+    let prev_summary = registry
+        .metadata
+        .display()
+        .program_resumes
+        .get(&spec.pane_id)
+        .cloned();
+    let meta_changed = registry
+        .metadata
+        .clear_plugin_resume(spec.pane_id, Some(&spec.plugin_id));
+    let next_summary = registry.metadata.effective_resume_summary(spec.pane_id);
+    let mut projections = Vec::new();
+    if next_summary != prev_summary {
+        registry
+            .metadata
+            .publish_program_resume(spec.pane_id, next_summary);
+        if let Some(tid) = live_terminal
+            && let Some(projection) = registry.terminal_projection_for(tid)
+        {
+            projections.push(projection);
+        }
+    }
+    if meta_changed {
+        projections.push(registry.layout_projection());
+    }
+    if !projections.is_empty() {
+        registry.publish(projections);
+    }
+    Ok(())
 }
 
 fn apply_open_plugin_pane(registry: &mut Registry, spec: OpenPluginPaneSpec) -> Reply<Location> {

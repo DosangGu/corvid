@@ -312,9 +312,7 @@ impl Running {
             self.has_program_resume_records = true;
             obs.program_resume_events = tick.program_resume_events;
         }
-        if self.has_program_resume_records
-            && self.last_resume_sweep.elapsed() >= Duration::from_secs(1)
-        {
+        if self.exit.is_none() && self.last_resume_sweep.elapsed() >= Duration::from_secs(1) {
             self.last_resume_sweep = Instant::now();
             obs.sweep_program_resumes = true;
         }
@@ -324,6 +322,7 @@ impl Running {
             {
                 self.process.clear_probe();
             }
+            obs.process = Some(None);
             if !status.success() {
                 self.reported_program_status = None;
                 obs.exit_status = Some(wire_exit_status(&status));
@@ -331,8 +330,10 @@ impl Running {
             self.exit = Some(status);
         } else {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Some(cwd) = self.process.sample(tick.output) {
-                obs.cwd = Some(cwd);
+            {
+                let sample = self.process.sample(tick.output);
+                obs.cwd = sample.cwd;
+                obs.process = sample.process;
             }
         }
         if !tick.notifications.is_empty() {

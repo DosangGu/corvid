@@ -256,7 +256,7 @@ impl Worker {
         {
             consider_deadline(deadline);
         }
-        if terminal.has_program_resume_records {
+        if terminal.exit.is_none() {
             consider_deadline(terminal.last_resume_sweep + Duration::from_secs(1));
         }
         if !terminal_has_event_fd && terminal.exit.is_none() {
@@ -273,17 +273,16 @@ impl Worker {
         };
         terminal.session.compress_local_if_idle();
         let mut obs = RegistryObservation::default();
-        if terminal.has_program_resume_records
-            && terminal.last_resume_sweep.elapsed() >= Duration::from_secs(1)
+        if terminal.exit.is_none() && terminal.last_resume_sweep.elapsed() >= Duration::from_secs(1)
         {
             terminal.last_resume_sweep = Instant::now();
             obs.sweep_program_resumes = true;
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if terminal.exit.is_none()
-            && let Some(cwd) = terminal.process.sample(false)
-        {
-            obs.cwd = Some(cwd);
+        if terminal.exit.is_none() {
+            let sample = terminal.process.sample(false);
+            obs.cwd = sample.cwd;
+            obs.process = sample.process;
         }
         if !obs.is_empty() {
             let id = terminal.id;

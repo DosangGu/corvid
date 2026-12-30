@@ -17,10 +17,10 @@ use corvid_protocol::wire::{
 };
 use corvid_protocol::{
     CAPABILITY_QUERY, COLD_SNAPSHOT_CAPABILITY, COMMAND_TIMEOUT, CONTROL_PLUGIN_PANES_CAPABILITY,
-    FrameRole, MAX_REMOTE_SERVICE_SUBSCRIPTIONS, MIN_COMPATIBLE_CLIENT_VERSION, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, PeerRole, ProtocolFault, REMOTE_SERVICE_BUS_CAPABILITY,
-    REMOTE_SERVICE_EVENTS_CAPABILITY, Session, WORKSPACE_MEDIATION_CAPABILITY,
-    accept_hello_with_compatibility,
+    FrameRole, MAX_REMOTE_SERVICE_SUBSCRIPTIONS, MIN_COMPATIBLE_CLIENT_VERSION,
+    PLUGIN_RESUME_CAPABILITY, PROTOCOL_MAJOR, PROTOCOL_MINOR, PeerRole, ProtocolFault,
+    REMOTE_SERVICE_BUS_CAPABILITY, REMOTE_SERVICE_EVENTS_CAPABILITY, Session,
+    WORKSPACE_MEDIATION_CAPABILITY, accept_hello_with_compatibility,
 };
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -39,6 +39,7 @@ const CAPABILITIES: &[&str] = &[
     REMOTE_SERVICE_BUS_CAPABILITY,
     REMOTE_SERVICE_EVENTS_CAPABILITY,
     CONTROL_PLUGIN_PANES_CAPABILITY,
+    PLUGIN_RESUME_CAPABILITY,
 ];
 
 #[derive(Clone, Copy)]
@@ -47,6 +48,7 @@ struct ControlNegotiated {
     remote_service_bus: bool,
     remote_service_events: bool,
     control_plugin_panes: bool,
+    plugin_resume: bool,
 }
 
 pub(crate) async fn serve(
@@ -384,6 +386,44 @@ impl Control<'_> {
                                     host_id: self.session.host_id.clone(),
                                 })
                             }
+                            Err(fault) => Body::Error(fault.into_wire()),
+                        },
+                        Err(fault) => Body::Error(fault.into_wire()),
+                    }
+                }
+            }
+            Ok(Body::ControlRegisterPaneResume(req)) => {
+                if !self.negotiated.plugin_resume {
+                    Body::Error(
+                        ProtocolFault::new(
+                            "UnsupportedCapability",
+                            "plugin pane resume was not negotiated",
+                        )
+                        .into_wire(),
+                    )
+                } else {
+                    match parse_control_register_pane_resume(req, &self.session.server_epoch) {
+                        Ok(spec) => match self.workspaces.register_plugin_resume(spec).await {
+                            Ok(()) => Body::Pong(Pong {}),
+                            Err(fault) => Body::Error(fault.into_wire()),
+                        },
+                        Err(fault) => Body::Error(fault.into_wire()),
+                    }
+                }
+            }
+            Ok(Body::ControlClearPaneResume(req)) => {
+                if !self.negotiated.plugin_resume {
+                    Body::Error(
+                        ProtocolFault::new(
+                            "UnsupportedCapability",
+                            "plugin pane resume was not negotiated",
+                        )
+                        .into_wire(),
+                    )
+                } else {
+                    match parse_control_clear_pane_resume(req, &self.session.server_epoch) {
+                        Ok(spec) => match self.workspaces.clear_plugin_resume(spec).await {
+                            Ok(()) => Body::Pong(Pong {}),
                             Err(fault) => Body::Error(fault.into_wire()),
                         },
                         Err(fault) => Body::Error(fault.into_wire()),
@@ -774,7 +814,56 @@ fn negotiated_capabilities(request: &Envelope) -> ControlNegotiated {
         remote_service_bus: requests_capability(request, REMOTE_SERVICE_BUS_CAPABILITY),
         remote_service_events: requests_capability(request, REMOTE_SERVICE_EVENTS_CAPABILITY),
         control_plugin_panes: requests_capability(request, CONTROL_PLUGIN_PANES_CAPABILITY),
+        plugin_resume: requests_capability(request, PLUGIN_RESUME_CAPABILITY),
     }
+}
+
+fn parse_control_register_pane_resume(
+    req: &corvid_protocol::wire::ControlRegisterPaneResume,
+    daemon_epoch: &str,
+) -> std::result::Result<crate::workspaces::RegisterPluginResumeSpec, ProtocolFault> {
+    let epoch = uuid::Uuid::parse_str(&req.epoch)
+        .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid epoch"))?;
+    let expected_epoch = uuid::Uuid::parse_str(daemon_epoch)
+        .map_err(|_| ProtocolFault::new("Internal", "invalid daemon epoch"))?;
+    if epoch != expected_epoch {
+        return Err(ProtocolFault::new(
+            "EpochMismatch",
+            "server epoch does not match live daemon",
+        ));
+    }
+    let pane_id = uuid::Uuid::parse_str(&req.pane_id)
+        .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid pane_id"))?;
+    Ok(crate::workspaces::RegisterPluginResumeSpec {
+        plugin_id: req.plugin_id.clone(),
+        pane_id,
+        argv: req.argv.clone(),
+        cwd: req.cwd.clone(),
+        cwd_required: req.cwd_required,
+        owner_pid: req.owner_pid,
+    })
+}
+
+fn parse_control_clear_pane_resume(
+    req: &corvid_protocol::wire::ControlClearPaneResume,
+    daemon_epoch: &str,
+) -> std::result::Result<crate::workspaces::ClearPluginResumeSpec, ProtocolFault> {
+    let epoch = uuid::Uuid::parse_str(&req.epoch)
+        .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid epoch"))?;
+    let expected_epoch = uuid::Uuid::parse_str(daemon_epoch)
+        .map_err(|_| ProtocolFault::new("Internal", "invalid daemon epoch"))?;
+    if epoch != expected_epoch {
+        return Err(ProtocolFault::new(
+            "EpochMismatch",
+            "server epoch does not match live daemon",
+        ));
+    }
+    let pane_id = uuid::Uuid::parse_str(&req.pane_id)
+        .map_err(|_| ProtocolFault::new("InvalidArgument", "invalid pane_id"))?;
+    Ok(crate::workspaces::ClearPluginResumeSpec {
+        plugin_id: req.plugin_id.clone(),
+        pane_id,
+    })
 }
 
 fn parse_control_open_plugin_pane(
@@ -1611,6 +1700,131 @@ mod tests {
             pane: uuid::Uuid::parse_str(&opened.pane_id).unwrap(),
         };
         assert!(metadata.layout().is_plugin_pane(loc));
+
+        let _ = stop_tx.send(()).await;
+        let _ = server.await;
+        workspaces.shutdown().await.unwrap();
+        drop(workspaces);
+        drop(view);
+        drop(metadata);
+        let _ = store_task.finish().await;
+    }
+
+    #[cfg(unix)]
+    #[compio::test]
+    async fn control_register_and_clear_pane_resume_roundtrip() {
+        use corvid_protocol::wire::{ControlClearPaneResume, ControlRegisterPaneResume};
+        use std::sync::Arc;
+
+        assert!(CAPABILITIES.contains(&PLUGIN_RESUME_CAPABILITY));
+
+        let root = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        let runtime_dir = root.path().join("runtime");
+        let state_dir = root.path().join("state");
+        let state = corvid_protocol::unix::RuntimeDir::create_all(&state_dir).unwrap();
+        let identity = Identity::load(&state).unwrap();
+        let lock = state.lock_storage().unwrap();
+        let (view, metadata, store_task) = crate::sync::metadata::start(state, lock).unwrap();
+        let primary = metadata.layout().primary().unwrap();
+        let workspaces = Arc::new(Workspaces::new(metadata.clone()));
+        let term_id = uuid::Uuid::new_v4();
+        workspaces
+            .transaction(move |registry, _| {
+                registry.insert_test_terminal(term_id, primary);
+            })
+            .await;
+
+        let (ready_tx, ready_rx) = corvid_async::oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
+        let ctl_runtime = runtime_dir.clone();
+        let ctl_host_id = identity.host_id.clone();
+        let ctl_epoch = identity.epoch.clone();
+        let view_clone = view.clone();
+        let ws_clone = Arc::clone(&workspaces);
+        let server = compio::runtime::spawn(async move {
+            let runtime_sock_dir = corvid_protocol::unix::RuntimeDir::create(&ctl_runtime).unwrap();
+            let instance = runtime_sock_dir.lock_instance().unwrap();
+            let listener = crate::runtime::platform::bind(
+                &instance,
+                corvid_protocol::unix::SocketRole::Control,
+            )
+            .await
+            .unwrap();
+            let _ = ready_tx.send(());
+            loop {
+                let accept = std::pin::pin!(listener.accept());
+                let stop = std::pin::pin!(stop_rx.recv());
+                match corvid_async::select! {
+                    res = accept => res,
+                    _ = stop => break,
+                } {
+                    Ok(Some(stream)) => {
+                        let id = Identity {
+                            host_id: ctl_host_id.clone(),
+                            epoch: ctl_epoch.clone(),
+                        };
+                        let view = view_clone.clone();
+                        let ws = Arc::clone(&ws_clone);
+                        compio::runtime::spawn(async move {
+                            let _ = serve(stream, &id, &view, &ws).await;
+                        })
+                        .detach();
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        });
+
+        ready_rx.await.unwrap();
+        let endpoint = corvid_client::ControlEndpoint::Local(runtime_dir);
+        endpoint
+            .register_pane_resume(ControlRegisterPaneResume {
+                plugin_id: "corvid.ai-agents".to_owned(),
+                epoch: identity.epoch.clone(),
+                pane_id: primary.pane.to_string(),
+                argv: vec![
+                    "claude".to_owned(),
+                    "--resume".to_owned(),
+                    "ses_1".to_owned(),
+                ],
+                cwd: Some("/tmp".to_owned()),
+                cwd_required: true,
+                owner_pid: None,
+            })
+            .await
+            .expect("ControlRegisterPaneResume succeeds");
+        let summary = metadata.effective_resume_summary(primary.pane).unwrap();
+        assert_eq!(summary.program, "claude");
+        assert!(!summary.osc_7577);
+        assert_eq!(
+            summary.source_plugin_id.as_deref(),
+            Some("corvid.ai-agents")
+        );
+
+        // Epoch mismatch is rejected.
+        let err = endpoint
+            .register_pane_resume(ControlRegisterPaneResume {
+                plugin_id: "corvid.ai-agents".to_owned(),
+                epoch: uuid::Uuid::new_v4().to_string(),
+                pane_id: primary.pane.to_string(),
+                argv: vec!["claude".to_owned()],
+                cwd: None,
+                cwd_required: false,
+                owner_pid: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("EpochMismatch") || err.to_string().contains("epoch"));
+
+        endpoint
+            .clear_pane_resume(ControlClearPaneResume {
+                plugin_id: "corvid.ai-agents".to_owned(),
+                epoch: identity.epoch.clone(),
+                pane_id: primary.pane.to_string(),
+            })
+            .await
+            .expect("ControlClearPaneResume succeeds");
+        assert!(metadata.effective_resume_summary(primary.pane).is_none());
 
         let _ = stop_tx.send(()).await;
         let _ = server.await;

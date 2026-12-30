@@ -465,6 +465,7 @@ impl DirectWorkspace {
                 last_input_unix_ms: None,
                 last_notification: None,
                 exit_status: pane.exit_status.clone(),
+                process: None,
             });
         }
         Arc::new(Inventory {

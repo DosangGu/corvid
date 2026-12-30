@@ -1688,6 +1688,7 @@ async fn extension_server_enforces_read_terminals_and_redacts_user_vars_without_
                         reported_unix_secs: 1_700_000_000,
                         arg_count: 2,
                         osc_7577: true,
+                        source_plugin_id: None,
                     }),
                     reported_directory: None,
                     execution_context: None,
@@ -1698,6 +1699,7 @@ async fn extension_server_enforces_read_terminals_and_redacts_user_vars_without_
                     program_status_observed_unix_ms: None,
                     last_input_unix_ms: None,
                     last_notification: None,
+                    process: None,
                 },
             )]),
         },
@@ -1828,6 +1830,321 @@ async fn extension_server_enforces_read_terminals_and_redacts_user_vars_without_
     }
 
     drop((w_no, r_no, w_ro, r_ro, w_full, r_full));
+    drop(ext_stop_tx);
+    drop(hub_stop_tx);
+    ext_task.await.unwrap().unwrap();
+    hub_task.await.unwrap().unwrap();
+}
+
+#[compio::test]
+async fn read_terminal_process_and_action_register_resume_enforce_permissions() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use corvid_hub::{HostSnapshot, HubActionHandler, HubTerminalKey, HubTerminalRecord};
+    use corvid_protocol::wire::{
+        ClearPaneResume, ListHubTerminals, RegisterPaneResume, TerminalProcessInfo,
+    };
+
+    struct NoopActions;
+    impl HubActionHandler for NoopActions {
+        fn focus_terminal(
+            &self,
+            _target: corvid_hub::HubTerminalTarget,
+        ) -> std::result::Result<(), (String, String)> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct ResumeMediator {
+        registered: Mutex<Vec<RegisterPaneResume>>,
+        cleared: Mutex<Vec<ClearPaneResume>>,
+    }
+
+    impl ExtensionHostMediator for ResumeMediator {
+        fn register_pane_resume(
+            &self,
+            _caller_plugin_id: &str,
+            req: RegisterPaneResume,
+        ) -> Result<(), ProtocolFault> {
+            self.registered.lock().unwrap().push(req);
+            Ok(())
+        }
+
+        fn clear_pane_resume(
+            &self,
+            _caller_plugin_id: &str,
+            req: ClearPaneResume,
+        ) -> Result<(), ProtocolFault> {
+            self.cleared.lock().unwrap().push(req);
+            Ok(())
+        }
+
+        fn workspace_read_file(
+            &self,
+            _req: WorkspaceReadFileRequest,
+        ) -> Result<WorkspaceReadFileResponse, ProtocolFault> {
+            unreachable!()
+        }
+
+        fn workspace_list_dir(
+            &self,
+            _req: WorkspaceListDirRequest,
+        ) -> Result<WorkspaceListDirResponse, ProtocolFault> {
+            unreachable!()
+        }
+
+        fn workspace_git_query(
+            &self,
+            _req: WorkspaceGitQueryRequest,
+        ) -> Result<WorkspaceGitQueryResponse, ProtocolFault> {
+            unreachable!()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ext_dir = dir.path().join("ext");
+    let hub_dir = dir.path().join("hub");
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::create_dir_all(&hub_dir).unwrap();
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ext_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&hub_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    for (id, perms) in [
+        ("corvid.no-proc", r#"["read.terminals"]"#),
+        (
+            "corvid.with-proc",
+            r#"["read.terminals", "read.terminal_process", "action.register_resume"]"#,
+        ),
+    ] {
+        let pdir = plugins_dir.join(id);
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            format!(
+                r#"{{
+                    "schema_version": 1,
+                    "id": "{id}",
+                    "name": "{id}",
+                    "version": "0.1.0",
+                    "publisher": "corvid",
+                    "kind": ["background-service"],
+                    "min_corvid_version": "0.15.0",
+                    "entrypoint": {{ "unix": "{id}" }},
+                    "permissions": {perms}
+                }}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let actions = Arc::new(NoopActions);
+    let (hub_server, hub_handle) =
+        corvid_hub::HubServer::new(&hub_dir, Uuid::new_v4(), Uuid::new_v4(), actions.clone())
+            .unwrap();
+    let (hub_stop_tx, hub_stop_rx) = async_channel::bounded(1);
+    let (hub_ready_tx, hub_ready_rx) = async_channel::bounded(1);
+    let hub_task = spawn(async move { hub_server.run(hub_stop_rx, Some(hub_ready_tx)).await });
+    hub_ready_rx.recv().await.unwrap();
+
+    let host_id = Uuid::new_v4();
+    let epoch = Uuid::new_v4();
+    let pane_id = Uuid::new_v4();
+    let key = HubTerminalKey {
+        host_id,
+        epoch,
+        pane_id,
+    };
+    hub_handle.upsert_host_snapshot(
+        host_id,
+        "local".into(),
+        HostSnapshot {
+            epoch,
+            sequence: 1,
+            terminals: BTreeMap::from([(
+                key,
+                HubTerminalRecord {
+                    key,
+                    terminal_id: Some(Uuid::new_v4()),
+                    workspace_id: Uuid::new_v4(),
+                    tab_id: Uuid::new_v4(),
+                    workspace_label: None,
+                    pane_title: None,
+                    is_live: true,
+                    program_status: None,
+                    program_resume: None,
+                    reported_directory: None,
+                    execution_context: None,
+                    user_vars: Vec::new(),
+                    program_status_observed_unix_ms: None,
+                    last_input_unix_ms: None,
+                    last_notification: None,
+                    process: Some(TerminalProcessInfo {
+                        pid: 9876,
+                        executable: "claude".into(),
+                        argv: vec!["claude".into()],
+                        cwd: Some("/work".into()),
+                    }),
+                },
+            )]),
+        },
+    );
+
+    let reg = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let mediator = Arc::new(ResumeMediator::default());
+    let (ext_server, ext_handle, _events) =
+        ExtensionServer::new(&ext_dir, reg, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    ext_handle.set_hub(hub_handle, actions);
+    ext_handle.set_mediator(Arc::clone(&mediator) as _);
+    let (ext_stop_tx, ext_stop_rx) = async_channel::bounded(1);
+    let (ext_ready_tx, ext_ready_rx) = async_channel::bounded(1);
+    let ext_task = spawn(async move { ext_server.run(ext_stop_rx, Some(ext_ready_tx)).await });
+    ext_ready_rx.recv().await.unwrap();
+
+    let connect = |plugin_id: &'static str, perms: Vec<&'static str>| {
+        let ext_dir = ext_dir.clone();
+        async move {
+            let stream = connect_extension(&ext_dir).await.unwrap();
+            let (read, write) = stream.split();
+            let mut writer = CompioFrameWriter::start(write, FrameRole::StructuredOnly)
+                .await
+                .unwrap();
+            let mut reader = CompioFrameReader::start(read, FrameRole::StructuredOnly)
+                .await
+                .unwrap();
+            let greeting = hello(
+                "hello".into(),
+                Some(plugin_id.into()),
+                vec![EXTENSION_HOST_CAPABILITY.into()],
+            );
+            writer.envelope(&greeting).await.unwrap();
+            let reply = reader.next_envelope().await.unwrap().unwrap();
+            let session = check_hello_result(&greeting, &reply, PeerRole::Extension).unwrap();
+            writer
+                .envelope(&session.envelope(
+                    Some("reg".into()),
+                    Body::RegisterPlugin(RegisterPlugin {
+                        plugin_id: plugin_id.into(),
+                        plugin_version: "0.1.0".into(),
+                        requested_permissions: perms.into_iter().map(str::to_owned).collect(),
+                        auth_token: None,
+                    }),
+                ))
+                .await
+                .unwrap();
+            let reg_reply = reader.next_envelope().await.unwrap().unwrap();
+            assert!(matches!(reg_reply.body, Some(Body::PluginRegistered(_))));
+            (session, writer, reader)
+        }
+    };
+
+    // 1. Without read.terminal_process, process is stripped and RegisterPaneResume is denied.
+    let (s_no, mut w_no, mut r_no) = connect("corvid.no-proc", vec!["read.terminals"]).await;
+    w_no.envelope(&s_no.envelope(
+        Some("list".into()),
+        Body::ListHubTerminals(ListHubTerminals { host_id: None }),
+    ))
+    .await
+    .unwrap();
+    match r_no.next_envelope().await.unwrap().unwrap().body {
+        Some(Body::HubTerminalList(list)) => {
+            assert_eq!(list.terminals.len(), 1);
+            assert!(list.terminals[0].process.is_none());
+        }
+        other => panic!("unexpected list reply: {other:?}"),
+    }
+    w_no.envelope(&s_no.envelope(
+        Some("reg-resume".into()),
+        Body::RegisterPaneResume(RegisterPaneResume {
+            plugin_id: "corvid.no-proc".into(),
+            host_id: Some(host_id.to_string()),
+            epoch: epoch.to_string(),
+            pane_id: pane_id.to_string(),
+            argv: vec!["claude".into()],
+            cwd: None,
+            cwd_required: false,
+            owner_pid: None,
+        }),
+    ))
+    .await
+    .unwrap();
+    match r_no.next_envelope().await.unwrap().unwrap().body {
+        Some(Body::Error(err)) => assert_eq!(err.code, "PermissionDenied"),
+        other => panic!("expected PermissionDenied, got {other:?}"),
+    }
+
+    // 2. With read.terminal_process + action.register_resume, both succeed.
+    let (s_ok, mut w_ok, mut r_ok) = connect(
+        "corvid.with-proc",
+        vec![
+            "read.terminals",
+            "read.terminal_process",
+            "action.register_resume",
+        ],
+    )
+    .await;
+    w_ok.envelope(&s_ok.envelope(
+        Some("list".into()),
+        Body::ListHubTerminals(ListHubTerminals { host_id: None }),
+    ))
+    .await
+    .unwrap();
+    match r_ok.next_envelope().await.unwrap().unwrap().body {
+        Some(Body::HubTerminalList(list)) => {
+            assert_eq!(list.terminals.len(), 1);
+            assert_eq!(
+                list.terminals[0].process.as_ref().map(|p| p.pid),
+                Some(9876)
+            );
+        }
+        other => panic!("unexpected list reply: {other:?}"),
+    }
+    w_ok.envelope(&s_ok.envelope(
+        Some("reg-resume".into()),
+        Body::RegisterPaneResume(RegisterPaneResume {
+            plugin_id: "corvid.with-proc".into(),
+            host_id: Some(host_id.to_string()),
+            epoch: epoch.to_string(),
+            pane_id: pane_id.to_string(),
+            argv: vec!["claude".into(), "--resume".into(), "ses_1".into()],
+            cwd: Some("/work".into()),
+            cwd_required: true,
+            owner_pid: Some(9876),
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r_ok.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    assert_eq!(mediator.registered.lock().unwrap().len(), 1);
+
+    w_ok.envelope(&s_ok.envelope(
+        Some("clr-resume".into()),
+        Body::ClearPaneResume(ClearPaneResume {
+            plugin_id: "corvid.with-proc".into(),
+            host_id: Some(host_id.to_string()),
+            epoch: epoch.to_string(),
+            pane_id: pane_id.to_string(),
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        r_ok.next_envelope().await.unwrap().unwrap().body,
+        Some(Body::Pong(_))
+    ));
+    assert_eq!(mediator.cleared.lock().unwrap().len(), 1);
+
+    drop((w_no, r_no, w_ok, r_ok));
     drop(ext_stop_tx);
     drop(hub_stop_tx);
     ext_task.await.unwrap().unwrap();
@@ -2432,6 +2749,7 @@ async fn grant_scope_enforces_host_and_workspace_limits_and_retires_on_change() 
                     program_status_observed_unix_ms: None,
                     last_input_unix_ms: None,
                     last_notification: None,
+                    process: None,
                 },
             )]),
         }

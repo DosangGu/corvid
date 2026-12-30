@@ -158,6 +158,7 @@ fn stat(pid: u32) -> Observation<Stat> {
         .ok_or(ObservationError::Invalid)?;
     Ok(Stat {
         parent_pid: info.pbi_ppid,
+        foreground_group: None,
         birth: BirthIdentity::from_raw(started),
         exited: info.pbi_status == 5, // SZOMB, from Darwin's sys/proc.h.
         uid: Some(info.pbi_uid),

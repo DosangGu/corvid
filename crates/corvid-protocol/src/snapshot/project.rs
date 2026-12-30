@@ -8,7 +8,7 @@ use crate::wire::layout_node_state::Body as NodeBody;
 use crate::wire::snapshot_entity::Body;
 use crate::wire::{
     ExecutionContext, ProgramResumeInfo, ProgramStatus, ReportedDirectory, SnapshotEntity,
-    TerminalNotificationObservation, UserVar,
+    TerminalNotificationObservation, TerminalProcessInfo, UserVar,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +33,7 @@ pub struct ProjectedTerminal {
     pub program_status_observed_unix_ms: Option<u64>,
     pub last_input_unix_ms: Option<u64>,
     pub last_notification: Option<TerminalNotificationObservation>,
+    pub process: Option<TerminalProcessInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -135,6 +136,7 @@ pub fn project_entities<'a>(
                                 .program_status_observed_unix_ms,
                             last_input_unix_ms: terminal.last_input_unix_ms,
                             last_notification: terminal.last_notification.clone(),
+                            process: terminal.process.clone(),
                         },
                     );
                 }
@@ -175,6 +177,7 @@ pub fn project_entities<'a>(
                     program_status_observed_unix_ms: None,
                     last_input_unix_ms: None,
                     last_notification: None,
+                    process: None,
                 },
             );
         }
@@ -362,6 +365,7 @@ mod tests {
                                     reported_unix_secs: 1_795_543_200,
                                     arg_count: 3,
                                     osc_7577: true,
+                                    source_plugin_id: None,
                                 }),
                                 saved_snapshot_unix_secs: None,
                                 plugin_pane: None,
@@ -391,6 +395,7 @@ mod tests {
                         reported_unix_secs: 1_795_543_210,
                         arg_count: 2,
                         osc_7577: true,
+                        source_plugin_id: None,
                     }),
                     user_vars: vec![UserVar {
                         key: "branch".into(),
@@ -507,6 +512,7 @@ mod tests {
                                     reported_unix_secs: 1,
                                     arg_count: 0,
                                     osc_7577: true,
+                                    source_plugin_id: None,
                                 }),
                                 body: Some(NodeBody::PaneId(empty_pane.to_string())),
                                 ..Default::default()

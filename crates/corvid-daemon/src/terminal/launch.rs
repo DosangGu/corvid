@@ -175,8 +175,10 @@ impl TerminalProcess {
         Some(self.probe.as_ref()?.next_deadline())
     }
 
-    pub(super) fn sample(&mut self, output: bool) -> Option<PathBuf> {
-        self.probe.as_mut()?.sample(output)
+    pub(super) fn sample(&mut self, output: bool) -> crate::process::ProcessSample {
+        self.probe
+            .as_mut()
+            .map_or_else(Default::default, |probe| probe.sample(output))
     }
 
     pub(super) fn clear_probe(&mut self) {

@@ -67,9 +67,16 @@ mod unix {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct Stat {
         pub(super) parent_pid: u32,
+        pub(super) foreground_group: Option<u32>,
         pub(super) birth: BirthIdentity,
         pub(super) exited: bool,
         pub(super) uid: Option<u32>,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct ProcessSample {
+        pub(crate) cwd: Option<PathBuf>,
+        pub(crate) process: Option<Option<corvid_protocol::wire::TerminalProcessInfo>>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +102,8 @@ mod unix {
         output_after: Instant,
         birth: Option<BirthIdentity>,
         cwd: Option<PathBuf>,
+        last_process: Option<corvid_protocol::wire::TerminalProcessInfo>,
+        process_initialized: bool,
     }
 
     impl Probe {
@@ -121,6 +130,8 @@ mod unix {
                 output_after: now + OUTPUT_DEBOUNCE,
                 birth,
                 cwd: None,
+                last_process: None,
+                process_initialized: false,
             }
         }
 
@@ -128,41 +139,130 @@ mod unix {
             self.next
         }
 
-        pub(crate) fn sample(&mut self, output: bool) -> Option<PathBuf> {
+        pub(crate) fn sample(&mut self, output: bool) -> ProcessSample {
             let now = Instant::now();
             if output && now >= self.output_after {
                 self.next = self.next.min(now);
             }
             if now < self.next || !self.budget.acquire(self.terminal, now) {
-                return None;
+                return ProcessSample::default();
             }
             self.next = now + SAMPLE_INTERVAL;
             self.output_after = now + OUTPUT_DEBOUNCE;
-            let process = NativeInspector.open(self.pid).ok()?;
-            let stat = process.stat().ok()?;
+            let Some(process) = NativeInspector.open(self.pid).ok() else {
+                return ProcessSample::default();
+            };
+            let Some(stat) = process.stat().ok() else {
+                return ProcessSample::default();
+            };
             if stat.exited {
-                return None;
+                return ProcessSample::default();
             }
             if let Some(birth) = self.birth {
                 if birth != stat.birth {
-                    return None;
+                    return ProcessSample::default();
                 }
             } else {
                 if self
                     .expected_parent_pid
                     .is_some_and(|ppid| stat.parent_pid != ppid)
                 {
-                    return None;
+                    return ProcessSample::default();
                 }
                 self.birth = Some(stat.birth);
             }
-            let path = process.cwd().ok()?;
-            if !path.is_absolute() || self.cwd.as_ref() == Some(&path) {
-                return None;
+            let next_cwd = process
+                .cwd()
+                .ok()
+                .filter(|path| path.is_absolute() && self.cwd.as_ref() != Some(path));
+            if let Some(ref path) = next_cwd {
+                self.cwd = Some(path.clone());
             }
-            self.cwd = Some(path.clone());
-            Some(path)
+
+            let next_process = sample_foreground_process_with(&process, &stat, self.pid);
+            let process_update = if !self.process_initialized || next_process != self.last_process {
+                self.process_initialized = true;
+                self.last_process = next_process.clone();
+                Some(next_process)
+            } else {
+                None
+            };
+
+            ProcessSample {
+                cwd: next_cwd,
+                process: process_update,
+            }
         }
+    }
+
+    fn sanitize_bounded(value: &str, max_bytes: usize) -> String {
+        let cleaned = corvid_core::layout::clean_title(value);
+        if cleaned.len() <= max_bytes {
+            return cleaned;
+        }
+        let mut end = max_bytes;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned[..end].to_owned()
+    }
+
+    fn extract_process_info(
+        pid: u32,
+        handle: &<NativeInspector as ProcessInspector>::Handle,
+    ) -> Option<corvid_protocol::wire::TerminalProcessInfo> {
+        let path = handle.path().ok()?;
+        let base = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let executable = sanitize_bounded(base, 128);
+        if executable.is_empty() {
+            return None;
+        }
+        let argv = handle
+            .arguments()
+            .ok()
+            .map(|bytes| {
+                bytes
+                    .split(|&byte| byte == 0)
+                    .filter(|arg| !arg.is_empty())
+                    .take(16)
+                    .map(|arg| sanitize_bounded(&String::from_utf8_lossy(arg), 256))
+                    .filter(|arg| !arg.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cwd = handle
+            .cwd()
+            .ok()
+            .and_then(|dir| dir.to_str().map(|s| sanitize_bounded(s, 1024)))
+            .filter(|dir| !dir.is_empty());
+        Some(corvid_protocol::wire::TerminalProcessInfo {
+            pid,
+            executable,
+            argv,
+            cwd,
+        })
+    }
+
+    fn sample_foreground_process_with(
+        root_handle: &<NativeInspector as ProcessInspector>::Handle,
+        root_stat: &Stat,
+        pty_root_pid: u32,
+    ) -> Option<corvid_protocol::wire::TerminalProcessInfo> {
+        if let Some(tpgid) = root_stat.foreground_group
+            && tpgid != pty_root_pid
+            && let Ok(fg_handle) = NativeInspector.open(tpgid)
+            && let Ok(fg_stat) = fg_handle.stat()
+            && !fg_stat.exited
+            && root_stat.uid.is_none_or(|uid| fg_stat.uid == Some(uid))
+            && is_ancestor(pty_root_pid, tpgid)
+            && let Some(info) = extract_process_info(tpgid, &fg_handle)
+        {
+            return Some(info);
+        }
+        extract_process_info(pty_root_pid, root_handle)
     }
 
     impl Drop for Probe {
@@ -288,5 +388,32 @@ mod unix {
             current = parent;
         }
         false
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn probe_samples_current_process_info_and_deduplicates() {
+            let budget = Arc::new(ProbeBudget::default());
+            let mut probe = Probe::new(budget, std::process::id(), None, Uuid::new_v4());
+            probe.next = Instant::now() - Duration::from_secs(1);
+
+            let first = probe.sample(false);
+            assert!(first.cwd.is_some());
+            let process = first
+                .process
+                .expect("initial sample should publish process info")
+                .expect("current process info should be available");
+            assert_eq!(process.pid, std::process::id());
+            assert!(!process.executable.is_empty());
+            assert!(process.cwd.is_some());
+
+            probe.next = Instant::now() - Duration::from_secs(1);
+            let second = probe.sample(false);
+            assert!(second.cwd.is_none());
+            assert!(second.process.is_none());
+        }
     }
 }

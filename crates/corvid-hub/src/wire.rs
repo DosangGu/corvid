@@ -99,6 +99,7 @@ pub fn terminal_to_wire(record: &HubTerminalRecord) -> WireTerminalRecord {
         program_status_observed_unix_ms: record.program_status_observed_unix_ms,
         last_input_unix_ms: record.last_input_unix_ms,
         last_notification: record.last_notification.clone(),
+        process: record.process.clone(),
     }
 }
 
@@ -124,6 +125,7 @@ pub fn terminal_from_wire(record: &WireTerminalRecord) -> Result<HubTerminalReco
         program_status_observed_unix_ms: record.program_status_observed_unix_ms,
         last_input_unix_ms: record.last_input_unix_ms,
         last_notification: record.last_notification.clone(),
+        process: record.process.clone(),
     })
 }
 
@@ -236,6 +238,7 @@ mod tests {
                 program_status_observed_unix_ms: Some(1),
                 last_input_unix_ms: None,
                 last_notification: None,
+                process: None,
             };
             terminals.push(terminal_to_wire(&rec));
             events.push(HubEvent::TerminalUpserted(rec));

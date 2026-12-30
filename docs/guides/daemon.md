@@ -405,14 +405,15 @@ Run these commands on the daemon host. Desktop provides the same action over its
 Local, SSH, or WSL interactive connection (`RestoreAgents`); the read-only control and external presentation roles cannot start restoration. Inspection never launches a process.
 
 Live terminals are reused, including terminal hosts recovered through planned daemon
-replacement. Empty panes with authenticated **`OSC 7577` (`program_resume.v1`)**
+replacement. Empty panes with a plugin-registered resume record (`plugin_resume.v1`,
+which takes precedence) or authenticated **`OSC 7577` (`program_resume.v1`)**
 metadata launch `argv[0]` with `argv[1..]` directly (shell-free) after verifying
 the same owner UID, non-root execution, and required working directory (`need=cwd`).
-An authenticated `clear=1` leaving no remaining 7577 records on the pane clears
-the daemon's persisted resume metadata (and its crash-loop guard). AI-agent-specific
-`OSC 7501 session=` and `SetUserVar` `SavedSession` tracking plus provider
-`resume_args` resolution live in the bundled `corvid.ai-agents` plugin
-(`ai.sessions.v1`), keeping `corvidd` program-agnostic. See
+An authenticated `clear=1` leaving no remaining 7577 records on the pane—or a
+clean PTY exit (`exit 0`)—clears the daemon's persisted resume metadata (and its
+crash-loop guard). AI-agent-specific `OSC 7501 session=` and `SetUserVar`
+`SavedSession` tracking plus provider `resume_args` resolution live in the
+bundled `corvid.ai-agents` plugin (`ai.sessions.v1`). See
 [Native OSC Policy & OSC 7577](../architecture/osc-policy.md).
 
 Missing directories produce a pane error (`ResumeDirectoryUnavailable`) instead

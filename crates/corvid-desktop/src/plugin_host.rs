@@ -1123,6 +1123,52 @@ impl corvid_extension_host::ExtensionHostMediator for DesktopMediator {
         self.run_on_endpoint(move || async move { endpoint.workspace_scm_query(req).await })
     }
 
+    fn register_pane_resume(
+        &self,
+        caller_plugin_id: &str,
+        req: corvid_protocol::wire::RegisterPaneResume,
+    ) -> Result<(), ProtocolFault> {
+        let host_id = Self::parse_expected_host(req.host_id.as_deref())?.ok_or_else(|| {
+            ProtocolFault::new(
+                "InvalidArgument",
+                "host_id is required when registering pane resume through Desktop",
+            )
+        })?;
+        let endpoint = self.endpoint_for_host(host_id)?;
+        let control_req = corvid_protocol::wire::ControlRegisterPaneResume {
+            plugin_id: caller_plugin_id.to_owned(),
+            epoch: req.epoch,
+            pane_id: req.pane_id,
+            argv: req.argv,
+            cwd: req.cwd,
+            cwd_required: req.cwd_required,
+            owner_pid: req.owner_pid,
+        };
+        self.run_on_endpoint(
+            move || async move { endpoint.register_pane_resume(control_req).await },
+        )
+    }
+
+    fn clear_pane_resume(
+        &self,
+        caller_plugin_id: &str,
+        req: corvid_protocol::wire::ClearPaneResume,
+    ) -> Result<(), ProtocolFault> {
+        let host_id = Self::parse_expected_host(req.host_id.as_deref())?.ok_or_else(|| {
+            ProtocolFault::new(
+                "InvalidArgument",
+                "host_id is required when clearing pane resume through Desktop",
+            )
+        })?;
+        let endpoint = self.endpoint_for_host(host_id)?;
+        let control_req = corvid_protocol::wire::ControlClearPaneResume {
+            plugin_id: caller_plugin_id.to_owned(),
+            epoch: req.epoch,
+            pane_id: req.pane_id,
+        };
+        self.run_on_endpoint(move || async move { endpoint.clear_pane_resume(control_req).await })
+    }
+
     fn open_plugin_pane(
         &self,
         caller_plugin_id: &str,
