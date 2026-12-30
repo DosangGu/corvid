@@ -299,18 +299,19 @@ mod tests {
         let _ = policy.extra_ro_dirs;
 
         let home_dir = temp.path().join("home");
-        let claude_sessions = home_dir.join(".claude/sessions");
+        let claude_sessions = home_dir.join(".claude").join("sessions");
         std::fs::create_dir_all(&claude_sessions).unwrap();
-        let prev_home = std::env::var_os("HOME");
+        let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let prev_home = std::env::var_os(home_var);
         // SAFETY: unit test restores the previous environment variable right below.
-        unsafe { std::env::set_var("HOME", &home_dir) };
+        unsafe { std::env::set_var(home_var, &home_dir) };
         let home_roots = home_subdir_extra_ro_dirs(&[".claude/sessions".into(), "missing".into()]);
         if let Some(prev) = prev_home {
             // SAFETY: restoring prior value saved above.
-            unsafe { std::env::set_var("HOME", prev) };
+            unsafe { std::env::set_var(home_var, prev) };
         } else {
             // SAFETY: removing variable unset prior to test.
-            unsafe { std::env::remove_var("HOME") };
+            unsafe { std::env::remove_var(home_var) };
         }
         assert!(home_roots.contains(&claude_sessions));
         assert!(!home_roots.contains(&home_dir.join("missing")));
