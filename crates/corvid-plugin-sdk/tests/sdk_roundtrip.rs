@@ -1222,13 +1222,7 @@ fn host_client_roundtrips_register_and_clear_pane_resume_and_terminal_process() 
     let dir = tempfile::tempdir().unwrap();
     let ext_dir = dir.path().join("ext");
     let plugins_dir = dir.path().join("plugins");
-    std::fs::create_dir_all(&ext_dir).unwrap();
     std::fs::create_dir_all(&plugins_dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ext_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
 
     let plugin_dir = plugins_dir.join("resume-sdk-test");
     std::fs::create_dir_all(&plugin_dir).unwrap();

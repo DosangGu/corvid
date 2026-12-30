@@ -1907,15 +1907,7 @@ async fn read_terminal_process_and_action_register_resume_enforce_permissions() 
     let ext_dir = dir.path().join("ext");
     let hub_dir = dir.path().join("hub");
     let plugins_dir = dir.path().join("plugins");
-    std::fs::create_dir_all(&ext_dir).unwrap();
-    std::fs::create_dir_all(&hub_dir).unwrap();
     std::fs::create_dir_all(&plugins_dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ext_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&hub_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
 
     for (id, perms) in [
         ("corvid.no-proc", r#"["read.terminals"]"#),
