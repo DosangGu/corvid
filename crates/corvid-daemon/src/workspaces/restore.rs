@@ -1649,6 +1649,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[compio::test]
     async fn plugin_resume_persists_across_restart_and_auto_restores() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
