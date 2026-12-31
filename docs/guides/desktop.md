@@ -505,15 +505,18 @@ Corvid Desktop owns unified native OS notifications across terminal OSC events (
 - **Suppression & routing**: Terminal and attention notifications only fire when the target pane or window is inactive, clear automatically when resolved or focused, and route clicks directly to the target terminal pane, window, or plugin action.
 - **Settings**: **Settings → Notifications** persists preferences privately in `desktop-preferences/notifications.json` (`OS notifications`, `Terminal OSC notifications (OSC 9 / 777 / 99)`, `Plugin notifications`, `Questions and approvals`, `New responses`, `Errors`, `Play notification sound` when supported, `Pause for 1 hour` / `Resume notifications`, `Send test notification`, and **System status**).
 
-The GUI is the graphical presentation of the same multiplexer behavior as the
-TUI. Tabs and panes must share creation, selection, split, resize, and close
-semantics, even when their controls or shortcuts differ. Closing a presentation
-window and explicitly ending a terminal must remain distinct operations under
-the daemon ownership contract.
+Desktop and the TUI attach to the same daemon-managed multiplexer and share
+workspace, tab, and pane semantics (creation, selection, split, resize, close,
+detach, and exit lifecycle) along with core `Ctrl-]` navigation keybindings.
+Their visual UI, chrome, and feature sets are optimized independently for
+graphical workspaces versus headless terminal environments. Closing a
+presentation window and explicitly ending a terminal remain distinct operations
+under the daemon ownership contract.
 
 Both clients create tabs and split or select panes on the daemon. Use the
 [shared behavior contract](../contributing/presentation-ux.md#shared-tui-and-gui-behavior)
-and acceptance case A32 to verify parity across the full operation set.
+and acceptance case A32 to verify domain and lifecycle compatibility across both
+clients.
 
 ### Desktop appearance and terminal font
 

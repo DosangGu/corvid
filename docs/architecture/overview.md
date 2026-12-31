@@ -1,6 +1,6 @@
 # Corvid — Architecture Overview
 
-> Rust · shared TUI/GUI workspace behavior · remote Linux daemon · ordinary SSH
+> Rust · shared daemon workspace model · Desktop GUI & headless TUI multiplexer · remote Linux daemon · ordinary SSH
 >
 > Design revision: 2026-11-12. Commands and interfaces described here define the architecture.
 > See [terminal qualification](../qualification/terminal.md) and
@@ -15,16 +15,18 @@
 - [Plugin Access & Multi-Host Routing](plugins.md) — Two-axis plugin access model, security boundaries, and Desktop multi-host routing
 - [Providers & Focus](providers-and-focus.md) — Passive terminal OSC observation, `corvid.ai-agents` attention synthesis, exact terminal focus & WezTerm registration
 - [Acceptance Matrix](../contributing/coding-and-testing.md#acceptance-matrix) — Acceptance criteria (A1–A30)
-- [Shared TUI and GUI Behavior](../contributing/presentation-ux.md#shared-tui-and-gui-behavior) — Presentation UX contract
+- [Shared TUI and GUI Behavior](../contributing/presentation-ux.md#shared-tui-and-gui-behavior) — Domain compatibility, shared core keybindings, and independent Desktop/TUI presentation UX
 
 ## 1. Product and support boundary
 
 Corvid is a Rust terminal multiplexer with integrations for Claude Code, Codex, and Antigravity CLI.
-The desktop GUI on Windows and Linux and the Linux TUI attach to the same Corvid
-multiplexer and aim to provide the same user experience wherever practical.
-They share workspace, tab, pane, and focus rules. The Linux TUI runs inside an
-existing terminal emulator. The daemon on the Linux execution host owns the
-workspaces, PTYs, screen state, and agent observations.
+Corvid Desktop and the TUI attach to the same Corvid multiplexer and share
+daemon-owned workspace, tab, pane, focus semantics, and core `Ctrl-]` leader
+keybindings. The TUI is designed as a standalone, keyboard-first multiplexer
+for environments without Desktop (such as remote SSH and headless servers)
+rather than mirroring Desktop's graphical UI/UX or feature set. The Linux TUI
+runs inside an existing terminal emulator. The daemon on the Linux execution
+host owns the workspaces, PTYs, screen state, and agent observations.
 Losing an attached TUI, its working SSH connection, or a local controller must not
 stop remote work **while that daemon and the execution host remain alive**.
 
