@@ -1,4 +1,5 @@
 pub mod intelligence;
+pub mod projection;
 pub mod providers;
 pub mod sessions;
 

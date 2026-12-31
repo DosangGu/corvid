@@ -270,69 +270,16 @@ pub fn prioritize<T: Copy>(
     now: u64,
     describe: impl Fn(&T, u64) -> (bool, Priority),
 ) {
-    let visible = capacity.min(order.len());
-    if visible < order.len() {
-        promote(order, visible, now, &describe);
-    }
-    let waiting: Vec<_> = order[..visible]
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            let (pinned, priority) = describe(item, now);
-            (!pinned)
-                .then_some(priority.recent_request)
-                .flatten()
-                .map(|time| (index, time, *item))
-        })
-        .collect();
-    let mut sorted = waiting.clone();
-    sorted.sort_by_key(|&(_, time, _)| time.min(now));
-    for ((slot, _, _), (_, _, item)) in waiting.into_iter().zip(sorted) {
-        order[slot] = item;
-    }
-}
-
-fn promote<T>(
-    order: &mut Vec<T>,
-    visible: usize,
-    now: u64,
-    describe: &impl Fn(&T, u64) -> (bool, Priority),
-) {
-    let entries: Vec<_> = order.iter().map(|item| describe(item, now)).collect();
-    let mut victims: Vec<_> = (0..visible).filter(|&i| !entries[i].0).collect();
-    victims.sort_by(|&a, &b| {
-        entries[a]
-            .1
-            .score
-            .total_cmp(&entries[b].1.score)
-            .then(b.cmp(&a))
+    corvid_ai_agents::projection::prioritize_order(order, capacity, now, |item, at| {
+        let (pinned, priority) = describe(item, at);
+        (
+            pinned,
+            corvid_ai_agents::projection::SlotPriority {
+                score: priority.score,
+                recent_request: priority.recent_request,
+            },
+        )
     });
-    let mut candidates: Vec<_> = (visible..order.len()).collect();
-    candidates.sort_by(|&a, &b| entries[b].1.score.total_cmp(&entries[a].1.score));
-    let swaps: Vec<_> = victims
-        .into_iter()
-        .zip(candidates)
-        .take_while(|&(slot, queued)| entries[queued].1.score > entries[slot].1.score)
-        .collect();
-    if swaps.is_empty() {
-        return;
-    }
-    let mut displaced = vec![None; order.len() - visible];
-    for (slot, queued) in swaps {
-        order.swap(slot, queued);
-        displaced[queued - visible] = Some(slot);
-    }
-    let queued = order.split_off(visible);
-    let mut tail = Vec::new();
-    for (item, slot) in queued.into_iter().zip(displaced) {
-        if let Some(slot) = slot {
-            tail.push((slot, item));
-        } else {
-            order.push(item);
-        }
-    }
-    tail.sort_by_key(|(slot, _)| *slot);
-    order.extend(tail.into_iter().map(|(_, item)| item));
 }
 
 #[cfg(test)]
