@@ -8,8 +8,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use corvid_protocol::paths::{StateRole, state_directory};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -49,7 +48,6 @@ are absent), proceed with a normal text response.
 pub struct McpOptions {
     pub host_id: Option<Uuid>,
     pub workspace_id: Option<Uuid>,
-    pub shared: bool,
     pub command: Option<McpCommand>,
 }
 
@@ -58,15 +56,8 @@ pub enum McpCommand {
     Serve,
     Status,
     Config,
-    Install {
-        agent: McpAgent,
-        no_skill: bool,
-        shared: bool,
-    },
-    Uninstall {
-        agent: McpAgent,
-        no_skill: bool,
-    },
+    Install { agent: McpAgent, no_skill: bool },
+    Uninstall { agent: McpAgent, no_skill: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +95,6 @@ enum BindingMode {
     Dynamic {
         host_id: Option<Uuid>,
         cwd: Option<String>,
-        shared: bool,
     },
 }
 
@@ -160,7 +150,7 @@ impl McpTransport for ControlMcpTransport {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 struct ProviderCatalog {
     #[serde(default)]
     tools: Vec<Value>,
@@ -191,11 +181,10 @@ struct McpSessionState {
     pending_roots_req_ids: HashSet<String>,
     catalog: ProviderCatalog,
     last_fingerprint: Option<String>,
-    cache_path: Option<PathBuf>,
 }
 
 impl McpSessionState {
-    fn new(binding: BindingMode, cache_path: Option<PathBuf>) -> Self {
+    fn new(binding: BindingMode) -> Self {
         Self {
             binding,
             client_name: None,
@@ -206,7 +195,6 @@ impl McpSessionState {
             pending_roots_req_ids: HashSet::new(),
             catalog: ProviderCatalog::default(),
             last_fingerprint: None,
-            cache_path,
         }
     }
 
@@ -236,15 +224,6 @@ fn env_uuid(key: &str) -> Option<Uuid> {
         .and_then(|v| Uuid::parse_str(&v).ok())
 }
 
-fn env_bool(key: &str) -> bool {
-    std::env::var(key).ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
 fn resolve_runtime_dir(runtime_override: Option<PathBuf>) -> Result<PathBuf> {
     match runtime_override {
         Some(dir) => Ok(dir),
@@ -255,12 +234,6 @@ fn resolve_runtime_dir(runtime_override: Option<PathBuf>) -> Result<PathBuf> {
     }
 }
 
-fn default_catalog_cache_path() -> Option<PathBuf> {
-    state_directory(StateRole::Daemon, None)
-        .ok()
-        .map(|dir| dir.join("mcp-catalog-cache.json"))
-}
-
 fn build_initial_binding(
     cli_host: Option<Uuid>,
     cli_ws: Option<Uuid>,
@@ -268,7 +241,6 @@ fn build_initial_binding(
     env_ws: Option<Uuid>,
     env_pane: Option<Uuid>,
     cwd: Option<String>,
-    shared: bool,
 ) -> BindingMode {
     let host_id = cli_host.or(env_host);
     if let Some(workspace_id) = cli_ws.or(env_ws) {
@@ -278,39 +250,7 @@ fn build_initial_binding(
             pane_id: env_pane,
         }
     } else {
-        BindingMode::Dynamic {
-            host_id,
-            cwd,
-            shared,
-        }
-    }
-}
-
-fn load_catalog_cache(path: &Path) -> Option<ProviderCatalog> {
-    let bytes = std::fs::read(path).ok()?;
-    let catalog: ProviderCatalog = serde_json::from_slice(&bytes).ok()?;
-    (!catalog.tools.is_empty()).then_some(catalog)
-}
-
-fn save_catalog_cache(path: &Path, catalog: &ProviderCatalog) {
-    if catalog.tools.is_empty() {
-        return;
-    }
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let Ok(bytes) = serde_json::to_vec(catalog) else {
-        return;
-    };
-    let tmp = parent.join(format!(".mcp-catalog-cache.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_err() {
-        return;
-    }
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        BindingMode::Dynamic { host_id, cwd }
     }
 }
 
@@ -477,22 +417,15 @@ async fn discover_live_providers(
 async fn discover_effective_catalog(
     state: &McpSessionState,
     transport: &dyn McpTransport,
-) -> (ProviderCatalog, bool, Option<ActiveAgentResp>) {
+) -> (ProviderCatalog, Option<ActiveAgentResp>) {
     match &state.binding {
         BindingMode::Pinned { host_id, .. } => {
             let catalog = discover_live_providers(*host_id, transport)
                 .await
                 .unwrap_or_default();
-            if let Some(path) = &state.cache_path {
-                save_catalog_cache(path, &catalog);
-            }
-            (catalog, true, None)
+            (catalog, None)
         }
-        BindingMode::Dynamic {
-            host_id,
-            cwd,
-            shared,
-        } => {
+        BindingMode::Dynamic { host_id, cwd } => {
             let active = resolve_dynamic_agent(state, cwd.as_deref(), None, transport)
                 .await
                 .ok();
@@ -500,18 +433,9 @@ async fn discover_effective_catalog(
                 let catalog = discover_live_providers(*host_id, transport)
                     .await
                     .unwrap_or_default();
-                if let Some(path) = &state.cache_path {
-                    save_catalog_cache(path, &catalog);
-                }
-                return (catalog, true, active);
+                return (catalog, active);
             }
-            if *shared
-                && let Some(path) = &state.cache_path
-                && let Some(cached) = load_catalog_cache(path)
-            {
-                return (cached, false, active);
-            }
-            (ProviderCatalog::default(), false, active)
+            (ProviderCatalog::default(), active)
         }
     }
 }
@@ -527,7 +451,7 @@ async fn resolve_call_context(
             workspace_id,
             pane_id,
         } => Ok((*host_id, *workspace_id, *pane_id)),
-        BindingMode::Dynamic { host_id, cwd, .. } => {
+        BindingMode::Dynamic { host_id, cwd } => {
             let hint = extract_relative_path_hint(arguments);
             let resolved =
                 resolve_dynamic_agent(state, cwd.as_deref(), hint.as_deref(), transport).await;
@@ -589,7 +513,7 @@ async fn handle_mcp_message_async(
                 .filter_map(|entry| entry.get("uri").and_then(Value::as_str))
                 .filter_map(file_uri_to_path)
                 .collect();
-            let (catalog, _, _) = discover_effective_catalog(state, transport).await;
+            let (catalog, _) = discover_effective_catalog(state, transport).await;
             let fp = catalog_fingerprint(&catalog);
             let changed = state.last_fingerprint.as_ref() != Some(&fp);
             state.catalog = catalog;
@@ -640,7 +564,7 @@ async fn handle_mcp_message_async(
                 .and_then(|c| c.get("roots"))
                 .is_some_and(|r| !r.is_null());
 
-            let (catalog, _, _) = discover_effective_catalog(state, transport).await;
+            let (catalog, _) = discover_effective_catalog(state, transport).await;
             let fp = catalog_fingerprint(&catalog);
             state.catalog = catalog;
             state.last_fingerprint = Some(fp);
@@ -662,7 +586,7 @@ async fn handle_mcp_message_async(
         }
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let (catalog, _, _) = discover_effective_catalog(state, transport).await;
+            let (catalog, _) = discover_effective_catalog(state, transport).await;
             let fp = catalog_fingerprint(&catalog);
             state.catalog = catalog;
             state.last_fingerprint = Some(fp);
@@ -684,9 +608,6 @@ async fn handle_mcp_message_async(
                     if !state.catalog.tool_routes.contains_key(tool)
                         && let Ok(live) = discover_live_providers(host_id, transport).await
                     {
-                        if let Some(path) = &state.cache_path {
-                            save_catalog_cache(path, &live);
-                        }
                         state.last_fingerprint = Some(catalog_fingerprint(&live));
                         state.catalog = live;
                     }
@@ -750,7 +671,7 @@ async fn check_catalog_changed(
     if !state.initialized {
         return None;
     }
-    let (catalog, _, _) = discover_effective_catalog(state, transport).await;
+    let (catalog, _) = discover_effective_catalog(state, transport).await;
     let fp = catalog_fingerprint(&catalog);
     if state.last_fingerprint.as_ref() == Some(&fp) {
         return None;
@@ -1019,16 +940,9 @@ fn resolve_agent_cli_in(
     None
 }
 
-fn build_install_command(
-    agent: McpAgent,
-    exe_path: &Path,
-    shared: bool,
-) -> (&'static str, Vec<String>) {
+fn build_install_command(agent: McpAgent, exe_path: &Path) -> (&'static str, Vec<String>) {
     let exe = exe_path.to_string_lossy().into_owned();
-    let mut mcp_args = vec![exe, "mcp".to_owned()];
-    if shared {
-        mcp_args.push("--shared".to_owned());
-    }
+    let mcp_args = vec![exe, "mcp".to_owned()];
     match agent {
         McpAgent::Claude => {
             let mut args = vec![
@@ -1166,11 +1080,10 @@ fn install_with_runner(
     agent: McpAgent,
     exe_path: &Path,
     no_skill: bool,
-    shared: bool,
     home: Option<&Path>,
     mut runner: impl FnMut(&str, &[String]) -> Result<AgentCliOutcome>,
 ) -> Result<String> {
-    let (program, install_args) = build_install_command(agent, exe_path, shared);
+    let (program, install_args) = build_install_command(agent, exe_path);
     let mut outcome = runner(program, &install_args)?;
     if !outcome.success && is_already_exists_error(&outcome.detail) {
         let (rm_program, rm_args) = build_uninstall_command(agent);
@@ -1244,7 +1157,6 @@ pub fn run(options: McpOptions, runtime_override: Option<PathBuf>) -> Result<u32
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
-    let shared = options.shared || env_bool("CORVID_MCP_SHARED");
     let binding = build_initial_binding(
         options.host_id,
         options.workspace_id,
@@ -1252,9 +1164,8 @@ pub fn run(options: McpOptions, runtime_override: Option<PathBuf>) -> Result<u32
         env_uuid("CORVID_WORKSPACE_ID"),
         env_uuid("CORVID_PANE_ID"),
         cwd,
-        shared,
     );
-    let mut state = McpSessionState::new(binding, default_catalog_cache_path());
+    let mut state = McpSessionState::new(binding);
 
     match options.command.unwrap_or(McpCommand::Serve) {
         McpCommand::Serve => {
@@ -1263,7 +1174,7 @@ pub fn run(options: McpOptions, runtime_override: Option<PathBuf>) -> Result<u32
         }
         McpCommand::Status => {
             let exe = current_corvid_executable()?;
-            let (catalog, live, active) =
+            let (catalog, active) =
                 corvid_async::task::block_on(discover_effective_catalog(&state, &transport))?;
             let tool_names: Vec<&str> = catalog
                 .tools
@@ -1280,9 +1191,7 @@ pub fn run(options: McpOptions, runtime_override: Option<PathBuf>) -> Result<u32
                     let pane_label = if pane_id.is_some() { "set" } else { "none" };
                     println!("Context: pinned (host={host_label}, pane={pane_label})");
                 }
-                BindingMode::Dynamic {
-                    host_id, shared, ..
-                } => {
+                BindingMode::Dynamic { host_id, .. } => {
                     let host_label = if host_id.is_some() { "remote" } else { "local" };
                     let live_count = active
                         .as_ref()
@@ -1295,15 +1204,8 @@ pub fn run(options: McpOptions, runtime_override: Option<PathBuf>) -> Result<u32
                     } else {
                         "inactive outside Corvid"
                     };
-                    let source_label = if live {
-                        "live"
-                    } else if *shared && !catalog.tools.is_empty() {
-                        "cached"
-                    } else {
-                        "none"
-                    };
                     println!(
-                        "Context: dynamic (host={host_label}, shared={shared}, live_agents={live_count}, target={target_label}, catalog={source_label})"
+                        "Context: dynamic (host={host_label}, live_agents={live_count}, target={target_label})"
                     );
                 }
             }
@@ -1342,26 +1244,14 @@ pub fn run(options: McpOptions, runtime_override: Option<PathBuf>) -> Result<u32
                     }
                 }))?
             );
-            println!("\nLong-lived shared MCP servers (add \"--shared\" to args):");
-            println!("  [\"{exe_str}\", \"mcp\", \"--shared\"]");
             println!("\nCodex CLI:");
             println!("  codex mcp add corvid -- \"{exe_str}\" mcp");
         }
-        McpCommand::Install {
-            agent,
-            no_skill,
-            shared,
-        } => {
+        McpCommand::Install { agent, no_skill } => {
             let exe = current_corvid_executable()?;
             let home = user_home_dir().ok();
-            let message = install_with_runner(
-                agent,
-                &exe,
-                no_skill,
-                shared,
-                home.as_deref(),
-                run_agent_cli,
-            )?;
+            let message =
+                install_with_runner(agent, &exe, no_skill, home.as_deref(), run_agent_cli)?;
             println!("{message}");
         }
         McpCommand::Uninstall { agent, no_skill } => {
@@ -1466,9 +1356,8 @@ mod tests {
             HashMap::new(),
             None,
         );
-        let binding =
-            build_initial_binding(None, None, None, None, None, Some("/tmp".to_owned()), false);
-        let mut state = McpSessionState::new(binding, None);
+        let binding = build_initial_binding(None, None, None, None, None, Some("/tmp".to_owned()));
+        let mut state = McpSessionState::new(binding);
 
         corvid_async::task::block_on(async {
             let init = handle_mcp_message_async(
@@ -1522,8 +1411,8 @@ mod tests {
             tools_by_service,
             None,
         );
-        let binding = build_initial_binding(None, None, None, Some(ws), Some(pane), None, false);
-        let mut state = McpSessionState::new(binding, None);
+        let binding = build_initial_binding(None, None, None, Some(ws), Some(pane), None);
+        let mut state = McpSessionState::new(binding);
 
         corvid_async::task::block_on(async {
             let init = handle_mcp_message_async(
@@ -1593,16 +1482,9 @@ mod tests {
         );
         *transport.daemon_online.borrow_mut() = false;
 
-        let binding = build_initial_binding(
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("/home/user".to_owned()),
-            false,
-        );
-        let mut state = McpSessionState::new(binding, None);
+        let binding =
+            build_initial_binding(None, None, None, None, None, Some("/home/user".to_owned()));
+        let mut state = McpSessionState::new(binding);
 
         corvid_async::task::block_on(async {
             let init = handle_mcp_message_async(
@@ -1707,10 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_mode_serves_cached_tools_offline_and_routes_when_daemon_returns() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache_path = tmp.path().join("mcp-catalog-cache.json");
-
+    fn plugin_tool_update_emits_list_changed() {
         let mut tools_by_service = HashMap::new();
         tools_by_service.insert(
             "code.guide.v1".to_owned(),
@@ -1727,67 +1606,48 @@ mod tests {
             Some((ws, pane)),
         );
 
-        // First run while daemon is online populates the cache.
-        let binding_online = build_initial_binding(None, None, None, None, None, None, true);
-        let mut online_state = McpSessionState::new(binding_online, Some(cache_path.clone()));
+        let binding = build_initial_binding(None, None, None, None, None, None);
+        let mut state = McpSessionState::new(binding);
         corvid_async::task::block_on(async {
             let _ = handle_mcp_message_async(
                 &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
-                &mut online_state,
+                &mut state,
                 &transport,
             )
             .await;
-        })
-        .unwrap();
-        assert!(cache_path.exists());
-
-        // Next shared server starts before daemon is online: still exposes cached tools.
-        *transport.daemon_online.borrow_mut() = false;
-        let binding_shared = build_initial_binding(None, None, None, None, None, None, true);
-        let mut shared_state = McpSessionState::new(binding_shared, Some(cache_path));
-        corvid_async::task::block_on(async {
-            let list = handle_mcp_message_async(
-                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-                &mut shared_state,
+            let _ = handle_mcp_message_async(
+                &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                &mut state,
                 &transport,
             )
-            .await
-            .pop()
-            .unwrap();
-            assert_eq!(list["result"]["tools"][0]["name"], "focus_code");
+            .await;
 
-            // Calling while daemon is offline returns a clear error.
-            let offline_call = handle_mcp_message_async(
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": { "name": "focus_code", "arguments": {} }
+            // Unchanged catalog emits nothing.
+            assert!(
+                check_catalog_changed(&mut state, &transport)
+                    .await
+                    .is_none()
+            );
+
+            // Adding a new tool triggers notifications/tools/list_changed once.
+            transport.tools_by_service.borrow_mut().insert(
+                "code.guide.v1".to_owned(),
+                json!({
+                    "instructions": "Guide instructions",
+                    "tools": [{ "name": "focus_code" }, { "name": "get_reader_context" }]
                 }),
-                &mut shared_state,
-                &transport,
-            )
-            .await
-            .pop()
-            .unwrap();
-            assert!(offline_call.get("error").is_some());
+            );
+            let notif = check_catalog_changed(&mut state, &transport)
+                .await
+                .expect("should emit notifications/tools/list_changed on tool update");
+            assert_eq!(notif["method"], "notifications/tools/list_changed");
 
-            // Once daemon starts, call succeeds dynamically.
-            *transport.daemon_online.borrow_mut() = true;
-            let live_call = handle_mcp_message_async(
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": 4,
-                    "method": "tools/call",
-                    "params": { "name": "focus_code", "arguments": {} }
-                }),
-                &mut shared_state,
-                &transport,
-            )
-            .await
-            .pop()
-            .unwrap();
-            assert!(live_call.get("result").is_some());
+            // Subsequent tick with the same updated catalog emits nothing.
+            assert!(
+                check_catalog_changed(&mut state, &transport)
+                    .await
+                    .is_none()
+            );
         })
         .unwrap();
     }
@@ -1811,8 +1671,8 @@ mod tests {
             pane_id: None,
             live_agent_count: Some(2),
         };
-        let binding = build_initial_binding(None, None, None, None, None, None, false);
-        let mut state = McpSessionState::new(binding, None);
+        let binding = build_initial_binding(None, None, None, None, None, None);
+        let mut state = McpSessionState::new(binding);
 
         corvid_async::task::block_on(async {
             let list = handle_mcp_message_async(
@@ -1847,7 +1707,7 @@ mod tests {
     #[test]
     fn builds_additive_agent_commands_and_installs_skill_files() {
         let exe = Path::new("/Applications/Corvid.app/Contents/MacOS/corvid");
-        let (prog, args) = build_install_command(McpAgent::Claude, exe, false);
+        let (prog, args) = build_install_command(McpAgent::Claude, exe);
         assert_eq!(prog, "claude");
         assert_eq!(
             args,
@@ -1862,7 +1722,7 @@ mod tests {
                 "mcp",
             ]
         );
-        let (agy_prog, agy_args) = build_install_command(McpAgent::Agy, exe, true);
+        let (agy_prog, agy_args) = build_install_command(McpAgent::Agy, exe);
         assert_eq!(agy_prog, "agy");
         assert_eq!(
             agy_args,
@@ -1873,7 +1733,6 @@ mod tests {
                 "--",
                 "/Applications/Corvid.app/Contents/MacOS/corvid",
                 "mcp",
-                "--shared",
             ]
         );
 
@@ -1964,7 +1823,6 @@ mod tests {
         let message = install_with_runner(
             McpAgent::Claude,
             exe,
-            false,
             false,
             Some(tmp.path()),
             |program, args| {
