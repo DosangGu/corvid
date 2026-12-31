@@ -91,6 +91,6 @@ Read the relevant guide before making changes in that area:
 | Plugin Panes (`ui.pane`, `plugin_panes.v1`) | [docs/architecture/plugin-panes.md](docs/architecture/plugin-panes.md) |
 | Acceptance matrix (A1–A32) | [docs/contributing/coding-and-testing.md](docs/contributing/coding-and-testing.md) |
 | Worktree reuse/caching, multi-PR feature branches, release branches, external PR security review, TODO automation details, or GitHub Release titles | [docs/contributing/workflow-and-prs.md](docs/contributing/workflow-and-prs.md) |
-| Desktop/TUI UX parity and shared workspace behavior | [docs/contributing/presentation-ux.md](docs/contributing/presentation-ux.md) |
+| Desktop/TUI presentation boundaries, shared core keybindings, and workspace behavior | [docs/contributing/presentation-ux.md](docs/contributing/presentation-ux.md) |
 | CI workflows, local UI/TTY/SSH checks, or macOS runner cancellations | [docs/contributing/ci-and-validation.md](docs/contributing/ci-and-validation.md) |
 | User setup, Desktop, Daemon, Agent Deck, or releases | [docs/README.md](docs/README.md) |

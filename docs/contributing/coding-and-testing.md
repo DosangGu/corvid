@@ -47,7 +47,7 @@ negative assertions (including no unexpected process/window/input creation).
 | A29 | Old/new schema peers; unknown optional fields, bodies, enum numbers; missing binding revision; differently encoded retries | Additive fields interoperate; reserved field/enum identifiers cannot be reused; unsupported semantics never become default actions/state; unknown state events invalidate cache; required presence is enforced; dedup uses semantic command identity | P1 foundation, P2 control methods, P3 presentation |
 | A30 | Split/coalesced stream reads; bad preamble/kind/role; zero, overflowing, oversized, or truncated lengths; inconsistent render header; excessive nesting/collections | Exact framing survives arbitrary read boundaries; limits apply before allocation/mutation; invalid frames emit no partial ANSI; only offending connection fails and unrelated work continues | P1 |
 | A31 | Regenerate schema on a clean pinned toolchain and round-trip uint64 above 2^53 and arbitrary bytes | Reproducible generated contract. IDs, revisions, and bytes round-trip exactly. Packaged binaries need no compiler | P1 build |
-| A32 | Run equivalent tab/pane create, select, split, resize, close, detach, and reattach actions through TUI and GUI | Equivalent domain transitions, focus, terminal identity, and lifecycle outcomes. Unsupported capabilities are explicit | Later |
+| A32 | Run equivalent tab/pane create, select, split, resize, close, detach, and reattach actions through TUI and GUI | Compatible domain transitions, focus, terminal identity, and lifecycle outcomes across both clients (visual and feature-for-feature UI parity are not required). Unsupported capabilities are explicit | Later |
 
 ## Optional Local LSP / MCP Tip
 

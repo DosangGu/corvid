@@ -1,20 +1,31 @@
 # Presentation UX
 
-Desktop and TUI should provide as close to the same user experience as
-practical. Review both clients when changing a user-facing workflow and keep
-their keyboard interactions, defaults, feedback, and outcomes aligned. Use
-platform-appropriate presentation. Document any necessary differences, such
-as SSH connection setup or platform limitations, and explain them in the PR.
+Corvid Desktop and the TUI attach to the same daemon-owned multiplexer, but
+serve different environments. Desktop is the graphical multi-host workspace and
+terminal client; the TUI is a standalone, keyboard-first terminal multiplexer
+for environments without Desktop (remote SSH, headless servers, and
+terminal-only workflows).
+
+They share **domain semantics and daemon lifecycle compatibility** plus **core
+`Ctrl-]` leader keybindings** for muscle memory across environments, without
+requiring visual, chrome, or feature-for-feature UI/UX parity.
 
 ## Shared TUI and GUI Behavior
 
-Desktop and TUI aim to provide the same user experience wherever practical.
-Keep workflows, keyboard interactions, defaults, feedback, and outcomes
-aligned across both clients. Use idiomatic graphical and terminal controls.
-Document differences caused by SSH setup, platform capabilities, or other
-constraints so users know what to expect in each client. Presentation code
-maps gestures to shared domain operations, and the execution daemon remains the
-authority for accepted state changes and terminal lifetimes.
+Keep domain transitions, daemon lifecycle outcomes, and core `Ctrl-]` leader
+keybindings aligned across Desktop and TUI so sessions remain cross-attachable
+and familiar. Visual layout, chrome, hints, feedback, and feature scope are
+intentionally independent:
+
+- **Desktop**: Graphical workspace controls, Settings UI, Plugins Manager,
+  multi-host connection picker, and native OS notifications.
+- **TUI**: Minimal terminal chrome, width-aware hints, and keyboard-only
+  multiplexer ergonomics optimized for terminal constraints (including narrow
+  40–80 column SSH viewports). Desktop-only GUI features do not require TUI
+  equivalents, and TUI ergonomics are not gated on Desktop UX parity.
+
+Presentation code maps gestures to shared domain operations, and the execution
+daemon remains the authority for accepted state changes and terminal lifetimes.
 
 | Area | Shared behavior |
 |---|---|
@@ -43,7 +54,8 @@ right tab at equal distance. Closing a background tab preserves focus.
 If none is available, the client detaches.
 Closing the final workspace leaves a fresh layout without a running shell.
 Closing the GUI window releases its writer lease while the daemon keeps its PTYs
-alive. Operation-by-operation parity remains subject to A32.
+alive. Domain and lifecycle compatibility across both clients remains subject to
+A32.
 
 Runtime child exits share the same lifecycle across daemon-managed views
 (including Command Palette agent launches and custom `CreateView.launch` targets)

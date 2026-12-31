@@ -2,7 +2,7 @@
 
 > Split from the Corvid implementation design. See [Architecture Overview](overview.md) for context,
 > [Native OSC Policy & OSC 7577](osc-policy.md) for the four-tier OSC trust model and native-vs-plugin boundary,
-> [Shared TUI and GUI Behavior](../contributing/presentation-ux.md#shared-tui-and-gui-behavior) for UX parity,
+> [Shared TUI and GUI Behavior](../contributing/presentation-ux.md#shared-tui-and-gui-behavior) for domain compatibility, shared core keybindings, and presentation boundaries,
 > and [Terminal Qualification](../qualification/terminal.md) for runtime benchmarks.
 
 ## 7. Terminal runtime, rendering, and input
