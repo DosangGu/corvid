@@ -8,7 +8,7 @@ pub mod types;
 pub use env::{ENV_HOST_LIFETIME_STDIN, ENV_HOST_PID, ENV_HOST_START_TIME, PluginEnv};
 pub use error::SdkError;
 pub use host::{HostClient, HostEventReceiver};
-pub use hub::{HubClient, HubSubscription};
+pub use hub::{HubClient, HubServiceEvent, HubServiceSubscription, HubSubscription};
 pub use pane::{
     FILE_VIEWER_VIEW_KIND, FileViewerState, OpenPluginPaneRequest, OpenedPluginPane, PANE_MOD_ALT,
     PANE_MOD_CTRL, PANE_MOD_META, PANE_MOD_SHIFT, PaneAttachInfo, PaneCursorShape, PaneHostEvent,

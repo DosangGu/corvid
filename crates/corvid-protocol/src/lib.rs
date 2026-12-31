@@ -85,6 +85,7 @@ pub const KITTY_DND_CAPABILITY: &str = "kitty_dnd.v1";
 pub const TERMINAL_HOST_RESTART_CAPABILITY: &str = "terminal_host_restart.v1";
 pub const HUB_EVENTS_CAPABILITY: &str = "hub.events.v1";
 pub const HUB_ACTIONS_CAPABILITY: &str = "hub.actions.v1";
+pub const HUB_SERVICES_CAPABILITY: &str = "hub.services.v1";
 pub const EXTENSION_HOST_CAPABILITY: &str = "extension_host.v1";
 pub const EXTENSION_SERVICE_BUS_CAPABILITY: &str = "extension_service_bus.v1";
 pub const EXTENSION_PLUGIN_PANES_CAPABILITY: &str = "extension_plugin_panes.v1";

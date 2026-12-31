@@ -1,12 +1,18 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use corvid_hub::{
     HostConnectionState, HostSnapshot, HubActionHandler, HubClient, HubEvent, HubServer,
+    HubServiceBridge, HubServiceEvent, HubServiceFuture, HubServiceRecvFuture, HubServiceStream,
     HubTerminalKey, HubTerminalRecord, HubTerminalTarget,
 };
+use corvid_protocol::ProtocolFault;
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{HubTopic, ProgramResumeInfo, ProgramStatus};
+use corvid_protocol::wire::{
+    HubTopic, ProgramResumeInfo, ProgramStatus, ServiceEventBatch, ServiceEventItem,
+    ServiceProviderChanged, ServiceResponse,
+};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -286,4 +292,201 @@ async fn stops_hub_server_cleanly_with_active_event_subscriber() {
         .unwrap();
     result.unwrap();
     worker.join().unwrap();
+}
+
+struct MockServiceStream {
+    rx: async_channel::Receiver<HubServiceEvent>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl HubServiceStream for MockServiceStream {
+    fn recv(&mut self) -> HubServiceRecvFuture<'_> {
+        let rx = self.rx.clone();
+        Box::pin(async move { rx.recv().await.ok() })
+    }
+}
+
+impl Drop for MockServiceStream {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+struct ChannelServiceBridge {
+    rx: Mutex<Option<async_channel::Receiver<HubServiceEvent>>>,
+    stream_dropped: Arc<AtomicBool>,
+}
+
+impl HubServiceBridge for ChannelServiceBridge {
+    fn call_service(
+        &self,
+        service_id: &str,
+        method: &str,
+        payload_json: Vec<u8>,
+    ) -> HubServiceFuture {
+        let service_id = service_id.to_owned();
+        let method = method.to_owned();
+        Box::pin(async move {
+            if service_id != "ai.agents.v1" || method != "get_snapshot" {
+                return Err(ProtocolFault::new("PermissionDenied", "not allowlisted"));
+            }
+            Ok(ServiceResponse {
+                call_id: "mock-call".to_owned(),
+                ok: true,
+                payload_json,
+                error_code: None,
+                error_message: None,
+            })
+        })
+    }
+
+    fn subscribe_service(
+        &self,
+        service_id: &str,
+        topics: Vec<String>,
+    ) -> std::result::Result<Box<dyn HubServiceStream>, ProtocolFault> {
+        if service_id != "ai.agents.v1" || topics.iter().any(|topic| topic != "agents.updated") {
+            return Err(ProtocolFault::new("PermissionDenied", "not allowlisted"));
+        }
+        let rx = self
+            .rx
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| ProtocolFault::new("Busy", "already subscribed"))?;
+        Ok(Box::new(MockServiceStream {
+            rx,
+            dropped: Arc::clone(&self.stream_dropped),
+        }))
+    }
+}
+
+#[compio::test]
+async fn hub_server_without_service_bridge_omits_capability_and_rejects_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+    let (server, _handle) = HubServer::new(
+        &runtime,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Arc::new(RecordingActions::default()),
+    )
+    .unwrap();
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let server_task =
+        compio::runtime::spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    let mut client = HubClient::connect(&runtime, "no-bridge").await.unwrap();
+    assert!(!client.supports_services());
+    let err = client
+        .call_service("ai.agents.v1", "get_snapshot", b"{}".to_vec())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("UnsupportedCapability"));
+
+    drop(client);
+    drop(stop_tx);
+    server_task.await.unwrap().unwrap();
+}
+
+#[compio::test]
+async fn hub_service_bridge_routes_calls_streams_events_and_cleans_up_on_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+    let (event_tx, event_rx) = async_channel::bounded(8);
+    let stream_dropped = Arc::new(AtomicBool::new(false));
+    let bridge = Arc::new(ChannelServiceBridge {
+        rx: Mutex::new(Some(event_rx)),
+        stream_dropped: Arc::clone(&stream_dropped),
+    });
+
+    let (server, handle) = HubServer::new(
+        &runtime,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Arc::new(RecordingActions::default()),
+    )
+    .unwrap();
+    handle.set_service_bridge(bridge);
+    let (stop_tx, stop_rx) = async_channel::bounded(1);
+    let (ready_tx, ready_rx) = async_channel::bounded(1);
+    let server_task =
+        compio::runtime::spawn(async move { server.run(stop_rx, Some(ready_tx)).await });
+    ready_rx.recv().await.unwrap();
+
+    let mut client = HubClient::connect(&runtime, "bridge-client").await.unwrap();
+    assert!(client.supports_services());
+
+    // Allowed call round-trips payload.
+    let resp = client
+        .call_service("ai.agents.v1", "get_snapshot", br#"{"ok":true}"#.to_vec())
+        .await
+        .unwrap();
+    assert!(resp.ok);
+    assert_eq!(resp.payload_json, br#"{"ok":true}"#);
+
+    // Denied call surfaces PermissionDenied.
+    let err = client
+        .call_service("code.guide.v1", "status", b"{}".to_vec())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("PermissionDenied"));
+
+    // Subscribe streams ProviderChanged and Events, then drops stream on disconnect.
+    let mut sub = client
+        .subscribe_service("ai.agents.v1", vec!["agents.updated".to_owned()])
+        .await
+        .unwrap();
+
+    let expected_prov = ServiceProviderChanged {
+        service_id: "ai.agents.v1".to_owned(),
+        available: true,
+        provider_plugin_id: Some("corvid.ai-agents".to_owned()),
+        host_id: None,
+    };
+    event_tx
+        .send(HubServiceEvent::ProviderChanged(expected_prov.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        sub.next_event().await.unwrap(),
+        Some(HubServiceEvent::ProviderChanged(expected_prov))
+    );
+
+    let expected_batch = ServiceEventBatch {
+        events: vec![ServiceEventItem {
+            service_id: "ai.agents.v1".to_owned(),
+            topic: "agents.updated".to_owned(),
+            payload_json: br#"{"agents":[]}"#.to_vec(),
+            sequence: 1,
+            host_id: None,
+        }],
+    };
+    event_tx
+        .send(HubServiceEvent::Events(expected_batch.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        sub.next_event().await.unwrap(),
+        Some(HubServiceEvent::Events(expected_batch))
+    );
+
+    drop(sub);
+    let mut cleaned = false;
+    for _ in 0..50 {
+        if stream_dropped.load(Ordering::Acquire) {
+            cleaned = true;
+            break;
+        }
+        compio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        cleaned,
+        "service stream must be dropped after client disconnect"
+    );
+
+    drop(stop_tx);
+    server_task.await.unwrap().unwrap();
 }

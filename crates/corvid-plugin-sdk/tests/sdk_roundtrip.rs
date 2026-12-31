@@ -1305,3 +1305,198 @@ fn host_client_roundtrips_register_and_clear_pane_resume_and_terminal_process() 
     drop(stop_tx);
     let _ = server_thread.join();
 }
+
+#[test]
+fn hub_client_calls_and_subscribes_to_extension_service_via_bridge() {
+    use corvid_extension_host::ServiceStreamItem;
+    use corvid_hub::{
+        HubServiceBridge, HubServiceEvent as WireHubServiceEvent, HubServiceFuture,
+        HubServiceRecvFuture, HubServiceStream,
+    };
+
+    struct TestExtStream(corvid_extension_host::ServiceEventReceiver);
+
+    impl HubServiceStream for TestExtStream {
+        fn recv(&mut self) -> HubServiceRecvFuture<'_> {
+            Box::pin(async move {
+                match self.0.recv().await? {
+                    ServiceStreamItem::Events(batch) => Some(WireHubServiceEvent::Events(batch)),
+                    ServiceStreamItem::ProviderChanged(changed) => {
+                        Some(WireHubServiceEvent::ProviderChanged(changed))
+                    }
+                }
+            })
+        }
+    }
+
+    struct TestBridge(corvid_extension_host::ExtensionServerHandle);
+
+    impl HubServiceBridge for TestBridge {
+        fn call_service(
+            &self,
+            service_id: &str,
+            method: &str,
+            payload_json: Vec<u8>,
+        ) -> HubServiceFuture {
+            let handle = self.0.clone();
+            let service_id = service_id.to_owned();
+            let method = method.to_owned();
+            Box::pin(async move {
+                if service_id != "ai.agents.v1" || method != "echo" {
+                    return Err(corvid_protocol::ProtocolFault::new(
+                        "PermissionDenied",
+                        "denied by test bridge",
+                    ));
+                }
+                handle
+                    .call_service_from_host(
+                        "corvid.hub-external",
+                        &service_id,
+                        &method,
+                        payload_json,
+                    )
+                    .await
+            })
+        }
+
+        fn subscribe_service(
+            &self,
+            service_id: &str,
+            topics: Vec<String>,
+        ) -> Result<Box<dyn HubServiceStream>, corvid_protocol::ProtocolFault> {
+            let rx = self.0.subscribe_service_stream(service_id, topics)?;
+            Ok(Box::new(TestExtStream(rx)))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("hub");
+    let ext_dir = dir.path().join("ext");
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(plugins_dir.join("provider")).unwrap();
+    std::fs::write(
+        plugins_dir.join("provider/plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.provider",
+            "name": "Provider",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.15.0",
+            "entrypoint": { "unix": "bin" },
+            "provides": ["ai.agents.v1"],
+            "permissions": ["service.provide"]
+        }"#,
+    )
+    .unwrap();
+
+    let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (ext_server, ext_handle, _ext_events) =
+        ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    let (ext_stop_tx, ext_stop_rx) = async_channel::bounded::<()>(1);
+    let (ext_ready_tx, ext_ready_rx) = async_channel::bounded::<()>(1);
+    let ext_thread = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(ext_server.run(ext_stop_rx, Some(ext_ready_tx)))
+    });
+    ext_ready_rx.recv_blocking().unwrap();
+
+    let (hub_server, hub_handle) = HubServer::new(
+        &hub_dir,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Arc::new(corvid_hub::UnavailableActions),
+    )
+    .unwrap();
+    hub_handle.set_service_bridge(Arc::new(TestBridge(ext_handle.clone())));
+    let (hub_stop_tx, hub_stop_rx) = async_channel::bounded::<()>(1);
+    let (hub_ready_tx, hub_ready_rx) = async_channel::bounded::<()>(1);
+    let hub_thread = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(hub_server.run(hub_stop_rx, Some(hub_ready_tx)))
+    });
+    hub_ready_rx.recv_blocking().unwrap();
+
+    let (provider, provider_events) = HostClient::connect(
+        &ext_dir,
+        "corvid.provider",
+        "0.1.0",
+        &[PluginPermission::ServiceProvide],
+    )
+    .unwrap();
+    provider.register_services(&["ai.agents.v1"]).unwrap();
+
+    let provider_handle = provider.clone();
+    let provider_thread = std::thread::spawn(move || {
+        while let Some(ev) = provider_events.next() {
+            match ev {
+                HostEvent::ServiceCall(call) => {
+                    let _ = provider_handle.respond_service_call(&call.call_id, &call.payload_json);
+                }
+                HostEvent::Retire => break,
+                _ => {}
+            }
+        }
+    });
+
+    let hub_client = corvid_plugin_sdk::HubClient::connect(&hub_dir, "stream-deck-test").unwrap();
+    let mut sub = hub_client
+        .subscribe_service("ai.agents.v1", &["agents.updated"])
+        .unwrap();
+    assert!(matches!(
+        sub.next_event().unwrap(),
+        Some(corvid_plugin_sdk::HubServiceEvent::ProviderChanged {
+            ref service_id,
+            available: true,
+            ..
+        }) if service_id == "ai.agents.v1"
+    ));
+
+    let resp: serde_json::Value = hub_client
+        .call_service_json(
+            "ai.agents.v1",
+            "echo",
+            &serde_json::json!({ "hello": "streamdeck" }),
+        )
+        .unwrap();
+    assert_eq!(resp, serde_json::json!({ "hello": "streamdeck" }));
+
+    let err = hub_client
+        .call_service_json::<_, serde_json::Value>(
+            "ai.agents.v1",
+            "forbidden",
+            &serde_json::json!({}),
+        )
+        .unwrap_err();
+    assert!(matches!(err, SdkError::PermissionDenied(_)));
+
+    provider
+        .publish_service_event_json(
+            "ai.agents.v1",
+            "agents.updated",
+            &serde_json::json!({ "count": 3 }),
+        )
+        .unwrap();
+    match sub.next_event().unwrap() {
+        Some(corvid_plugin_sdk::HubServiceEvent::Events(events)) => {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].topic, "agents.updated");
+            let val: serde_json::Value = serde_json::from_slice(&events[0].payload_json).unwrap();
+            assert_eq!(val["count"], 3);
+        }
+        other => panic!("expected Events, got {other:?}"),
+    }
+
+    drop(sub);
+    drop(hub_client);
+    let _ = ext_handle.retire_plugin("corvid.provider");
+    drop(provider);
+    let _ = provider_thread.join();
+    drop(hub_stop_tx);
+    let _ = hub_thread.join();
+    drop(ext_stop_tx);
+    let _ = ext_thread.join();
+}

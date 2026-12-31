@@ -104,6 +104,9 @@ impl DesktopWindows {
             }
         };
         extension_handle.set_hub(hub_handle.clone(), actions);
+        hub_handle.set_service_bridge(std::sync::Arc::new(DesktopHubServiceBridge {
+            extension_handle: extension_handle.clone(),
+        }));
         supervisor.set_extension_handle(extension_handle.clone());
         let remote_service_events = crate::remote_service_events::RemoteServiceEventHub::new(
             host_router.clone(),
@@ -957,6 +960,121 @@ impl HubActionHandler for DesktopHubActions {
     }
 }
 
+const HUB_ALLOWED_AI_AGENTS_SERVICE: &str = "ai.agents.v1";
+const HUB_ALLOWED_AI_AGENTS_METHODS: &[&str] = &[
+    "get_snapshot",
+    "list_providers",
+    "list_launchable_providers",
+    "resolve_provider",
+    "pin_agent",
+    "unpin_agent",
+    "acknowledge_attention",
+    "score_runs",
+];
+const HUB_ALLOWED_AI_AGENTS_TOPICS: &[&str] = &["agents.updated"];
+const HUB_EXTERNAL_CALLER_ID: &str = "corvid.hub-external";
+
+fn validate_hub_service_call(
+    service_id: &str,
+    method: &str,
+) -> std::result::Result<(), corvid_protocol::ProtocolFault> {
+    if service_id != HUB_ALLOWED_AI_AGENTS_SERVICE {
+        return Err(corvid_protocol::ProtocolFault::new(
+            "PermissionDenied",
+            &format!("service '{service_id}' is not exposed through the Hub bridge"),
+        ));
+    }
+    if !HUB_ALLOWED_AI_AGENTS_METHODS.contains(&method) {
+        return Err(corvid_protocol::ProtocolFault::new(
+            "PermissionDenied",
+            &format!("method '{method}' on '{service_id}' is not exposed through the Hub bridge"),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_hub_service_topics(
+    service_id: &str,
+    topics: Vec<String>,
+) -> std::result::Result<Vec<String>, corvid_protocol::ProtocolFault> {
+    if service_id != HUB_ALLOWED_AI_AGENTS_SERVICE {
+        return Err(corvid_protocol::ProtocolFault::new(
+            "PermissionDenied",
+            &format!("service '{service_id}' is not exposed through the Hub bridge"),
+        ));
+    }
+    if topics.is_empty() {
+        return Ok(HUB_ALLOWED_AI_AGENTS_TOPICS
+            .iter()
+            .map(|topic| (*topic).to_owned())
+            .collect());
+    }
+    for topic in &topics {
+        if !HUB_ALLOWED_AI_AGENTS_TOPICS.contains(&topic.as_str()) {
+            return Err(corvid_protocol::ProtocolFault::new(
+                "PermissionDenied",
+                &format!("topic '{topic}' on '{service_id}' is not exposed through the Hub bridge"),
+            ));
+        }
+    }
+    Ok(topics)
+}
+
+struct ExtensionServiceStream(corvid_extension_host::ServiceEventReceiver);
+
+impl corvid_hub::HubServiceStream for ExtensionServiceStream {
+    fn recv(&mut self) -> corvid_hub::HubServiceRecvFuture<'_> {
+        Box::pin(async move {
+            match self.0.recv().await? {
+                corvid_extension_host::ServiceStreamItem::Events(batch) => {
+                    Some(corvid_hub::HubServiceEvent::Events(batch))
+                }
+                corvid_extension_host::ServiceStreamItem::ProviderChanged(changed) => {
+                    Some(corvid_hub::HubServiceEvent::ProviderChanged(changed))
+                }
+            }
+        })
+    }
+}
+
+struct DesktopHubServiceBridge {
+    extension_handle: ExtensionServerHandle,
+}
+
+impl corvid_hub::HubServiceBridge for DesktopHubServiceBridge {
+    fn call_service(
+        &self,
+        service_id: &str,
+        method: &str,
+        payload_json: Vec<u8>,
+    ) -> corvid_hub::HubServiceFuture {
+        if let Err(fault) = validate_hub_service_call(service_id, method) {
+            return Box::pin(async move { Err(fault) });
+        }
+        let handle = self.extension_handle.clone();
+        let service_id = service_id.to_owned();
+        let method = method.to_owned();
+        Box::pin(async move {
+            handle
+                .call_service_from_host(HUB_EXTERNAL_CALLER_ID, &service_id, &method, payload_json)
+                .await
+        })
+    }
+
+    fn subscribe_service(
+        &self,
+        service_id: &str,
+        topics: Vec<String>,
+    ) -> std::result::Result<Box<dyn corvid_hub::HubServiceStream>, corvid_protocol::ProtocolFault>
+    {
+        let normalized = normalize_hub_service_topics(service_id, topics)?;
+        let rx = self
+            .extension_handle
+            .subscribe_service_stream(service_id, normalized)?;
+        Ok(Box::new(ExtensionServiceStream(rx)))
+    }
+}
+
 struct DesktopMediator {
     host_router: HostRouter,
     remote_service_events: crate::remote_service_events::RemoteServiceEventHub,
@@ -1385,5 +1503,47 @@ mod tests {
             .map(|entry| entry.command_id.as_str())
             .collect();
         assert_eq!(ids, vec!["open-agents"]);
+    }
+
+    #[test]
+    fn hub_service_bridge_allowlist_restricts_services_methods_and_topics() {
+        for method in [
+            "get_snapshot",
+            "list_providers",
+            "list_launchable_providers",
+            "resolve_provider",
+            "pin_agent",
+            "unpin_agent",
+            "acknowledge_attention",
+            "score_runs",
+        ] {
+            assert!(validate_hub_service_call("ai.agents.v1", method).is_ok());
+        }
+
+        for denied_service in ["code.guide.v1", "ai.sessions.v1", "custom.plugin.v1"] {
+            let err = validate_hub_service_call(denied_service, "get_snapshot").unwrap_err();
+            assert_eq!(err.code, "PermissionDenied");
+            let sub_err = normalize_hub_service_topics(denied_service, Vec::new()).unwrap_err();
+            assert_eq!(sub_err.code, "PermissionDenied");
+        }
+
+        for denied_method in ["claim_notifications", "launch_provider", "delete_all"] {
+            let err = validate_hub_service_call("ai.agents.v1", denied_method).unwrap_err();
+            assert_eq!(err.code, "PermissionDenied");
+        }
+
+        assert_eq!(
+            normalize_hub_service_topics("ai.agents.v1", Vec::new()).unwrap(),
+            vec!["agents.updated".to_owned()]
+        );
+        assert_eq!(
+            normalize_hub_service_topics("ai.agents.v1", vec!["agents.updated".to_owned()])
+                .unwrap(),
+            vec!["agents.updated".to_owned()]
+        );
+        let topic_err =
+            normalize_hub_service_topics("ai.agents.v1", vec!["internal.secret".to_owned()])
+                .unwrap_err();
+        assert_eq!(topic_err.code, "PermissionDenied");
     }
 }
