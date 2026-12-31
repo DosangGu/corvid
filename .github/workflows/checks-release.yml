@@ -2,6 +2,11 @@ name: Checks / Release
 
 on:
   workflow_call:
+    inputs:
+      sign_macos:
+        description: Sign and notarize macOS release artifacts using the macos-signing environment
+        type: boolean
+        default: false
   pull_request:
     branches: [main, 'release/**']
     paths:
@@ -16,6 +21,9 @@ on:
       - 'tests/**'
       - '.github/actions/apt-install/**'
       - '.github/actions/install-zig/**'
+      - '.github/actions/macos-package-desktop/**'
+      - '.github/actions/macos-signing-cleanup/**'
+      - '.github/actions/macos-signing-setup/**'
       - '.github/actions/rust-cache/**'
       - '.github/scripts/**'
       - '.github/workflows/checks-release.yml'
@@ -27,6 +35,10 @@ on:
         description: Fail if WSL 2 cannot boot on the Windows qualification runner
         type: boolean
         default: false
+      sign_macos:
+        description: Sign and notarize macOS release artifacts using the macos-signing environment
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -34,6 +46,9 @@ on:
       - 'rust-toolchain.toml'
       - '.cargo/**'
       - '.github/actions/install-zig/**'
+      - '.github/actions/macos-package-desktop/**'
+      - '.github/actions/macos-signing-cleanup/**'
+      - '.github/actions/macos-signing-setup/**'
       - '.github/actions/rust-cache/**'
       - '.github/workflows/checks-release.yml'
       - '.github/workflows/native.yml'
@@ -92,6 +107,8 @@ jobs:
     uses: ./.github/workflows/package.yml
     with:
       require_wsl: ${{ inputs.require_wsl || false }}
+      sign_macos: ${{ inputs.sign_macos || false }}
+    secrets: inherit
 
   source-packages:
     needs: check

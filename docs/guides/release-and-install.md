@@ -12,7 +12,7 @@
 | Windows Desktop | `x86_64-pc-windows-msvc` | `corvid-desktop-VERSION-x86_64-pc-windows-msvc.zip` |
 | macOS TUI | `aarch64-apple-darwin` | `corvid-tui-VERSION-aarch64-apple-darwin.tar.gz` |
 | macOS Desktop | `aarch64-apple-darwin` | `corvid-desktop-VERSION-aarch64-apple-darwin.tar.gz` |
-| macOS Desktop installer | Apple Silicon, macOS 15+ | `corvid-desktop-VERSION-aarch64-apple-darwin.dmg` (unsigned) |
+| macOS Desktop installer | Apple Silicon, macOS 15+ | `corvid-desktop-VERSION-aarch64-apple-darwin.dmg` |
 | Windows Desktop Setup | Windows x64 | `corvid-desktop-VERSION-x86_64-pc-windows-msvc-setup.exe` |
 | Linux ARM64 TUI | `aarch64-unknown-linux-musl` | `corvid-tui-VERSION-aarch64-unknown-linux-musl.tar.gz` |
 | Linux ARM64 Desktop | `aarch64-unknown-linux-gnu` | `corvid-desktop-VERSION-aarch64-unknown-linux-gnu.tar.gz` |
@@ -375,11 +375,15 @@ Download `corvid-desktop-VERSION-aarch64-apple-darwin.dmg`, open it, and drag
 the nested **Corvid Agent Deck.app**, and Linux, Windows, and macOS SSH runtimes.
 Launch Desktop and open **Agents** to launch Agent Deck.
 
-These initial packages are **not Developer ID signed or notarized**. Mach-O
-binaries and app bundles use ad-hoc signatures for Apple Silicon integrity.
-After attempting to open the downloaded app, use **System Settings → Privacy &
-Security → Open Anyway** if Gatekeeper blocks it. Only approve a package you
-obtained from the project's release. No system-wide Gatekeeper changes are needed.
+Official macOS release packages use the `app.corvid.desktop` bundle identifier
+and are **Developer ID signed, Hardened Runtime enabled, Apple notarized, and
+stapled** (both `Corvid.app` inside `.tar.gz` and the `.dmg` installer). Local
+source builds and PR CI builds remain ad-hoc signed unless
+`CORVID_MACOS_SIGN_IDENTITY` (and `CORVID_MACOS_NOTARIZE=1` with App Store
+Connect API key variables) are set. Existing `org.corvid.desktop` installations
+remain accepted during in-app updates so upgrading from older releases works
+without manual replacement. For unsigned local or PR builds, use **System
+Settings → Privacy & Security → Open Anyway** if Gatekeeper blocks launch.
 
 For the TUI, use the same user-scoped `install.sh` as Linux:
 

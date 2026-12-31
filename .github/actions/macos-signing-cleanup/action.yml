@@ -1,0 +1,34 @@
+name: Cleanup macOS Developer ID signing
+description: Restore the runner user keychain list and remove the temporary signing keychain and credentials
+runs:
+  using: composite
+  steps:
+    - name: Remove temporary keychain and API key
+      shell: bash
+      run: |
+        set -u
+        signing_dir="${CORVID_MACOS_SIGNING_DIR:-}"
+        keychain_path="${CORVID_MACOS_KEYCHAIN:-}"
+
+        if [[ -z "$signing_dir" || ! -d "$signing_dir" ]]; then
+          exit 0
+        fi
+
+        original_list="$signing_dir/original-keychains.txt"
+        if [[ -f "$original_list" ]]; then
+          set --
+          while IFS= read -r existing_kc; do
+            if [[ -n "$existing_kc" && "$existing_kc" != "$keychain_path" && -e "$existing_kc" ]]; then
+              set -- "$@" "$existing_kc"
+            fi
+          done < "$original_list"
+          if [[ $# -gt 0 ]]; then
+            security list-keychains -d user -s "$@" || true
+          fi
+        fi
+
+        if [[ -n "$keychain_path" ]]; then
+          security delete-keychain "$keychain_path" >/dev/null 2>&1 || true
+        fi
+
+        rm -rf "$signing_dir"

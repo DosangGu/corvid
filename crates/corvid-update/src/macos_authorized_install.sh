@@ -66,7 +66,7 @@ while [ "$entry" != / ]; do
     entry=$(/usr/bin/dirname "$entry")
 done
 
-/usr/bin/codesign --verify --deep --strict -R='identifier "org.corvid.desktop"' "$app"
+/usr/bin/codesign --verify --deep --strict -R='identifier "app.corvid.desktop" or identifier "org.corvid.desktop"' "$app"
 
 parent=$(/usr/bin/dirname "$app")
 app_name=$(/usr/bin/basename "$app")
@@ -88,7 +88,7 @@ digest=$(/usr/bin/shasum -a 256 "$app/Contents/Resources/package.json")
 # Preserve administrator ownership and read-only access for non-administrators.
 /usr/sbin/chown -Rh "$app_uid:$app_gid" "$lock/Corvid.app"
 /bin/chmod -R go-w,a+rX "$lock/Corvid.app"
-/usr/bin/codesign --verify --deep --strict -R='identifier "org.corvid.desktop"' "$lock/Corvid.app"
+/usr/bin/codesign --verify --deep --strict -R='identifier "app.corvid.desktop"' "$lock/Corvid.app"
 actual=$(/usr/bin/codesign --display --verbose=4 "$lock/Corvid.app" 2>&1 | /usr/bin/sed -n 's/^CDHash=//p')
 [ "$actual" = "$cdhash" ] || fail 'The staged Corvid code signature changed.'
 /bin/mv "$app/Contents" "$lock/previous"

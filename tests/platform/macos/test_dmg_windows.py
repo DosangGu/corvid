@@ -14,6 +14,7 @@ import time
 PLATFORM_DIR = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PLATFORM_DIR), str(PLATFORM_DIR / "common"), str(PLATFORM_DIR.parents[1] / "deploy")]
 from macos.driver import Desktop
+from macos_package import verify_developer_id
 from package import MACOS, RUNTIME_TARGETS, WINDOWS_TARGETS, digest
 from scenario import terminate_process_tree, wait_for
 
@@ -108,7 +109,14 @@ def check(assets):
             run("codesign", "--verify", "--deep", "--strict", app)
             info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
             assert info["LSMinimumSystemVersion"] == "15.0"
-            assert info["CFBundleIdentifier"] == "org.corvid.desktop"
+            assert info["CFBundleIdentifier"] == "app.corvid.desktop"
+            if os.environ.get("CORVID_MACOS_EXPECT_SIGNED") == "1":
+                verify_developer_id(dmg, require_runtime=False)
+                verify_developer_id(app, require_runtime=True)
+                run("xcrun", "stapler", "validate", dmg)
+                run("xcrun", "stapler", "validate", app)
+                run("spctl", "--assess", "--type", "open", "--context", "context:primary-signature", "-vv", dmg)
+                run("spctl", "--assess", "--type", "execute", "-vv", app)
             binaries = app / "Contents/MacOS"
             for target in RUNTIME_TARGETS:
                 runtime = app / "Contents/Resources/daemon" / target
