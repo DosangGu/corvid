@@ -20,7 +20,9 @@ const APP_LINK: &str = "macos-app";
 const DESKTOP: &str = "Contents/MacOS/corvid-desktop";
 const CLI: &str = "Contents/MacOS/corvid";
 const METADATA: &str = "Contents/Resources/package.json";
-const IDENTIFIER: &str = "=identifier \"org.corvid.desktop\"";
+const INCOMING_IDENTIFIER: &str = "=identifier \"app.corvid.desktop\"";
+const INSTALLED_IDENTIFIER: &str =
+    "=identifier \"app.corvid.desktop\" or identifier \"org.corvid.desktop\"";
 
 // Invoked by the verified installer while its initiating Desktop or CLI is alive.
 // Exit 3 lets the installer continue a standalone script installation.
@@ -78,8 +80,8 @@ pub fn replace_from_installer(caller: i32) -> Result<u32> {
         incoming.join(CLI) == incoming_cli && incoming != app,
         "invalid staged bundle"
     );
-    verify(&app)?;
-    verify(incoming)?;
+    verify_installed(&app)?;
+    verify_incoming(incoming)?;
     let directory = fs::File::open(&app)?;
     // Lock the persistent outer directory so simultaneous updates cannot exchange Contents.
     if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -123,7 +125,7 @@ pub fn publish_managed(root: &Path, app: &Path) -> Result<u32> {
         app.is_absolute() && app.file_name() == Some(OsStr::new(BUNDLE)),
         "invalid managed Corvid app path"
     );
-    verify(incoming)?;
+    verify_incoming(incoming)?;
     let link = root.join(APP_LINK);
     if link.symlink_metadata().is_ok() {
         ensure!(
@@ -140,7 +142,7 @@ pub fn publish_managed(root: &Path, app: &Path) -> Result<u32> {
         Err(error) => return Err(error.into()),
     };
     if installed.as_ref().is_some_and(|file| !file.is_symlink()) {
-        verify(app)?;
+        verify_installed(app)?;
         if digest(app)? == digest(incoming)? {
             return report_managed_app(app);
         }
@@ -152,7 +154,7 @@ pub fn publish_managed(root: &Path, app: &Path) -> Result<u32> {
         .tempdir_in(parent)?;
     let next = staging.path().join(BUNDLE);
     copy_bundle(incoming, &next)?;
-    verify(&next)?;
+    verify_incoming(&next)?;
 
     match installed {
         None => rename(&next, app, libc::RENAME_EXCL).context("installing the Corvid app")?,
@@ -271,9 +273,17 @@ fn calling_bundle(caller: i32) -> Result<Option<PathBuf>> {
     Ok(Some(fs::canonicalize(app)?))
 }
 
-fn verify(app: &Path) -> Result<()> {
+fn verify_installed(app: &Path) -> Result<()> {
+    verify_with_requirement(app, INSTALLED_IDENTIFIER)
+}
+
+fn verify_incoming(app: &Path) -> Result<()> {
+    verify_with_requirement(app, INCOMING_IDENTIFIER)
+}
+
+fn verify_with_requirement(app: &Path, requirement: &str) -> Result<()> {
     let result = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict", "-R", IDENTIFIER])
+        .args(["--verify", "--deep", "--strict", "-R", requirement])
         .arg(app)
         .output()?;
     ensure!(
@@ -301,7 +311,7 @@ fn replace(app: &Path, incoming: &Path, expected: &str) -> Result<()> {
         .tempdir_in(parent)?;
     let staged_app = staging.path().join("Corvid.app");
     copy_bundle(incoming, &staged_app)?;
-    verify(&staged_app)?;
+    verify_incoming(&staged_app)?;
     ensure!(
         digest(app)? == expected,
         "Corvid changed while the update was being prepared"

@@ -17,6 +17,9 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/checks-release.yml
+    with:
+      sign_macos: true
+    secrets: inherit
 
   publish:
     needs: qualify

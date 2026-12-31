@@ -107,7 +107,12 @@ Deck UI suites, and verifies Cargo source packages on Linux, Windows, and macOS.
 The workflows use `ubuntu-latest`, `windows-latest`, and `macos-latest` for the
 default images. Linux and Windows ARM64 use `ubuntu-26.04-arm` and
 `windows-11-arm`. Release publication builds the assets from the tag with
-the same targets. Each installer job must pass the packaged UI smoke suite
+the same targets and enables `sign_macos: true` to sign, notarize, and staple
+macOS artifacts through the `macos-signing` GitHub Environment (using an
+ephemeral keychain restored and removed on `always()`). PR and default `main`
+builds leave `sign_macos` disabled and use ad-hoc signing; manual
+`Checks / Release` dispatches can set `sign_macos: true` to dry-run signing
+before tagging. Each installer job must pass the packaged UI smoke suite
 before GitHub Release publication. See [build and publish](../guides/release-and-install.md#build-and-publish).
 
 | Platform | Automated behavior |

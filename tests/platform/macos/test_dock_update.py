@@ -21,7 +21,7 @@ from macos_package import build_relaunch_helper, plist, sign
 from package import digest
 
 CLI = "Contents/MacOS/corvid"
-BUNDLE = "org.corvid.desktop"
+BUNDLE = "app.corvid.desktop"
 
 
 def run(*args, **kwargs):

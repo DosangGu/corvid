@@ -1,0 +1,129 @@
+name: Setup macOS Developer ID signing
+description: Configure an ephemeral keychain and App Store Connect API key for Developer ID signing and notarization
+inputs:
+  cert-p12-base64:
+    description: Base64-encoded Developer ID Application .p12 certificate bundle
+    required: true
+  cert-password:
+    description: Password protecting the .p12 certificate bundle
+    required: true
+  signing-identity:
+    description: Exact Developer ID Application codesigning identity
+    required: true
+  api-key-p8-base64:
+    description: Base64-encoded App Store Connect API .p8 private key
+    required: true
+  api-key-id:
+    description: App Store Connect API Key ID
+    required: true
+  api-issuer-id:
+    description: App Store Connect API Issuer ID
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Import Developer ID certificate into temporary keychain
+      shell: bash
+      env:
+        CERT_P12_BASE64: ${{ inputs.cert-p12-base64 }}
+        CERT_PASSWORD: ${{ inputs.cert-password }}
+        SIGNING_IDENTITY: ${{ inputs.signing-identity }}
+        API_KEY_P8_BASE64: ${{ inputs.api-key-p8-base64 }}
+        API_KEY_ID: ${{ inputs.api-key-id }}
+        API_ISSUER_ID: ${{ inputs.api-issuer-id }}
+      run: |
+        set -euo pipefail
+        umask 077
+
+        for var_name in \
+          CERT_P12_BASE64 \
+          CERT_PASSWORD \
+          SIGNING_IDENTITY \
+          API_KEY_P8_BASE64 \
+          API_KEY_ID \
+          API_ISSUER_ID; do
+          if [[ -z "${!var_name:-}" ]]; then
+            echo "Missing required macOS signing secret/input: $var_name" >&2
+            exit 1
+          fi
+        done
+
+        signing_dir="$RUNNER_TEMP/corvid-signing"
+        rm -rf "$signing_dir"
+        mkdir -p "$signing_dir"
+        chmod 700 "$signing_dir"
+
+        keychain_path="$signing_dir/signing.keychain-db"
+        p12_path="$signing_dir/cert.p12"
+        api_key_path="$signing_dir/AuthKey.p8"
+        original_list="$signing_dir/original-keychains.txt"
+
+        # Record before exporting env so macos-signing-cleanup always restores safely.
+        echo "CORVID_MACOS_SIGNING_DIR=$signing_dir" >> "$GITHUB_ENV"
+        echo "CORVID_MACOS_KEYCHAIN=$keychain_path" >> "$GITHUB_ENV"
+
+        security list-keychains -d user | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//' > "$original_list"
+
+        kc_password=$(openssl rand -base64 32)
+        echo "::add-mask::$kc_password"
+
+        security create-keychain -p "$kc_password" "$keychain_path"
+        security set-keychain-settings -lut 3600 "$keychain_path"
+        security unlock-keychain -p "$kc_password" "$keychain_path"
+
+        set -- "$keychain_path"
+        while IFS= read -r existing_kc; do
+          if [[ -n "$existing_kc" && "$existing_kc" != "$keychain_path" ]]; then
+            set -- "$@" "$existing_kc"
+          fi
+        done < "$original_list"
+        security list-keychains -d user -s "$@"
+
+        # Use Python instead of base64 -d/-D to avoid BSD vs GNU flag differences.
+        python3 - "$CERT_P12_BASE64" "$p12_path" <<'PY'
+        import base64
+        import sys
+        from pathlib import Path
+
+        raw = "".join(sys.argv[1].split())
+        Path(sys.argv[2]).write_bytes(base64.b64decode(raw, validate=True))
+        PY
+        chmod 600 "$p12_path"
+
+        security import "$p12_path" \
+          -k "$keychain_path" \
+          -P "$CERT_PASSWORD" \
+          -T /usr/bin/codesign \
+          -T /usr/bin/security \
+          -A
+        security set-key-partition-list \
+          -S apple-tool:,apple:,codesign: \
+          -s \
+          -k "$kc_password" \
+          "$keychain_path"
+        rm -f "$p12_path"
+
+        identities=$(security find-identity -v -p codesigning "$keychain_path")
+        if [[ "$identities" != *"$SIGNING_IDENTITY"* ]]; then
+          echo "Configured signing identity was not found in the temporary keychain." >&2
+          exit 1
+        fi
+
+        python3 - "$API_KEY_P8_BASE64" "$api_key_path" <<'PY'
+        import base64
+        import sys
+        from pathlib import Path
+
+        raw = "".join(sys.argv[1].split())
+        Path(sys.argv[2]).write_bytes(base64.b64decode(raw, validate=True))
+        PY
+        chmod 600 "$api_key_path"
+
+        {
+          echo "CORVID_MACOS_SIGN_IDENTITY=$SIGNING_IDENTITY"
+          echo "CORVID_MACOS_NOTARIZE=1"
+          echo "CORVID_MACOS_EXPECT_SIGNED=1"
+          echo "CORVID_APPLE_API_KEY_PATH=$api_key_path"
+          echo "CORVID_APPLE_API_KEY_ID=$API_KEY_ID"
+          echo "CORVID_APPLE_API_ISSUER_ID=$API_ISSUER_ID"
+        } >> "$GITHUB_ENV"

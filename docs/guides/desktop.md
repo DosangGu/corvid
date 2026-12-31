@@ -445,7 +445,7 @@ from the same source revision. Pass the resulting
 runtime can also be supplied with `-WindowsDaemonDirectory PATH`.
 
 The **Package Corvid** workflow builds all five runtimes before assembling the
-ten Desktop/TUI archives, x64 and ARM64 Windows Setup, and the unsigned macOS DMG. Main-branch and manual runs produce the
+ten Desktop/TUI archives, x64 and ARM64 Windows Setup, and the macOS DMG. Main-branch and manual runs produce the
 `release-assets` workflow artifact. Version tags publish a GitHub Release only
 after all platform checks and package assembly succeed. See the
 [distribution guide](../guides/release-and-install.md#build-and-publish) for details.
@@ -725,6 +725,11 @@ runtime artifacts built from **the same revision**, then run:
 ```sh
 cargo build-desktop /path/to/linux-x64 /path/to/windows-x64 /path/to/linux-arm64 /path/to/windows-arm64
 ```
+
+Official release builds sign and notarize macOS binaries, `Corvid.app`, and the
+DMG via the `macos-signing` GitHub Environment (`CORVID_MACOS_SIGN_IDENTITY`,
+`CORVID_MACOS_NOTARIZE=1`, and `CORVID_APPLE_API_KEY_{PATH,ID,ISSUER_ID}`).
+Local builds without those environment variables remain ad-hoc signed.
 
 CI uses the default Xcode on the `macos-latest` Apple Silicon image for runtime
 and workspace tests, installer version switching and corruption rejection,

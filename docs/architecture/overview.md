@@ -60,7 +60,7 @@ agents through the TUI or GUI; those actions are outside the external focus oper
 | Multiple hosts | Host-qualified IDs and caches from the start | Validate one host first; cross-host operation is later |
 | Native Windows daemon and TUI | Windows x64/ARM64 local sessions and Desktop SSH connections | ConPTY and per-user named pipes. See [Windows local use](../guides/daemon.md#run-locally-on-windows) and [Desktop SSH setup](../guides/desktop.md#windows-quick-start) |
 | WSL connections | Windows Desktop to an installed Linux distribution's default user | `wsl.exe` stdio carries terminal and control relays. Linux owns PTYs and metadata. Setup and planned replacement share the remote connection implementation |
-| Native macOS | macOS 15+ Apple Silicon | Unix PTYs and private sockets; libproc process identity; native Desktop/Agent Deck; unsigned app and DMG packaging. See [macOS support](../guides/desktop.md#macos) for validation boundaries |
+| Native macOS | macOS 15+ Apple Silicon | Unix PTYs and private sockets; libproc process identity; native Desktop/Agent Deck; Developer ID signed and notarized app and DMG packaging on official releases (ad-hoc signed for local/PR builds). See [macOS support](../guides/desktop.md#macos) for validation boundaries |
 
 This is not a replacement for every terminal emulator feature. Zellij and tmux are
 design references, not execution dependencies. There is no public TCP daemon, TLS
