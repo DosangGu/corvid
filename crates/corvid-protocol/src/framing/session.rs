@@ -322,7 +322,9 @@ impl Session {
                 Body::SubscribeHubEvents(_)
                 | Body::ListHubHosts(_)
                 | Body::ListHubTerminals(_)
-                | Body::HubFocusTerminal(_),
+                | Body::HubFocusTerminal(_)
+                | Body::CallService(_)
+                | Body::SubscribeService(_),
             )
             | (PeerRole::Upgrade, Body::UpgradeDaemon(_))
             | (
@@ -814,6 +816,65 @@ mod tests {
         );
         assert!(
             tui.validate_request(&tui.envelope(Some("r4".into()), unsub))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn hub_role_allows_service_bridge_rpcs_and_rejects_extension_only_requests() {
+        let hub = Session {
+            role: PeerRole::Hub,
+            protocol_minor: PROTOCOL_MINOR,
+            host_id: "host-1".into(),
+            server_epoch: "epoch-1".into(),
+            controller_id: Some("hub-client".into()),
+            capabilities: vec![crate::HUB_SERVICES_CAPABILITY.into()],
+            daemon_version: None,
+            client_version: None,
+            min_compatible_client_version: None,
+        };
+
+        let call = Body::CallService(crate::wire::CallService {
+            service_id: "ai.agents.v1".into(),
+            method: "get_snapshot".into(),
+            payload_json: b"{}".to_vec(),
+            host_id: None,
+        });
+        let sub = Body::SubscribeService(crate::wire::SubscribeService {
+            service_id: "ai.agents.v1".into(),
+            topics: vec!["agents.updated".into()],
+            host_id: None,
+            unsubscribe: false,
+        });
+        let reg = Body::RegisterService(crate::wire::RegisterService {
+            plugin_id: "corvid.fake".into(),
+            service_ids: vec!["ai.agents.v1".into()],
+        });
+        let pub_ev = Body::PublishServiceEvent(crate::wire::PublishServiceEvent {
+            service_id: "ai.agents.v1".into(),
+            topic: "agents.updated".into(),
+            payload_json: b"{}".to_vec(),
+        });
+        let launch = Body::LaunchPluginPane(crate::wire::LaunchPluginPane::default());
+
+        assert!(
+            hub.validate_request(&hub.envelope(Some("h1".into()), call))
+                .is_ok()
+        );
+        assert!(
+            hub.validate_request(&hub.envelope(Some("h2".into()), sub))
+                .is_ok()
+        );
+        assert!(
+            hub.validate_request(&hub.envelope(Some("h3".into()), reg))
+                .is_err()
+        );
+        assert!(
+            hub.validate_request(&hub.envelope(Some("h4".into()), pub_ev))
+                .is_err()
+        );
+        assert!(
+            hub.validate_request(&hub.envelope(Some("h5".into()), launch))
                 .is_err()
         );
     }

@@ -4,13 +4,18 @@ use anyhow::{Context, Result};
 use compio::io::util::Splittable;
 use compio::time::timeout;
 use corvid_protocol::wire::envelope::Body;
-use corvid_protocol::wire::{HubTopic, ListHubHosts, ListHubTerminals, SubscribeHubEvents};
+use corvid_protocol::wire::{
+    CallService, HubTopic, ListHubHosts, ListHubTerminals, ServiceResponse, SubscribeHubEvents,
+    SubscribeService,
+};
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, FrameRole, HUB_ACTIONS_CAPABILITY,
-    HUB_EVENTS_CAPABILITY, PeerRole, ProtocolFault, Session, check_hello_result, hello,
+    HUB_EVENTS_CAPABILITY, HUB_SERVICES_CAPABILITY, PeerRole, ProtocolFault, Session,
+    check_hello_result, hello,
 };
 use uuid::Uuid;
 
+use crate::service::HubServiceEvent;
 use crate::state::{HostRecord, HubEvent, HubTerminalRecord, HubTerminalTarget};
 use crate::transport::{self, ClientStream};
 use crate::wire;
@@ -51,6 +56,13 @@ impl HubClient {
 
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    pub fn supports_services(&self) -> bool {
+        self.session
+            .capabilities
+            .iter()
+            .any(|cap| cap == HUB_SERVICES_CAPABILITY)
     }
 
     pub async fn list_hosts(&mut self) -> Result<Vec<HostRecord>> {
@@ -120,6 +132,44 @@ impl HubClient {
         ))
     }
 
+    pub async fn call_service(
+        &mut self,
+        service_id: &str,
+        method: &str,
+        payload_json: Vec<u8>,
+    ) -> Result<ServiceResponse> {
+        let body = Body::CallService(CallService {
+            service_id: service_id.to_owned(),
+            method: method.to_owned(),
+            payload_json,
+            host_id: None,
+        });
+        match self.call(body).await? {
+            Body::ServiceResponse(resp) => Ok(resp),
+            other => anyhow::bail!("unexpected Hub service reply: {other:?}"),
+        }
+    }
+
+    pub async fn subscribe_service(
+        mut self,
+        service_id: &str,
+        topics: Vec<String>,
+    ) -> Result<HubServiceEventStream> {
+        let body = Body::SubscribeService(SubscribeService {
+            service_id: service_id.to_owned(),
+            topics,
+            host_id: None,
+            unsubscribe: false,
+        });
+        match self.call(body).await? {
+            Body::ServiceEventBatch(_) => Ok(HubServiceEventStream {
+                session: self.session,
+                reader: self.reader,
+            }),
+            other => anyhow::bail!("unexpected Hub service subscribe reply: {other:?}"),
+        }
+    }
+
     pub async fn raw_call(&mut self, body: Body) -> Result<Body> {
         self.call(body).await
     }
@@ -166,6 +216,28 @@ impl HubEventStream {
                 .map(Some),
             Body::Error(err) => Err(ProtocolFault::from_wire(&err).into()),
             other => anyhow::bail!("unexpected Hub stream frame: {other:?}"),
+        }
+    }
+}
+
+pub struct HubServiceEventStream {
+    session: Session,
+    reader: CompioFrameReader<ClientStream>,
+}
+
+impl HubServiceEventStream {
+    pub async fn next_event(&mut self) -> Result<Option<HubServiceEvent>> {
+        let Some(envelope) = self.reader.next_envelope().await? else {
+            return Ok(None);
+        };
+        self.session.validate_scope(&envelope)?;
+        match envelope.body.context("missing Hub service event body")? {
+            Body::ServiceEventBatch(batch) => Ok(Some(HubServiceEvent::Events(batch))),
+            Body::ServiceProviderChanged(changed) => {
+                Ok(Some(HubServiceEvent::ProviderChanged(changed)))
+            }
+            Body::Error(err) => Err(ProtocolFault::from_wire(&err).into()),
+            other => anyhow::bail!("unexpected Hub service stream frame: {other:?}"),
         }
     }
 }

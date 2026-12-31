@@ -1,10 +1,10 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use corvid_hub::dto::{HostInfo, HubEvent, HubTopic, TerminalInfo};
-use corvid_hub::{HubClient, HubTerminalTarget};
+use corvid_hub::{HubClient, HubServiceEvent, HubTerminalTarget};
 use uuid::Uuid;
 
 #[derive(Args)]
@@ -49,6 +49,32 @@ enum HubCommand {
         epoch: Uuid,
         #[arg(long)]
         terminal: Uuid,
+    },
+    /// Call or subscribe to allowlisted services bridged through the local Hub.
+    Service {
+        #[command(subcommand)]
+        command: HubServiceCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubServiceCommand {
+    /// Invoke an allowlisted service method and print its JSON response.
+    Call {
+        service: String,
+        method: String,
+        /// Optional JSON request payload (defaults to "{}").
+        #[arg(long)]
+        payload: Option<String>,
+    },
+    /// Subscribe to allowlisted service events (NDJSON with --json).
+    Events {
+        service: String,
+        /// Comma-separated topic names.
+        #[arg(long, value_delimiter = ',')]
+        topics: Vec<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -194,6 +220,40 @@ async fn run_async(options: Options) -> Result<u32> {
                 })
                 .await?;
         }
+        HubCommand::Service { command } => match command {
+            HubServiceCommand::Call {
+                service,
+                method,
+                payload,
+            } => {
+                let payload_bytes = parse_service_payload(payload.as_deref())?;
+                let resp = client
+                    .call_service(&service, &method, payload_bytes)
+                    .await?;
+                if !resp.ok {
+                    bail!(
+                        "{}: {}",
+                        resp.error_code.unwrap_or_else(|| "ServiceError".to_owned()),
+                        resp.error_message.unwrap_or_default()
+                    );
+                }
+                stdout.write_all(&resp.payload_json)?;
+                if !resp.payload_json.ends_with(b"\n") {
+                    writeln!(stdout)?;
+                }
+            }
+            HubServiceCommand::Events {
+                service,
+                topics,
+                json,
+            } => {
+                let mut stream = client.subscribe_service(&service, topics).await?;
+                while let Some(event) = stream.next_event().await? {
+                    write_service_event(&mut stdout, &event, json)?;
+                    stdout.flush()?;
+                }
+            }
+        },
     }
     stdout.flush()?;
     Ok(0)
@@ -220,6 +280,53 @@ fn write_event(out: &mut impl Write, event: &HubEvent, json: bool) -> Result<()>
     if json {
         serde_json::to_writer(&mut *out, event)?;
         writeln!(out)?;
+    } else {
+        writeln!(out, "{event:?}")?;
+    }
+    Ok(())
+}
+
+fn parse_service_payload(raw: Option<&str>) -> Result<Vec<u8>> {
+    let text = raw.unwrap_or("{}");
+    let _: serde_json::Value = serde_json::from_str(text).context("invalid JSON for --payload")?;
+    Ok(text.as_bytes().to_vec())
+}
+
+fn write_service_event(out: &mut impl Write, event: &HubServiceEvent, json: bool) -> Result<()> {
+    if json {
+        match event {
+            HubServiceEvent::Events(batch) => {
+                for item in &batch.events {
+                    let payload: serde_json::Value = serde_json::from_slice(&item.payload_json)
+                        .unwrap_or_else(|_| {
+                            serde_json::Value::String(
+                                String::from_utf8_lossy(&item.payload_json).into_owned(),
+                            )
+                        });
+                    let value = serde_json::json!({
+                        "kind": "event",
+                        "service_id": item.service_id,
+                        "topic": item.topic,
+                        "sequence": item.sequence,
+                        "host_id": item.host_id,
+                        "payload": payload,
+                    });
+                    serde_json::to_writer(&mut *out, &value)?;
+                    writeln!(out)?;
+                }
+            }
+            HubServiceEvent::ProviderChanged(changed) => {
+                let value = serde_json::json!({
+                    "kind": "provider_changed",
+                    "service_id": changed.service_id,
+                    "available": changed.available,
+                    "provider_plugin_id": changed.provider_plugin_id,
+                    "host_id": changed.host_id,
+                });
+                serde_json::to_writer(&mut *out, &value)?;
+                writeln!(out)?;
+            }
+        }
     } else {
         writeln!(out, "{event:?}")?;
     }
@@ -259,5 +366,48 @@ mod tests {
         assert!(line.ends_with('\n'));
         let parsed: HubEvent = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(parsed, event);
+    }
+
+    #[test]
+    fn validates_service_payload_and_writes_ndjson_service_events() {
+        assert_eq!(parse_service_payload(None).unwrap(), b"{}");
+        assert_eq!(
+            parse_service_payload(Some(r#"{"pinned":true}"#)).unwrap(),
+            br#"{"pinned":true}"#
+        );
+        assert!(parse_service_payload(Some("{bad json")).is_err());
+
+        let mut buf = Vec::new();
+        let ev = HubServiceEvent::ProviderChanged(corvid_protocol::wire::ServiceProviderChanged {
+            service_id: "ai.agents.v1".to_owned(),
+            available: true,
+            provider_plugin_id: Some("corvid.ai-agents".to_owned()),
+            host_id: None,
+        });
+        write_service_event(&mut buf, &ev, true).unwrap();
+        let line = String::from_utf8(buf).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(parsed["kind"], "provider_changed");
+        assert_eq!(parsed["service_id"], "ai.agents.v1");
+        assert_eq!(parsed["available"], true);
+        assert_eq!(parsed["provider_plugin_id"], "corvid.ai-agents");
+
+        let mut ev_buf = Vec::new();
+        let batch = HubServiceEvent::Events(corvid_protocol::wire::ServiceEventBatch {
+            events: vec![corvid_protocol::wire::ServiceEventItem {
+                service_id: "ai.agents.v1".to_owned(),
+                topic: "agents.updated".to_owned(),
+                payload_json: br#"{"count":2}"#.to_vec(),
+                sequence: 9,
+                host_id: None,
+            }],
+        });
+        write_service_event(&mut ev_buf, &batch, true).unwrap();
+        let ev_line = String::from_utf8(ev_buf).unwrap();
+        let ev_parsed: serde_json::Value = serde_json::from_str(ev_line.trim()).unwrap();
+        assert_eq!(ev_parsed["kind"], "event");
+        assert_eq!(ev_parsed["topic"], "agents.updated");
+        assert_eq!(ev_parsed["sequence"], 9);
+        assert_eq!(ev_parsed["payload"]["count"], 2);
     }
 }

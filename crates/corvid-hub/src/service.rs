@@ -12,10 +12,12 @@ use corvid_protocol::local::{AcceptOptions, accept_session, ensure_runtime_dir};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     HubActionResult, HubEventBatch, HubHostList, HubTerminalList, HubTopic, Pong,
+    ServiceEventBatch, ServiceProviderChanged, ServiceResponse,
 };
 use corvid_protocol::{
-    COMMAND_TIMEOUT, CompioFrameWriter, HUB_ACTIONS_CAPABILITY, HUB_EVENTS_CAPABILITY, PeerRole,
-    ProtocolFault, Session,
+    COMMAND_TIMEOUT, CompioFrameWriter, HUB_ACTIONS_CAPABILITY, HUB_EVENTS_CAPABILITY,
+    HUB_SERVICES_CAPABILITY, MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB, PeerRole,
+    ProtocolFault, Session, valid_service_id, valid_service_method, valid_service_topic,
 };
 use uuid::Uuid;
 
@@ -50,6 +52,41 @@ impl HubActionHandler for UnavailableActions {
             "no action handler configured".to_owned(),
         ))
     }
+}
+
+pub type HubServiceFuture = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = std::result::Result<ServiceResponse, ProtocolFault>>
+            + 'static,
+    >,
+>;
+
+pub type HubServiceRecvFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<HubServiceEvent>> + 'a>>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HubServiceEvent {
+    Events(ServiceEventBatch),
+    ProviderChanged(ServiceProviderChanged),
+}
+
+pub trait HubServiceStream {
+    fn recv(&mut self) -> HubServiceRecvFuture<'_>;
+}
+
+pub trait HubServiceBridge: Send + Sync {
+    fn call_service(
+        &self,
+        service_id: &str,
+        method: &str,
+        payload_json: Vec<u8>,
+    ) -> HubServiceFuture;
+
+    fn subscribe_service(
+        &self,
+        service_id: &str,
+        topics: Vec<String>,
+    ) -> std::result::Result<Box<dyn HubServiceStream>, ProtocolFault>;
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +131,7 @@ struct HubInner {
     state: HubState,
     next_sub_id: u64,
     subscribers: HashMap<u64, Subscriber>,
+    service_bridge: Option<Arc<dyn HubServiceBridge>>,
 }
 
 #[derive(Clone)]
@@ -108,8 +146,17 @@ impl HubHandle {
                 state: HubState::default(),
                 next_sub_id: 1,
                 subscribers: HashMap::new(),
+                service_bridge: None,
             })),
         }
+    }
+
+    pub fn set_service_bridge(&self, bridge: Arc<dyn HubServiceBridge>) {
+        self.inner.lock().unwrap().service_bridge = Some(bridge);
+    }
+
+    pub(crate) fn service_bridge(&self) -> Option<Arc<dyn HubServiceBridge>> {
+        self.inner.lock().unwrap().service_bridge.clone()
     }
 
     pub fn upsert_host_snapshot(&self, host_id: Uuid, label: String, snapshot: HostSnapshot) {
@@ -351,14 +398,13 @@ async fn serve_peer(
     actions: Arc<dyn HubActionHandler>,
     cancel: CancelToken,
 ) -> Result<()> {
+    let mut capabilities = vec![HUB_EVENTS_CAPABILITY, HUB_ACTIONS_CAPABILITY];
+    if handle.service_bridge().is_some() {
+        capabilities.push(HUB_SERVICES_CAPABILITY);
+    }
     let accepted = match accept_session(
         stream,
-        AcceptOptions::new(
-            PeerRole::Hub,
-            hub_id,
-            epoch,
-            &[HUB_EVENTS_CAPABILITY, HUB_ACTIONS_CAPABILITY],
-        ),
+        AcceptOptions::new(PeerRole::Hub, hub_id, epoch, &capabilities),
     )
     .await
     {
@@ -593,6 +639,188 @@ async fn serve_peer(
                     let _ = reader_task.await;
                 }
                 handle.unsubscribe(sub_id);
+                return Ok(());
+            }
+            Body::CallService(req) => {
+                let Some(bridge) = handle.service_bridge() else {
+                    let fault = ProtocolFault::new(
+                        "UnsupportedCapability",
+                        "Hub service bridge is not configured",
+                    );
+                    send_reply(
+                        &session,
+                        &mut writer,
+                        request_id,
+                        Body::Error(fault.into_wire()),
+                    )
+                    .await?;
+                    continue;
+                };
+                if req.host_id.is_some() {
+                    let fault = ProtocolFault::new(
+                        "InvalidArgument",
+                        "Hub service bridge targets the local host only",
+                    );
+                    send_reply(
+                        &session,
+                        &mut writer,
+                        request_id,
+                        Body::Error(fault.into_wire()),
+                    )
+                    .await?;
+                    continue;
+                }
+                if !valid_service_id(&req.service_id)
+                    || !valid_service_method(&req.method)
+                    || req.payload_json.len() > MAX_SERVICE_PAYLOAD_BYTES
+                {
+                    let fault =
+                        ProtocolFault::new("InvalidArgument", "invalid service call arguments");
+                    send_reply(
+                        &session,
+                        &mut writer,
+                        request_id,
+                        Body::Error(fault.into_wire()),
+                    )
+                    .await?;
+                    continue;
+                }
+                let fut =
+                    bridge.call_service(&req.service_id, &req.method, req.payload_json.clone());
+                let result = corvid_async::select! {
+                    _ = cancel.clone().wait() => return Ok(()),
+                    res = timeout(COMMAND_TIMEOUT, fut) => match res {
+                        Ok(inner) => inner,
+                        Err(_) => Err(ProtocolFault::new("Timeout", "service call timed out")),
+                    },
+                };
+                let reply_body = match result {
+                    Ok(resp) => Body::ServiceResponse(resp),
+                    Err(fault) => Body::Error(fault.into_wire()),
+                };
+                send_reply(&session, &mut writer, request_id, reply_body).await?;
+            }
+            Body::SubscribeService(sub) => {
+                let Some(bridge) = handle.service_bridge() else {
+                    let fault = ProtocolFault::new(
+                        "UnsupportedCapability",
+                        "Hub service bridge is not configured",
+                    );
+                    send_reply(
+                        &session,
+                        &mut writer,
+                        request_id,
+                        Body::Error(fault.into_wire()),
+                    )
+                    .await?;
+                    continue;
+                };
+                if sub.host_id.is_some()
+                    || sub.unsubscribe
+                    || !valid_service_id(&sub.service_id)
+                    || sub.topics.len() > MAX_SERVICE_TOPICS_PER_SUB
+                    || sub.topics.iter().any(|t| !valid_service_topic(t))
+                {
+                    let fault =
+                        ProtocolFault::new("InvalidArgument", "invalid service subscription");
+                    send_reply(
+                        &session,
+                        &mut writer,
+                        request_id,
+                        Body::Error(fault.into_wire()),
+                    )
+                    .await?;
+                    continue;
+                }
+                let mut stream = match bridge.subscribe_service(&sub.service_id, sub.topics.clone())
+                {
+                    Ok(stream) => stream,
+                    Err(fault) => {
+                        send_reply(
+                            &session,
+                            &mut writer,
+                            request_id,
+                            Body::Error(fault.into_wire()),
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+                if send_reply(
+                    &session,
+                    &mut writer,
+                    request_id,
+                    Body::ServiceEventBatch(ServiceEventBatch { events: Vec::new() }),
+                )
+                .await
+                .is_err()
+                {
+                    drop(stream);
+                    return Ok(());
+                }
+                let (eof_tx, eof_rx) = async_channel::bounded::<()>(1);
+                #[cfg(windows)]
+                let reader_cancel = CancelToken::new();
+                #[cfg(windows)]
+                let mut reader_task = {
+                    let reader_task_cancel = reader_cancel.clone();
+                    corvid_async::task::spawn(async move {
+                        while matches!(
+                            reader
+                                .next_envelope()
+                                .with_cancel(reader_task_cancel.clone())
+                                .await,
+                            Ok(Some(_))
+                        ) {}
+                        let _ = eof_tx.send(()).await;
+                    })
+                };
+                #[cfg(not(windows))]
+                let reader_task = corvid_async::task::spawn(async move {
+                    while matches!(reader.next_envelope().await, Ok(Some(_))) {}
+                    let _ = eof_tx.send(()).await;
+                });
+                loop {
+                    corvid_async::select! {
+                        _ = cancel.clone().wait() => {
+                            break;
+                        }
+                        _ = eof_rx.recv() => {
+                            break;
+                        }
+                        event = stream.recv() => {
+                            let Some(service_event) = event else {
+                                break;
+                            };
+                            let body = match service_event {
+                                HubServiceEvent::Events(batch) => Body::ServiceEventBatch(batch),
+                                HubServiceEvent::ProviderChanged(changed) => {
+                                    Body::ServiceProviderChanged(changed)
+                                }
+                            };
+                            if send_reply(&session, &mut writer, None, body).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    reader_cancel.cancel();
+                    if timeout(std::time::Duration::from_millis(200), &mut reader_task)
+                        .await
+                        .is_err()
+                    {
+                        reader_task.abort();
+                        let _ = reader_task.await;
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    reader_task.abort();
+                    let _ = reader_task.await;
+                }
+                drop(stream);
                 return Ok(());
             }
             _ => {
