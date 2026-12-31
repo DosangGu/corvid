@@ -196,6 +196,8 @@ def sign_binaries(paths):
     identity = signing_identity()
     should_notarize = notarize_enabled()
     for path in resolved:
+        # GitHub artifact downloads strip Unix mode bits; restore +x before signing and validation.
+        path.chmod(0o755)
         sign(path, runtime=True)
         run("codesign", "--verify", "--strict", path)
         if identity is not None:

@@ -6,6 +6,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -192,6 +193,21 @@ class SigningAndNotarizationTests(unittest.TestCase):
         daemon = self.directory / "corvidd"
         cli.write_bytes(b"cli")
         daemon.write_bytes(b"daemon")
+        cli.chmod(0o644)
+        daemon.chmod(0o644)
+        events = []
+        original_chmod = Path.chmod
+
+        def record_chmod(path, mode, *args, **kwargs):
+            if path in (cli.resolve(), daemon.resolve()):
+                events.append(("chmod", path, mode))
+            return original_chmod(path, mode, *args, **kwargs)
+
+        def record_sign(path, **kwargs):
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755)
+            events.append(("sign", path))
+
         with self.env(
             CORVID_MACOS_SIGN_IDENTITY="Developer ID Application: Test (TEAM123456)",
             CORVID_MACOS_NOTARIZE="1",
@@ -199,11 +215,18 @@ class SigningAndNotarizationTests(unittest.TestCase):
             CORVID_APPLE_API_KEY_ID="KEYID12345",
             CORVID_APPLE_API_ISSUER_ID="00000000-0000-0000-0000-000000000000",
         ), patch("macos_package.sys.platform", "darwin"), \
-             patch("macos_package.sign") as sign, \
+             patch.object(Path, "chmod", autospec=True, side_effect=record_chmod), \
+             patch("macos_package.sign", side_effect=record_sign) as sign, \
              patch("macos_package.verify_developer_id") as verify_dev, \
              patch("macos_package.run") as run, \
              patch("macos_package.notarize_archive") as notarize_archive:
             macos_package.sign_binaries([cli, daemon])
+        self.assertEqual(events, [
+            ("chmod", cli.resolve(), 0o755),
+            ("sign", cli.resolve()),
+            ("chmod", daemon.resolve(), 0o755),
+            ("sign", daemon.resolve()),
+        ])
         self.assertEqual(sign.call_count, 2)
         self.assertEqual(verify_dev.call_count, 2)
         self.assertEqual(run.call_args_list[0].args, ("codesign", "--verify", "--strict", cli.resolve()))
