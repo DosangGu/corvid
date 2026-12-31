@@ -332,11 +332,13 @@ impl Control<'_> {
                 } else if call.service_id == "corvid.mcp.v1" {
                     match handle_builtin_mcp_service(
                         self.metadata,
-                        self.workspaces.plugins(),
+                        self.workspaces,
                         "",
                         &call.method,
                         &call.payload_json,
-                    ) {
+                    )
+                    .await
+                    {
                         Ok(resp) => Body::ServiceResponse(resp),
                         Err(fault) => Body::Error(fault.into_wire()),
                     }
@@ -924,12 +926,40 @@ fn bootstrap_error(request_id: Option<String>, error: ProtocolFault) -> Envelope
     }
 }
 
+fn normalize_agent_family(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "agy" || lower.starts_with("antigravity") {
+        Some("agy")
+    } else if lower == "claude" || lower.starts_with("claude-") {
+        Some("claude")
+    } else if lower == "codex" || lower.starts_with("codex-") {
+        Some("codex")
+    } else {
+        None
+    }
+}
+
 fn is_known_agent_name(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
         "agy" | "antigravity" | "claude" | "claude-code" | "codex"
     )
+}
+
+fn pane_agent_family(
+    display: &crate::sync::metadata::DisplayLayout,
+    pane_id: uuid::Uuid,
+) -> Option<&'static str> {
+    if let Some(status) = display.program_statuses.get(&pane_id)
+        && let Some(family) = normalize_agent_family(&status.app)
+    {
+        return Some(family);
+    }
+    display
+        .program_resumes
+        .get(&pane_id)
+        .and_then(|resume| normalize_agent_family(&resume.program))
 }
 
 fn is_live_agent_pane(display: &crate::sync::metadata::DisplayLayout, pane_id: uuid::Uuid) -> bool {
@@ -947,16 +977,96 @@ fn is_live_agent_pane(display: &crate::sync::metadata::DisplayLayout, pane_id: u
         .is_some_and(|resume| is_known_agent_name(&resume.program))
 }
 
-fn handle_builtin_mcp_service(
+fn is_generic_ancestor_dir(path: &std::path::Path, home: Option<&std::path::Path>) -> bool {
+    path.parent().is_none() || home.is_some_and(|h| path == h)
+}
+
+fn score_directory_match(
+    query: &std::path::Path,
+    candidate_dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Option<usize> {
+    if is_generic_ancestor_dir(query, home) {
+        return None;
+    }
+    if query.starts_with(candidate_dir) {
+        return Some(candidate_dir.as_os_str().len() + 10_000);
+    }
+    if candidate_dir.starts_with(query) {
+        return Some(query.as_os_str().len());
+    }
+    None
+}
+
+fn is_safe_relative_path(raw: &str) -> bool {
+    let path = std::path::Path::new(raw);
+    !raw.is_empty()
+        && !path.is_absolute()
+        && path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+}
+
+#[derive(Clone)]
+struct McpAgentCandidate {
+    workspace_id: uuid::Uuid,
+    pane_id: uuid::Uuid,
+    pane_dir: Option<String>,
+    ws_dir: Option<String>,
+    agent_family: Option<&'static str>,
+    is_working: bool,
+}
+
+fn narrow_by_directories(
+    candidates: &[McpAgentCandidate],
+    queries: &[&str],
+    home: Option<&std::path::Path>,
+) -> Option<Vec<McpAgentCandidate>> {
+    let mut best_score = 0_usize;
+    let mut matched: Vec<McpAgentCandidate> = Vec::new();
+    for query_str in queries {
+        let trimmed = query_str.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let query_path = std::path::Path::new(trimmed);
+        for candidate in candidates {
+            let candidate_best = [candidate.pane_dir.as_deref(), candidate.ws_dir.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter_map(|dir| {
+                    score_directory_match(query_path, std::path::Path::new(dir), home)
+                })
+                .max();
+            if let Some(score) = candidate_best {
+                if score > best_score {
+                    best_score = score;
+                    matched.clear();
+                    matched.push(candidate.clone());
+                } else if score == best_score
+                    && !matched.iter().any(|item| item.pane_id == candidate.pane_id)
+                {
+                    matched.push(candidate.clone());
+                }
+            }
+        }
+    }
+    (!matched.is_empty()).then_some(matched)
+}
+
+async fn handle_builtin_mcp_service(
     metadata: &MetadataView,
-    plugins: &crate::plugins::PluginBridge,
+    workspaces: &Workspaces,
     call_id: &str,
     method: &str,
     payload_json: &[u8],
 ) -> std::result::Result<corvid_protocol::wire::ServiceResponse, ProtocolFault> {
     match method {
         "list_providers" => {
-            let providers = plugins.mcp_providers();
+            let providers = workspaces.plugins().mcp_providers();
             let bytes = serde_json::to_vec(&serde_json::json!({ "providers": providers }))
                 .map_err(|e| ProtocolFault::new("Internal", &e.to_string()))?;
             Ok(corvid_protocol::wire::ServiceResponse {
@@ -969,7 +1079,8 @@ fn handle_builtin_mcp_service(
         }
         "resolve_active_agent" => {
             let display = metadata.display();
-            resolve_active_agent_from_display(&display, call_id, payload_json)
+            let focus_hints = workspaces.active_mcp_focus_hints().await;
+            resolve_active_agent_from_display(&display, &focus_hints, call_id, payload_json)
         }
         other => Err(ProtocolFault::new(
             "MethodNotFound",
@@ -980,6 +1091,7 @@ fn handle_builtin_mcp_service(
 
 fn resolve_active_agent_from_display(
     display: &crate::sync::metadata::DisplayLayout,
+    focus_hints: &crate::workspaces::McpFocusHints,
     call_id: &str,
     payload_json: &[u8],
 ) -> std::result::Result<corvid_protocol::wire::ServiceResponse, ProtocolFault> {
@@ -987,6 +1099,12 @@ fn resolve_active_agent_from_display(
     struct ResolveReq {
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        roots: Vec<String>,
+        #[serde(default)]
+        client_name: Option<String>,
+        #[serde(default)]
+        relative_path_hint: Option<String>,
     }
     let req: ResolveReq = if payload_json.is_empty() {
         ResolveReq::default()
@@ -994,7 +1112,8 @@ fn resolve_active_agent_from_display(
         serde_json::from_slice(payload_json)
             .map_err(|e| ProtocolFault::new("InvalidArgument", &e.to_string()))?
     };
-    let mut candidates: Vec<(uuid::Uuid, uuid::Uuid, Option<String>, Option<String>)> = Vec::new();
+
+    let mut candidates: Vec<McpAgentCandidate> = Vec::new();
     for ws in &display.layout.workspaces {
         let ws_dir = ws
             .directory
@@ -1009,44 +1128,141 @@ fn resolve_active_agent_from_display(
                         .reported_directories
                         .get(&pane_id)
                         .map(|d| d.path.clone());
-                    candidates.push((ws.id, pane_id, pane_dir, ws_dir.clone()));
+                    let agent_family = pane_agent_family(display, pane_id);
+                    let is_working = display.program_statuses.get(&pane_id).is_some_and(|s| {
+                        s.phase == corvid_protocol::wire::ProgramPhase::Working as i32
+                    });
+                    candidates.push(McpAgentCandidate {
+                        workspace_id: ws.id,
+                        pane_id,
+                        pane_dir,
+                        ws_dir: ws_dir.clone(),
+                        agent_family,
+                        is_working,
+                    });
                 }
             }
         }
     }
 
-    let chosen = if let Some(cwd_str) = req.cwd.as_deref().filter(|s| !s.is_empty()) {
-        let cwd_path = std::path::Path::new(cwd_str);
-        let mut best: Option<(usize, uuid::Uuid, uuid::Uuid)> = None;
-        for (ws_id, pane_id, pane_dir, ws_dir) in &candidates {
-            for dir in [pane_dir.as_deref(), ws_dir.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                let p = std::path::Path::new(dir);
-                if cwd_path.starts_with(p) || p.starts_with(cwd_path) {
-                    let score = dir.len();
-                    if best.is_none_or(|(b_score, _, _)| score > b_score) {
-                        best = Some((score, *ws_id, *pane_id));
-                    }
-                }
+    let live_agent_count = candidates.len();
+    let home = std::env::home_dir();
+
+    if candidates.len() > 1
+        && let Some(family) = req.client_name.as_deref().and_then(normalize_agent_family)
+    {
+        let matching: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.agent_family == Some(family))
+            .cloned()
+            .collect();
+        if !matching.is_empty() {
+            candidates = matching;
+        }
+    }
+
+    if candidates.len() > 1 {
+        let root_refs: Vec<&str> = req.roots.iter().map(String::as_str).collect();
+        if let Some(matched) = narrow_by_directories(&candidates, &root_refs, home.as_deref()) {
+            candidates = matched;
+        } else if let Some(cwd_str) = req.cwd.as_deref()
+            && let Some(matched) = narrow_by_directories(&candidates, &[cwd_str], home.as_deref())
+        {
+            candidates = matched;
+        }
+    }
+
+    if candidates.len() > 1
+        && let Some(hint) = req
+            .relative_path_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| is_safe_relative_path(h))
+    {
+        let matching: Vec<_> = candidates
+            .iter()
+            .filter(|c| {
+                [c.ws_dir.as_deref(), c.pane_dir.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|base| std::path::Path::new(base).join(hint).exists())
+            })
+            .cloned()
+            .collect();
+        if !matching.is_empty() {
+            candidates = matching;
+        }
+    }
+
+    if candidates.len() > 1 && !focus_hints.focused_locations.is_empty() {
+        let pane_focused: Vec<_> = candidates
+            .iter()
+            .filter(|c| {
+                focus_hints
+                    .focused_locations
+                    .contains(&(c.workspace_id, c.pane_id))
+            })
+            .cloned()
+            .collect();
+        if !pane_focused.is_empty() {
+            candidates = pane_focused;
+        } else {
+            let ws_focused: Vec<_> = candidates
+                .iter()
+                .filter(|c| {
+                    focus_hints
+                        .focused_locations
+                        .iter()
+                        .any(|(ws, _)| *ws == c.workspace_id)
+                })
+                .cloned()
+                .collect();
+            if !ws_focused.is_empty() {
+                candidates = ws_focused;
             }
         }
-        best.map(|(_, ws_id, pane_id)| (ws_id, pane_id))
-            .or_else(|| (candidates.len() == 1).then(|| (candidates[0].0, candidates[0].1)))
-    } else if candidates.len() == 1 {
-        Some((candidates[0].0, candidates[0].1))
-    } else {
-        None
-    };
+    }
 
-    let (workspace_id, pane_id) = match chosen {
-        Some((ws, pane)) => (Some(ws), Some(pane)),
-        None => (None, None),
+    if candidates.len() > 1 {
+        let working: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.is_working)
+            .cloned()
+            .collect();
+        if !working.is_empty() {
+            candidates = working;
+        }
+    }
+
+    if candidates.len() > 1 {
+        let max_input = candidates
+            .iter()
+            .filter_map(|c| focus_hints.last_input_unix_ms.get(&c.pane_id).copied())
+            .max();
+        if let Some(max_ts) = max_input {
+            let recent: Vec<_> = candidates
+                .iter()
+                .filter(|c| focus_hints.last_input_unix_ms.get(&c.pane_id) == Some(&max_ts))
+                .cloned()
+                .collect();
+            if !recent.is_empty() {
+                candidates = recent;
+            }
+        }
+    }
+
+    let (workspace_id, pane_id) = if candidates.len() == 1 {
+        (
+            Some(candidates[0].workspace_id),
+            Some(candidates[0].pane_id),
+        )
+    } else {
+        (None, None)
     };
     let bytes = serde_json::to_vec(&serde_json::json!({
         "workspace_id": workspace_id,
         "pane_id": pane_id,
+        "live_agent_count": live_agent_count,
     }))
     .map_err(|e| ProtocolFault::new("Internal", &e.to_string()))?;
     Ok(corvid_protocol::wire::ServiceResponse {
@@ -1576,12 +1792,15 @@ mod tests {
             }),
         );
 
+        let hints = crate::workspaces::McpFocusHints::default();
+
         // Single live agent pane matches even without cwd.
-        let resp = resolve_active_agent_from_display(&updates.display(), "c1", b"{}")
+        let resp = resolve_active_agent_from_display(&updates.display(), &hints, "c1", b"{}")
             .expect("resolve_active_agent succeeds");
         let parsed: serde_json::Value = serde_json::from_slice(&resp.payload_json).unwrap();
         assert_eq!(parsed["workspace_id"], ws1.to_string());
         assert_eq!(parsed["pane_id"], pane_agy_1.to_string());
+        assert_eq!(parsed["live_agent_count"], 1);
 
         // Second live agent pane makes no-cwd ambiguous -> null.
         updates.publish_program_status(
@@ -1597,14 +1816,31 @@ mod tests {
                 session_id: None,
             }),
         );
-        let ambig = resolve_active_agent_from_display(&updates.display(), "c2", b"{}")
+        let ambig = resolve_active_agent_from_display(&updates.display(), &hints, "c2", b"{}")
             .expect("ambiguous query succeeds");
         let ambig_val: serde_json::Value = serde_json::from_slice(&ambig.payload_json).unwrap();
         assert!(ambig_val["workspace_id"].is_null());
+        assert_eq!(ambig_val["live_agent_count"], 2);
+
+        // Generic ancestor directories ($HOME or /) do not disambiguate.
+        if let Some(home) = std::env::home_dir() {
+            let home_req = serde_json::json!({ "cwd": home.to_string_lossy() });
+            let home_resp = resolve_active_agent_from_display(
+                &updates.display(),
+                &hints,
+                "c2b",
+                home_req.to_string().as_bytes(),
+            )
+            .expect("home cwd query succeeds");
+            let home_val: serde_json::Value =
+                serde_json::from_slice(&home_resp.payload_json).unwrap();
+            assert!(home_val["workspace_id"].is_null());
+        }
 
         // Passing cwd disambiguates cleanly to repo-b.
         let by_cwd = resolve_active_agent_from_display(
             &updates.display(),
+            &hints,
             "c3",
             br#"{"cwd":"/work/repo-b/src"}"#,
         )
@@ -1612,6 +1848,162 @@ mod tests {
         let cwd_val: serde_json::Value = serde_json::from_slice(&by_cwd.payload_json).unwrap();
         assert_eq!(cwd_val["workspace_id"], ws2.to_string());
         assert_eq!(cwd_val["pane_id"], pane_agy_2.to_string());
+
+        // client_name narrows agy vs claude even when cwd is absent.
+        let by_client = resolve_active_agent_from_display(
+            &updates.display(),
+            &hints,
+            "c4",
+            br#"{"client_name":"antigravity"}"#,
+        )
+        .expect("client_name query succeeds");
+        let client_val: serde_json::Value =
+            serde_json::from_slice(&by_client.payload_json).unwrap();
+        assert_eq!(client_val["workspace_id"], ws1.to_string());
+        assert_eq!(client_val["pane_id"], pane_agy_1.to_string());
+
+        // roots takes precedence over stale cwd.
+        let by_roots = resolve_active_agent_from_display(
+            &updates.display(),
+            &hints,
+            "c5",
+            br#"{"cwd":"/work/repo-a","roots":["/work/repo-b/crates"]}"#,
+        )
+        .expect("roots query succeeds");
+        let roots_val: serde_json::Value = serde_json::from_slice(&by_roots.payload_json).unwrap();
+        assert_eq!(roots_val["workspace_id"], ws2.to_string());
+        assert_eq!(roots_val["pane_id"], pane_agy_2.to_string());
+    }
+
+    #[test]
+    fn builtin_mcp_resolve_active_agent_uses_focus_working_input_and_file_hints() {
+        use corvid_core::layout::{Layout, Node, PaneContent, Tab, Workspace};
+        use corvid_protocol::wire::ProgramStatus;
+
+        let tmp1 = tempfile::tempdir().unwrap();
+        let tmp2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp2.path().join("src")).unwrap();
+        std::fs::write(tmp2.path().join("src/only_in_two.rs"), "fn main() {}\n").unwrap();
+
+        let ws1 = uuid::Uuid::new_v4();
+        let pane1 = uuid::Uuid::new_v4();
+        let ws2 = uuid::Uuid::new_v4();
+        let pane2 = uuid::Uuid::new_v4();
+
+        let layout = Layout {
+            workspaces: vec![
+                Workspace {
+                    id: ws1,
+                    label: "One".into(),
+                    directory: Some(tmp1.path().to_string_lossy().as_bytes().to_vec()),
+                    tabs: vec![Tab {
+                        id: uuid::Uuid::new_v4(),
+                        label: "t1".into(),
+                        manual_name: None,
+                        auto_name: None,
+                        auto_name_owner: None,
+                        root: Node::Pane {
+                            id: pane1,
+                            last_cwd: None,
+                            content: PaneContent::Terminal,
+                        },
+                    }],
+                },
+                Workspace {
+                    id: ws2,
+                    label: "Two".into(),
+                    directory: Some(tmp2.path().to_string_lossy().as_bytes().to_vec()),
+                    tabs: vec![Tab {
+                        id: uuid::Uuid::new_v4(),
+                        label: "t2".into(),
+                        manual_name: None,
+                        auto_name: None,
+                        auto_name_owner: None,
+                        root: Node::Pane {
+                            id: pane2,
+                            last_cwd: None,
+                            content: PaneContent::Terminal,
+                        },
+                    }],
+                },
+            ],
+        };
+
+        let updates = crate::sync::metadata::MetadataUpdates::in_memory(layout);
+        for pane in [pane1, pane2] {
+            updates.publish_program_status(
+                pane,
+                Some(ProgramStatus {
+                    phase: corvid_protocol::wire::ProgramPhase::Idle as i32,
+                    wait_kind: 0,
+                    progress: None,
+                    app: "agy".into(),
+                    title: String::new(),
+                    message: String::new(),
+                    osc_7501: true,
+                    session_id: None,
+                }),
+            );
+        }
+
+        // relative_path_hint narrows to ws2; traversal attempt is ignored.
+        let hint_resp = resolve_active_agent_from_display(
+            &updates.display(),
+            &crate::workspaces::McpFocusHints::default(),
+            "f1",
+            br#"{"relative_path_hint":"src/only_in_two.rs"}"#,
+        )
+        .unwrap();
+        let hint_val: serde_json::Value = serde_json::from_slice(&hint_resp.payload_json).unwrap();
+        assert_eq!(hint_val["workspace_id"], ws2.to_string());
+
+        let bad_hint = resolve_active_agent_from_display(
+            &updates.display(),
+            &crate::workspaces::McpFocusHints::default(),
+            "f2",
+            br#"{"relative_path_hint":"../etc/passwd"}"#,
+        )
+        .unwrap();
+        let bad_val: serde_json::Value = serde_json::from_slice(&bad_hint.payload_json).unwrap();
+        assert!(bad_val["workspace_id"].is_null());
+
+        // Focused client location narrows to ws1/pane1.
+        let focused_hints = crate::workspaces::McpFocusHints {
+            focused_locations: vec![(ws1, pane1)],
+            last_input_unix_ms: std::collections::HashMap::new(),
+        };
+        let focused_resp =
+            resolve_active_agent_from_display(&updates.display(), &focused_hints, "f3", b"{}")
+                .unwrap();
+        let focused_val: serde_json::Value =
+            serde_json::from_slice(&focused_resp.payload_json).unwrap();
+        assert_eq!(focused_val["workspace_id"], ws1.to_string());
+        assert_eq!(focused_val["pane_id"], pane1.to_string());
+
+        // ProgramPhase::Working narrows when focus hints are empty.
+        updates.publish_program_status(
+            pane2,
+            Some(ProgramStatus {
+                phase: corvid_protocol::wire::ProgramPhase::Working as i32,
+                wait_kind: 0,
+                progress: None,
+                app: "agy".into(),
+                title: String::new(),
+                message: String::new(),
+                osc_7501: true,
+                session_id: None,
+            }),
+        );
+        let working_resp = resolve_active_agent_from_display(
+            &updates.display(),
+            &crate::workspaces::McpFocusHints::default(),
+            "f4",
+            b"{}",
+        )
+        .unwrap();
+        let working_val: serde_json::Value =
+            serde_json::from_slice(&working_resp.payload_json).unwrap();
+        assert_eq!(working_val["workspace_id"], ws2.to_string());
     }
 
     #[cfg(unix)]

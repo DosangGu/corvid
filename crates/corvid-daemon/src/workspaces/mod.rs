@@ -224,6 +224,12 @@ enum ReservedSwitch {
     },
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct McpFocusHints {
+    pub(crate) focused_locations: Vec<(Uuid, Uuid)>,
+    pub(crate) last_input_unix_ms: HashMap<Uuid, u64>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Workspaces {
     registry: RegistryActor,
@@ -489,6 +495,38 @@ impl Workspaces {
 
     pub(crate) fn plugins(&self) -> &crate::plugins::PluginBridge {
         &self.plugins
+    }
+
+    pub(crate) async fn active_mcp_focus_hints(&self) -> McpFocusHints {
+        let Ok(hints) = timeout(
+            Duration::from_millis(250),
+            self.registry.request(|registry| {
+                let focused_locations = registry
+                    .clients
+                    .values()
+                    .filter_map(|client| {
+                        client
+                            .view
+                            .as_ref()
+                            .map(|view| (view.location.workspace, view.location.pane))
+                    })
+                    .collect();
+                let last_input_unix_ms = registry
+                    .terminal_observations
+                    .iter()
+                    .filter_map(|(pane, obs)| obs.last_input_unix_ms.map(|ts| (*pane, ts)))
+                    .collect();
+                McpFocusHints {
+                    focused_locations,
+                    last_input_unix_ms,
+                }
+            }),
+        )
+        .await
+        else {
+            return McpFocusHints::default();
+        };
+        hints
     }
 
     pub(crate) async fn invoke_plugin_command(
