@@ -1,0 +1,279 @@
+name: Release Corvid Stream Deck Plugin
+
+on:
+  push:
+    tags: ['stream-deck-v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and package .streamDeckPlugin without publishing a GitHub Release
+        type: boolean
+        default: false
+      sign_macos:
+        description: Sign and notarize the macOS binary during manual workflow dispatch
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stream-deck-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+  PYTHONUNBUFFERED: '1'
+  MACOSX_DEPLOYMENT_TARGET: '15.0'
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "deploy")
+          import stream_deck_release
+
+          tag = os.environ["REF_NAME"] if os.environ["EVENT_NAME"] == "push" else None
+          version, _ = stream_deck_release.validate(tag)
+          resolved_tag = tag or f"stream-deck-v{version}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag={resolved_tag}\n")
+          PY
+      - run: python3 deploy/test_stream_deck_release.py
+
+  build-windows:
+    needs: validate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: rustup target add x86_64-pc-windows-msvc
+      - run: cargo build --manifest-path plugins/Cargo.toml --locked --release --target x86_64-pc-windows-msvc -p corvid-stream-deck
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sd-bin-windows
+          path: plugins/target/x86_64-pc-windows-msvc/release/corvid-stream-deck.exe
+          retention-days: 3
+          if-no-files-found: error
+
+  build-linux:
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux musl build dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: build-essential musl-tools
+      - run: rustup toolchain install --no-self-update
+      - run: rustup target add x86_64-unknown-linux-musl
+      - name: Build static Linux binary
+        env:
+          CC: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --manifest-path plugins/Cargo.toml --locked --release --target x86_64-unknown-linux-musl -p corvid-stream-deck
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sd-bin-linux
+          path: plugins/target/x86_64-unknown-linux-musl/release/corvid-stream-deck
+          retention-days: 3
+          if-no-files-found: error
+
+  build-macos:
+    needs: validate
+    runs-on: >-
+      ${{
+        fromJSON(
+          (
+            vars.MACOS_SELF_HOSTED_ENABLED == 'true' &&
+            (github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && github.event.pull_request.head.repo.full_name == github.repository))
+          )
+          && '["self-hosted","macOS","ARM64","corvid-macos-ondemand"]'
+          || '"macos-latest"'
+        )
+      }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - name: Prepare macOS build environment
+        run: bash deploy/macos/prepare-build.sh
+      - run: rustup target add aarch64-apple-darwin
+      - run: cargo build --manifest-path plugins/Cargo.toml --locked --release --target aarch64-apple-darwin -p corvid-stream-deck
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sd-bin-macos-raw
+          path: plugins/target/aarch64-apple-darwin/release/corvid-stream-deck
+          retention-days: 3
+          if-no-files-found: error
+
+  sign-macos:
+    needs: build-macos
+    if: ${{ github.event_name == 'push' || inputs.sign_macos }}
+    environment: macos-signing
+    runs-on: >-
+      ${{
+        fromJSON(
+          (
+            vars.MACOS_SELF_HOSTED_ENABLED == 'true' &&
+            (github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && github.event.pull_request.head.repo.full_name == github.repository))
+          )
+          && '["self-hosted","macOS","ARM64","corvid-macos-ondemand"]'
+          || '"macos-latest"'
+        )
+      }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/macos-signing-setup
+        with:
+          cert-p12-base64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
+          cert-password: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          signing-identity: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          api-key-p8-base64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APPLE_API_ISSUER_ID }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sd-bin-macos-raw
+          path: target/sd-macos
+      - name: Sign and notarize macOS Stream Deck binary
+        run: python3 deploy/macos_package.py --sign-binaries target/sd-macos/corvid-stream-deck
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sd-bin-macos-signed
+          path: target/sd-macos/corvid-stream-deck
+          retention-days: 3
+          if-no-files-found: error
+      - uses: ./.github/actions/macos-signing-cleanup
+        if: always()
+
+  package:
+    needs: [validate, build-windows, build-linux, build-macos, sign-macos]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.validate.result == 'success' &&
+        needs.build-windows.result == 'success' &&
+        needs.build-linux.result == 'success' &&
+        needs.build-macos.result == 'success' &&
+        (needs.sign-macos.result == 'success' || needs.sign-macos.result == 'skipped')
+      }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sd-bin-windows
+          path: staged/windows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sd-bin-linux
+          path: staged/linux
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ github.event_name == 'push' || inputs.sign_macos }}
+        with:
+          name: sd-bin-macos-signed
+          path: staged/macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ github.event_name != 'push' && !inputs.sign_macos }}
+        with:
+          name: sd-bin-macos-raw
+          path: staged/macos
+      - name: Package cross-platform .streamDeckPlugin archive
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          python3 deploy/stream_deck_release.py package \
+            --tag "$RELEASE_TAG" \
+            --windows-binary staged/windows/corvid-stream-deck.exe \
+            --macos-binary staged/macos/corvid-stream-deck \
+            --linux-binary staged/linux/corvid-stream-deck \
+            --output dist
+          cat dist/*.sha256 > dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stream-deck-release-assets
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: [validate, package]
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stream-deck-release-assets
+          path: dist
+      - name: Publish immutable Stream Deck GitHub release (--latest=false)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          version = os.environ["VERSION"]
+          dist = Path("dist")
+          assets = sorted(str(path) for path in dist.iterdir() if path.is_file())
+          if not assets:
+              raise RuntimeError("No Stream Deck release assets found")
+
+          notes = (
+              f"Corvid Stream Deck plugin `{version}`.\n\n"
+              "## Installation\n\n"
+              "1. Download `app.corvid.streamdeck-"
+              f"{version}.streamDeckPlugin`.\n"
+              "2. Double-click the file to install it in Elgato Stream Deck (Windows/macOS) or OpenDeck (Linux).\n"
+              "3. Run **Corvid Desktop >= 0.26.0** with the `corvid.ai-agents` plugin enabled.\n"
+          )
+
+          view = subprocess.run(
+              ["gh", "release", "view", tag, "--repo", repo, "--json", "isDraft"],
+              capture_output=True, text=True,
+          )
+          if view.returncode == 0:
+              if not json.loads(view.stdout).get("isDraft"):
+                  raise RuntimeError(f"Release {tag} is already published; bump the plugin version")
+          else:
+              subprocess.run([
+                  "gh", "release", "create", tag,
+                  "--repo", repo,
+                  "--target", "main",
+                  "--draft",
+                  "--title", tag,
+                  "--notes", notes,
+              ], check=True)
+          subprocess.run(["gh", "release", "upload", tag, *assets, "--repo", repo, "--clobber"], check=True)
+          subprocess.run(["gh", "release", "edit", tag, "--repo", repo, "--draft=false", "--latest=false"], check=True)
+          PY
