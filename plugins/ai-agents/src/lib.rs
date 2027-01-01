@@ -1,6 +1,7 @@
 pub mod intelligence;
 pub mod projection;
 pub mod providers;
+pub mod resume_tracker;
 pub mod sessions;
 
 use std::path::{Path, PathBuf};
@@ -57,9 +58,11 @@ pub const REQUIRED_PERMISSIONS: &[PluginPermission] = &[
     PluginPermission::ReadHosts,
     PluginPermission::ReadTerminals,
     PluginPermission::ReadUserVars,
+    PluginPermission::ReadTerminalProcess,
     PluginPermission::StoragePrivate,
     PluginPermission::ServiceProvide,
     PluginPermission::ActionLaunchPane,
+    PluginPermission::ActionRegisterResume,
     PluginPermission::UiCommands,
     PluginPermission::UiNotifications,
 ];
@@ -72,6 +75,10 @@ pub fn run_with_client(
     providers_dir: Option<PathBuf>,
 ) -> Result<()> {
     let mut engine = AgentStateEngine::default();
+    let mut resume_tracker = resume_tracker::PaneResumeTracker::default();
+    let can_register_resume = client
+        .granted_permissions()
+        .contains(&PluginPermission::ActionRegisterResume);
     match client.storage_get(sessions::SAVED_SESSIONS_STORAGE_KEY) {
         Ok(Some(bytes)) => {
             engine.load_saved_sessions(&bytes);
@@ -104,6 +111,9 @@ pub fn run_with_client(
         engine.clear_pending_notifications();
         let dirty = engine.take_saved_sessions_if_dirty();
         persist_saved_sessions_if_dirty(&client, dirty);
+        if can_register_resume {
+            sync_pane_resumes(&client, &mut resume_tracker, &initial, &engine, &catalog);
+        }
     }
 
     while let Some(event) = events.next() {
@@ -136,6 +146,9 @@ pub fn run_with_client(
                 let dirty = engine.take_saved_sessions_if_dirty();
                 let snapshot = changed.then(|| engine.snapshot(&catalog, now));
                 persist_saved_sessions_if_dirty(&client, dirty);
+                if can_register_resume {
+                    sync_pane_resumes(&client, &mut resume_tracker, &batch, &engine, &catalog);
+                }
                 dispatch_notifications(&client, notifications, dismissals);
                 if let Some(snapshot) = snapshot {
                     let _ = client.publish_service_event_json(
@@ -161,6 +174,35 @@ fn persist_saved_sessions_if_dirty(client: &HostClient, dirty: Option<Vec<u8>>) 
     };
     if let Err(err) = client.storage_set(sessions::SAVED_SESSIONS_STORAGE_KEY, &bytes) {
         eprintln!("corvid-ai-agents: failed to persist saved sessions: {err}");
+    }
+}
+
+fn sync_pane_resumes(
+    client: &HostClient,
+    tracker: &mut resume_tracker::PaneResumeTracker,
+    events: &[corvid_plugin_sdk::HubEvent],
+    engine: &AgentStateEngine,
+    catalog: &ProviderCatalog,
+) {
+    for action in tracker.plan_updates(events, engine, catalog) {
+        let result = match &action {
+            resume_tracker::PaneResumeAction::Register(req) => {
+                client.register_pane_resume(req.clone())
+            }
+            resume_tracker::PaneResumeAction::Clear(req) => client.clear_pane_resume(req.clone()),
+        };
+        match result {
+            Ok(()) => tracker.commit_action(&action),
+            Err(err) => {
+                let target_gone = matches!(&action, resume_tracker::PaneResumeAction::Clear(_))
+                    && err.to_string().contains("TargetGone");
+                if target_gone {
+                    tracker.commit_action(&action);
+                } else {
+                    eprintln!("corvid-ai-agents: failed to sync pane resume: {err}");
+                }
+            }
+        }
     }
 }
 
@@ -699,7 +741,10 @@ mod tests {
             .call_service_json(AI_SESSIONS_SERVICE_ID, "list_resumable_providers", &())
             .unwrap();
         let resumable_ids: Vec<&str> = resumable.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(resumable_ids, vec!["claude", "codex", "aider"]);
+        assert_eq!(
+            resumable_ids,
+            vec!["claude", "codex", "antigravity", "aider"]
+        );
 
         let spec: crate::providers::ResolvedResumeSpec = consumer
             .call_service_json(
@@ -721,15 +766,15 @@ mod tests {
         assert_eq!(custom_spec.program, "aider");
         assert_eq!(custom_spec.argv, vec!["--restore", "ses_aider"]);
 
-        assert!(
-            consumer
-                .call_service_json::<_, crate::providers::ResolvedResumeSpec>(
-                    AI_SESSIONS_SERVICE_ID,
-                    "resolve_resume_spec",
-                    &serde_json::json!({ "provider_id": "antigravity", "session_id": "agy_1" }),
-                )
-                .is_err()
-        );
+        let agy_spec: crate::providers::ResolvedResumeSpec = consumer
+            .call_service_json(
+                AI_SESSIONS_SERVICE_ID,
+                "resolve_resume_spec",
+                &serde_json::json!({ "provider_id": "antigravity", "session_id": "agy_1" }),
+            )
+            .unwrap();
+        assert_eq!(agy_spec.program, "agy");
+        assert_eq!(agy_spec.argv, vec!["--resume", "agy_1"]);
         assert!(
             consumer
                 .call_service_json::<_, crate::providers::ResolvedResumeSpec>(

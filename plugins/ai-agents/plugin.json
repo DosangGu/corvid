@@ -6,14 +6,19 @@
   "publisher": "corvid",
   "kind": ["background-service"],
   "scope": ["local", "remote"],
-  "min_corvid_version": "0.24.5",
+  "min_corvid_version": "0.26.0",
   "entrypoint": {
     "unix": "corvid-ai-agents",
     "windows": "corvid-ai-agents.exe",
     "args": []
   },
   "sandbox": {
-    "read_config_subdirs": ["providers"]
+    "read_config_subdirs": ["providers"],
+    "read_home_subdirs": [
+      ".claude/sessions",
+      ".gemini/antigravity-cli",
+      ".codex"
+    ]
   },
   "provides": [
     "ai.agents.v1",
@@ -24,8 +29,10 @@
     "read.hosts",
     "read.terminals",
     "read.user_vars",
+    "read.terminal_process",
     "storage.private",
     "action.launch_pane",
+    "action.register_resume",
     "ui.commands",
     "ui.notifications"
   ]
