@@ -30,6 +30,7 @@ plugin-runtime = [
     "dep:corvid-hub",
     "dep:corvid-sandbox",
     "dep:nix",
+    "corvid-protocol/compio",
 ]
 
 [dependencies]
@@ -38,7 +39,7 @@ async-channel = { workspace = true, optional = true }
 compio = { workspace = true, optional = true }
 corvid-async = { workspace = true, optional = true }
 corvid-hub = { workspace = true, optional = true }
-corvid-protocol.workspace = true
+corvid-protocol = { workspace = true, default-features = false }
 corvid-sandbox = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
@@ -47,10 +48,13 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
-tempfile.workspace = true
 url = { workspace = true, optional = true }
 uuid.workspace = true
 zip = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["inotify"], optional = true }

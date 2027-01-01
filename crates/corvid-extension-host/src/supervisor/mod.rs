@@ -7,7 +7,9 @@ use corvid_sandbox::{SandboxProfile, SandboxStatus, SandboxedChild, spawn_sandbo
 
 use crate::discovery::DiscoveredPlugin;
 use crate::host::ExtensionRegistry;
-use crate::manifest::{PluginKind, PluginScope, SandboxProfile as ManifestSandboxProfile};
+use crate::manifest::{
+    PluginKind, PluginRuntime, PluginScope, SandboxProfile as ManifestSandboxProfile,
+};
 use crate::server::ExtensionServerHandle;
 
 pub mod fingerprint;
@@ -147,6 +149,10 @@ impl PluginSupervisor {
         plugin: &DiscoveredPlugin,
         extension_runtime_dir: &Path,
     ) -> Result<()> {
+        if plugin.manifest.runtime == PluginRuntime::Wasm {
+            // PR 3 wires corvid-wasm-host worker supervision.
+            return Ok(());
+        }
         let plugin_id = &plugin.manifest.id;
         if let Some(child) = self.children.get_mut(plugin_id) {
             match child.try_wait() {

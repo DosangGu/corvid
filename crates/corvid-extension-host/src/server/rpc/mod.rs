@@ -142,6 +142,7 @@ pub(super) async fn handle_rpc(
         Body::PluginStorageSet(req) => storage::storage_set(&ctx, req),
         Body::PluginStorageDelete(req) => storage::storage_delete(&ctx, req),
         Body::PluginHttpRequest(req) => storage::http_request(&ctx, req),
+        Body::ReadPluginConfigDirRequest(req) => storage::read_config_dir(&ctx, req),
         Body::WorkspaceReadFileRequest(req) => workspace::read_file(&ctx, req),
         Body::WorkspaceListDirRequest(req) => workspace::list_dir(&ctx, req),
         Body::WorkspaceGitQueryRequest(req) => workspace::git_query(&ctx, req),

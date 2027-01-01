@@ -1,14 +1,25 @@
+mod codec;
+#[cfg(feature = "native")]
 pub mod env;
 pub mod error;
+#[cfg(feature = "native")]
 pub mod host;
+#[cfg(feature = "native")]
 pub mod hub;
+#[cfg(feature = "native")]
 pub mod pane;
 pub mod types;
+#[cfg(feature = "wasm")]
+pub mod wasm;
 
+#[cfg(feature = "native")]
 pub use env::{ENV_HOST_LIFETIME_STDIN, ENV_HOST_PID, ENV_HOST_START_TIME, PluginEnv};
 pub use error::SdkError;
+#[cfg(feature = "native")]
 pub use host::{HostClient, HostEventReceiver};
+#[cfg(feature = "native")]
 pub use hub::{HubClient, HubServiceEvent, HubServiceSubscription, HubSubscription};
+#[cfg(feature = "native")]
 pub use pane::{
     FILE_VIEWER_VIEW_KIND, FileViewerState, OpenPluginPaneRequest, OpenedPluginPane, PANE_MOD_ALT,
     PANE_MOD_CTRL, PANE_MOD_META, PANE_MOD_SHIFT, PaneAttachInfo, PaneCursorShape, PaneHostEvent,
@@ -19,18 +30,20 @@ pub use pane::{
 pub use types::{
     CapabilityBoundary, ClearPaneResumeRequest, ExecutionContextEntrySummary, FocusTarget,
     HostConnection, HostEvent, HostInfo, HttpHeader, HttpRequest, HttpResponse, HubEvent, HubTopic,
-    PaneLaunchRequest, PaneLaunchTarget, PermissionTargetScope, PluginCommand, PluginManifest,
-    PluginNotification, PluginNotificationAction, PluginPermission, PluginTrust, ProgramPhase,
-    ProgramResumeSummary, ProgramStatusSummary, ProgramWaitKind, RegisterPaneResumeRequest,
-    ReportedDirectorySummary, RestoreSessionMode, RestoreSessionRequest, ServiceCall, ServiceEvent,
-    TerminalInfo, TerminalKey, TerminalNotificationActionSummary,
+    PaneLaunchRequest, PaneLaunchTarget, PermissionTargetScope, PluginCommand, PluginConfigFile,
+    PluginManifest, PluginNotification, PluginNotificationAction, PluginPermission, PluginRuntime,
+    PluginTrust, ProgramPhase, ProgramResumeSummary, ProgramStatusSummary, ProgramWaitKind,
+    RegisterPaneResumeRequest, ReportedDirectorySummary, RestoreSessionMode, RestoreSessionRequest,
+    ServiceCall, ServiceEvent, TerminalInfo, TerminalKey, TerminalNotificationActionSummary,
     TerminalNotificationObservationSummary, TerminalProcessInfo, TerminalTarget, UserVarSummary,
     WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
     WorkspaceScmQueryRequest, WorkspaceScmQueryResponse, clean_title, sanitize_display_text,
 };
+#[cfg(feature = "wasm")]
+pub use wasm::{PluginGuest, WasmEvent, WasmGuestEvent, WasmHostClient, WasmPluginInit};
 
-#[cfg(any(unix, test))]
+#[cfg(all(feature = "native", any(unix, test)))]
 fn watch_reader_eof<R, F>(mut reader: R, on_eof: F) -> std::io::Result<std::thread::JoinHandle<()>>
 where
     R: std::io::Read + Send + 'static,
@@ -52,7 +65,7 @@ where
         })
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "native", windows))]
 fn process_creation_time(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::GetProcessTimes;
@@ -68,7 +81,7 @@ fn process_creation_time(handle: windows_sys::Win32::Foundation::HANDLE) -> Opti
     Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "native", windows))]
 fn watch_windows_process_exit<F>(
     host_pid: u32,
     expected_start_time: Option<u64>,
@@ -121,6 +134,7 @@ where
 /// (`CORVID_HOST_LIFETIME_STDIN=1`). On Windows, waits on the host process handle
 /// from `CORVID_HOST_PID` (with optional `CORVID_HOST_START_TIME` PID-reuse guard).
 /// Returns `true` if a watcher thread was started.
+#[cfg(feature = "native")]
 pub fn watch_host_liveness<F>(on_host_exit: F) -> bool
 where
     F: FnOnce() + Send + 'static,
@@ -153,7 +167,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::watch_reader_eof;
 

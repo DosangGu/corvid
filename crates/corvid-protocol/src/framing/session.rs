@@ -304,6 +304,7 @@ impl Session {
                 | Body::PluginStorageSet(_)
                 | Body::PluginStorageDelete(_)
                 | Body::PluginHttpRequest(_)
+                | Body::ReadPluginConfigDirRequest(_)
                 | Body::WorkspaceReadFileRequest(_)
                 | Body::WorkspaceListDirRequest(_)
                 | Body::WorkspaceGitQueryRequest(_)

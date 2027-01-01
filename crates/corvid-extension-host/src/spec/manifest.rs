@@ -4,8 +4,8 @@ use std::path::{Component, Path};
 use anyhow::{Context, Result, ensure};
 use corvid_protocol::{
     MAX_HTTP_DOMAINS_PER_PLUGIN, MAX_SERVICES_PER_PLUGIN, valid_command_id, valid_command_title,
-    valid_http_domain, valid_item_id, valid_plugin_id, valid_plugin_pane_title, valid_service_id,
-    valid_view_kind,
+    valid_config_subdir, valid_http_domain, valid_item_id, valid_plugin_id,
+    valid_plugin_pane_title, valid_service_id, valid_view_kind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +40,14 @@ pub enum PluginScope {
     Remote,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginRuntime {
+    #[default]
+    Native,
+    Wasm,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginEntrypoint {
     #[serde(default)]
@@ -48,6 +56,8 @@ pub struct PluginEntrypoint {
     pub windows: Option<String>,
     #[serde(default)]
     pub macos_app: Option<String>,
+    #[serde(default)]
+    pub wasm: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
 }
@@ -132,6 +142,8 @@ pub struct PluginManifest {
     pub kind: Vec<PluginKind>,
     #[serde(default)]
     pub scope: BTreeSet<PluginScope>,
+    #[serde(default)]
+    pub runtime: PluginRuntime,
     pub min_corvid_version: String,
     pub entrypoint: PluginEntrypoint,
     #[serde(default)]
@@ -152,6 +164,9 @@ impl PluginManifest {
     }
 
     pub fn effective_sandbox_profile(&self) -> SandboxProfile {
+        if self.runtime == PluginRuntime::Wasm {
+            return SandboxProfile::Strict;
+        }
         if let Some(profile) = self.sandbox.profile {
             return profile;
         }
@@ -257,6 +272,12 @@ impl PluginManifest {
             env!("CARGO_PKG_VERSION")
         );
         ensure!(!self.kind.is_empty(), "plugin kind must not be empty");
+        if self.runtime == PluginRuntime::Wasm {
+            ensure!(
+                !self.kind.contains(&PluginKind::UiSurface),
+                "wasm plugin cannot declare ui-surface kind"
+            );
+        }
 
         self.validate_entrypoint()?;
         self.validate_sandbox()?;
@@ -268,11 +289,19 @@ impl PluginManifest {
     fn validate_sandbox(&self) -> Result<()> {
         if self.sandbox.profile == Some(SandboxProfile::UiSurface) {
             ensure!(
+                self.runtime != PluginRuntime::Wasm,
+                "wasm plugin cannot use ui-surface sandbox profile"
+            );
+            ensure!(
                 self.kind.contains(&PluginKind::UiSurface),
                 "ui-surface sandbox profile requires ui-surface plugin kind"
             );
         }
         if self.sandbox.profile == Some(SandboxProfile::OffscreenPane) {
+            ensure!(
+                self.runtime != PluginRuntime::Wasm,
+                "wasm plugin cannot use offscreen-pane sandbox profile"
+            );
             ensure!(
                 self.kind.contains(&PluginKind::Pane),
                 "offscreen-pane sandbox profile requires pane plugin kind"
@@ -365,28 +394,63 @@ impl PluginManifest {
     }
 
     fn validate_entrypoint(&self) -> Result<()> {
-        let paths = [
-            self.entrypoint.unix.as_deref(),
-            self.entrypoint.windows.as_deref(),
-            self.entrypoint.macos_app.as_deref(),
-        ];
-        ensure!(
-            paths.iter().any(Option::is_some),
-            "plugin entrypoint must specify at least one platform path"
-        );
-        for candidate in paths.into_iter().flatten() {
-            ensure!(
-                valid_relative_subpath(candidate),
-                "unsafe plugin entrypoint path '{}'",
-                candidate
-            );
-        }
-        ensure!(self.entrypoint.args.len() <= 16, "too many entrypoint args");
-        for arg in &self.entrypoint.args {
-            ensure!(
-                !arg.is_empty() && arg.len() <= 128 && !arg.chars().any(char::is_control),
-                "invalid entrypoint arg"
-            );
+        match self.runtime {
+            PluginRuntime::Native => {
+                ensure!(
+                    self.entrypoint.wasm.is_none(),
+                    "native plugin entrypoint must not specify wasm module"
+                );
+                let paths = [
+                    self.entrypoint.unix.as_deref(),
+                    self.entrypoint.windows.as_deref(),
+                    self.entrypoint.macos_app.as_deref(),
+                ];
+                ensure!(
+                    paths.iter().any(Option::is_some),
+                    "plugin entrypoint must specify at least one platform path"
+                );
+                for candidate in paths.into_iter().flatten() {
+                    ensure!(
+                        valid_relative_subpath(candidate),
+                        "unsafe plugin entrypoint path '{}'",
+                        candidate
+                    );
+                }
+                ensure!(self.entrypoint.args.len() <= 16, "too many entrypoint args");
+                for arg in &self.entrypoint.args {
+                    ensure!(
+                        !arg.is_empty() && arg.len() <= 128 && !arg.chars().any(char::is_control),
+                        "invalid entrypoint arg"
+                    );
+                }
+            }
+            PluginRuntime::Wasm => {
+                let wasm = self
+                    .entrypoint
+                    .wasm
+                    .as_deref()
+                    .context("wasm plugin entrypoint must specify wasm module path")?;
+                ensure!(
+                    valid_relative_subpath(wasm),
+                    "unsafe wasm entrypoint path '{}'",
+                    wasm
+                );
+                ensure!(
+                    wasm.ends_with(".wasm"),
+                    "wasm entrypoint '{}' must end with .wasm",
+                    wasm
+                );
+                ensure!(
+                    self.entrypoint.unix.is_none()
+                        && self.entrypoint.windows.is_none()
+                        && self.entrypoint.macos_app.is_none(),
+                    "wasm plugin entrypoint must not specify native platform paths"
+                );
+                ensure!(
+                    self.entrypoint.args.is_empty(),
+                    "wasm plugin entrypoint must not specify native args"
+                );
+            }
         }
         Ok(())
     }
@@ -492,15 +556,6 @@ impl PluginManifest {
 
 fn valid_bounded_text(value: &str, max_bytes: usize) -> bool {
     !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
-}
-
-fn valid_config_subdir(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value != "plugins"
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 fn valid_home_subdir(value: &str) -> bool {
@@ -1033,5 +1088,87 @@ pub(crate) mod tests {
         let dup_path = dir.path().join("dup-home.json");
         std::fs::write(&dup_path, dup_json).unwrap();
         assert!(PluginManifest::load_from_file(&dup_path, PluginTrust::User).is_err());
+    }
+
+    #[test]
+    fn validates_wasm_runtime_manifest_and_rejects_invalid_combinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            PluginManifest::load_from_file(&p, PluginTrust::User)
+        };
+
+        let valid = r#"{
+            "schema_version": 1,
+            "id": "corvid.ai-agents",
+            "name": "AI Agents",
+            "version": "0.2.0",
+            "publisher": "corvid",
+            "kind": ["background-service"],
+            "runtime": "wasm",
+            "min_corvid_version": "0.26.0",
+            "entrypoint": { "wasm": "corvid-ai-agents.wasm" },
+            "sandbox": { "read_config_subdirs": ["providers"] },
+            "permissions": ["read.hosts", "storage.private"]
+        }"#;
+        let parsed = write("valid-wasm.json", valid).unwrap();
+        assert_eq!(parsed.runtime, PluginRuntime::Wasm);
+        assert_eq!(
+            parsed.entrypoint.wasm.as_deref(),
+            Some("corvid-ai-agents.wasm")
+        );
+
+        let missing_wasm = valid.replace(r#""wasm": "corvid-ai-agents.wasm""#, "");
+        assert!(write("missing-wasm.json", &missing_wasm).is_err());
+
+        let bad_ext = valid.replace("corvid-ai-agents.wasm", "corvid-ai-agents.exe");
+        assert!(write("bad-ext.json", &bad_ext).is_err());
+
+        let traversal = valid.replace("corvid-ai-agents.wasm", "../evil.wasm");
+        assert!(write("traversal-wasm.json", &traversal).is_err());
+
+        let with_native = valid.replace(
+            r#""wasm": "corvid-ai-agents.wasm""#,
+            r#""wasm": "corvid-ai-agents.wasm", "unix": "bin""#,
+        );
+        assert!(write("with-native.json", &with_native).is_err());
+
+        let with_args = valid.replace(
+            r#""wasm": "corvid-ai-agents.wasm""#,
+            r#""wasm": "corvid-ai-agents.wasm", "args": ["--flag"]"#,
+        );
+        assert!(write("with-args.json", &with_args).is_err());
+
+        let ui_surface = valid.replace(
+            r#""kind": ["background-service"]"#,
+            r#""kind": ["ui-surface"]"#,
+        );
+        assert!(write("ui-surface-wasm.json", &ui_surface).is_err());
+
+        let offscreen_profile =
+            valid.replace(r#""kind": ["background-service"]"#, r#""kind": ["pane"]"#);
+        assert!(
+            write(
+                "offscreen-wasm.json",
+                &offscreen_profile.replace(
+                    r#""read_config_subdirs": ["providers"]"#,
+                    r#""profile": "offscreen-pane""#
+                )
+            )
+            .is_err()
+        );
+
+        let native_with_wasm = r#"{
+            "schema_version": 1,
+            "id": "corvid.native",
+            "name": "Native",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.26.0",
+            "entrypoint": { "unix": "bin", "wasm": "mod.wasm" }
+        }"#;
+        assert!(write("native-with-wasm.json", native_with_wasm).is_err());
     }
 }

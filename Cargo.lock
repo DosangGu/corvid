@@ -1435,6 +1435,8 @@ dependencies = [
  "corvid-extension-host",
  "corvid-hub",
  "corvid-protocol",
+ "corvid-wasm-abi",
+ "prost",
  "serde",
  "serde_json",
  "tempfile",
@@ -1546,6 +1548,15 @@ dependencies = [
  "unicode-width 0.2.3",
  "vt100",
  "vte",
+]
+
+[[package]]
+name = "corvid-wasm-abi"
+version = "0.26.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

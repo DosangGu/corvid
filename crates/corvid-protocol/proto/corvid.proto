@@ -170,6 +170,10 @@ message Envelope {
     ClearPaneResume clear_pane_resume = 297;
     ControlRegisterPaneResume control_register_pane_resume = 298;
     ControlClearPaneResume control_clear_pane_resume = 299;
+
+    // Host-mediated read-only plugin config subdir queries (tags 300..=301)
+    ReadPluginConfigDirRequest read_plugin_config_dir_request = 300;
+    ReadPluginConfigDirResponse read_plugin_config_dir_response = 301;
   }
 }
 
@@ -1801,4 +1805,18 @@ message PaneSetTabAutoTitle {
 
 message PaneArrangeTab {
   PaneTabArrangeAction action = 1;
+}
+
+message ReadPluginConfigDirRequest {
+  string plugin_id = 1;
+  string subdir = 2;
+}
+
+message PluginConfigFileEntry {
+  string name = 1;
+  bytes content = 2;
+}
+
+message ReadPluginConfigDirResponse {
+  repeated PluginConfigFileEntry files = 1;
 }

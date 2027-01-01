@@ -1,3 +1,5 @@
+#![cfg_attr(not(feature = "compio"), allow(dead_code))]
+
 use std::collections::BTreeMap;
 
 use prost::encoding::{WireType, decode_key, decode_varint};
