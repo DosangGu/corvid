@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Corvid Agent Slot</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 12px 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 12px;
+      color: #ededf0;
+      background: #2d2d2d;
+    }
+    .field {
+      margin-bottom: 12px;
+    }
+    label {
+      display: block;
+      margin-bottom: 4px;
+      color: #c8c8cc;
+    }
+    select, input[type="text"], input[type="number"] {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 8px;
+      border-radius: 4px;
+      border: 1px solid #4a4a50;
+      background: #1c1c1e;
+      color: #ededf0;
+      font-size: 12px;
+    }
+    .hint {
+      margin-top: 4px;
+      font-size: 11px;
+      color: #8b8b95;
+    }
+    .hidden {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="field">
+    <label for="slotMode">Slot Mode</label>
+    <select id="slotMode">
+      <option value="auto">Auto (row/column order)</option>
+      <option value="manual">Manual index</option>
+    </select>
+  </div>
+  <div class="field hidden" id="manualIndexField">
+    <label for="manualIndex">Manual Slot Index (0-based)</label>
+    <input id="manualIndex" type="number" min="0" step="1" placeholder="0">
+  </div>
+  <div class="field">
+    <label for="longPressAction">Long Press (500ms)</label>
+    <select id="longPressAction">
+      <option value="pin">Pin / Unpin agent</option>
+      <option value="acknowledge">Acknowledge alert</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="hostFilter">Host Filter (optional UUID)</label>
+    <input id="hostFilter" type="text" placeholder="All connected hosts">
+    <div class="hint">Leave blank to include agents from all ready hosts.</div>
+  </div>
+  <script>
+    (function () {
+      let ws = null;
+      let uuid = "";
+      let actionInfo = null;
+
+      const slotMode = document.getElementById("slotMode");
+      const manualIndexField = document.getElementById("manualIndexField");
+      const manualIndex = document.getElementById("manualIndex");
+      const longPressAction = document.getElementById("longPressAction");
+      const hostFilter = document.getElementById("hostFilter");
+
+      function updateVisibility() {
+        manualIndexField.classList.toggle("hidden", slotMode.value !== "manual");
+      }
+
+      function applySettings(settings) {
+        const value = settings || {};
+        slotMode.value = value.slotMode === "manual" ? "manual" : "auto";
+        manualIndex.value = Number.isInteger(value.manualIndex) && value.manualIndex >= 0
+          ? String(value.manualIndex)
+          : "";
+        longPressAction.value = value.longPressAction === "acknowledge" ? "acknowledge" : "pin";
+        hostFilter.value = typeof value.hostFilter === "string" ? value.hostFilter : "";
+        updateVisibility();
+      }
+
+      function saveSettings() {
+        updateVisibility();
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        const parsedIndex = manualIndex.value.trim() === "" ? null : Number.parseInt(manualIndex.value, 10);
+        const payload = {
+          slotMode: slotMode.value,
+          manualIndex: Number.isInteger(parsedIndex) && parsedIndex >= 0 ? parsedIndex : null,
+          longPressAction: longPressAction.value,
+          hostFilter: hostFilter.value.trim() || null
+        };
+        ws.send(JSON.stringify({ event: "setSettings", context: uuid, payload: payload }));
+      }
+
+      window.connectElgatoStreamDeckSocket = function (inPort, inPropertyInspectorUUID, inRegisterEvent, _inInfo, inActionInfo) {
+        uuid = inPropertyInspectorUUID;
+        actionInfo = JSON.parse(inActionInfo || "{}");
+        applySettings(actionInfo.payload && actionInfo.payload.settings);
+        ws = new WebSocket("ws://127.0.0.1:" + inPort);
+        ws.onopen = function () {
+          ws.send(JSON.stringify({ event: inRegisterEvent, uuid: inPropertyInspectorUUID }));
+          ws.send(JSON.stringify({ event: "getSettings", context: uuid }));
+        };
+        ws.onmessage = function (evt) {
+          const msg = JSON.parse(evt.data);
+          if (msg.event === "didReceiveSettings" && msg.payload) {
+            applySettings(msg.payload.settings);
+          }
+        };
+      };
+
+      slotMode.addEventListener("change", saveSettings);
+      manualIndex.addEventListener("change", saveSettings);
+      longPressAction.addEventListener("change", saveSettings);
+      hostFilter.addEventListener("change", saveSettings);
+    })();
+  </script>
+</body>
+</html>

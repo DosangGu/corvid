@@ -709,6 +709,7 @@ mod tests {
             program_status_observed_unix_ms: Some(1_000_000),
             last_input_unix_ms: None,
             last_notification: None,
+            process: None,
         };
         hub_handle.upsert_host_snapshot(
             host_a,
@@ -811,6 +812,7 @@ mod tests {
                         program_status_observed_unix_ms: Some(1_000_000),
                         last_input_unix_ms: None,
                         last_notification: None,
+                        process: None,
                     },
                 )]),
             },
@@ -1069,6 +1071,7 @@ mod tests {
             program_status_observed_unix_ms: Some(1_000_000),
             last_input_unix_ms: None,
             last_notification: None,
+            process: None,
         };
         hub_handle.upsert_host_snapshot(
             host_a,
