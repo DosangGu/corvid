@@ -4,6 +4,7 @@ members = [
     "ai-agents",
     "code-guide",
     "code-reader",
+    "stream-deck",
 ]
 resolver = "3"
 
@@ -15,11 +16,11 @@ publish = false
 
 [workspace.dependencies]
 # Published Corvid SDK / protocol crates (override locally with --config patch when co-developing).
-corvid-plugin-sdk = "0.24.5"
-corvid-extension-host = { version = "0.24.5", default-features = false }
-corvid-hub = "0.24.5"
-corvid-protocol = "0.24.5"
-corvid-async = "0.24.5"
+corvid-plugin-sdk = "0.26.0"
+corvid-extension-host = { version = "0.26.0", default-features = false }
+corvid-hub = "0.26.0"
+corvid-protocol = "0.26.0"
+corvid-async = "0.26.0"
 
 # Workspace-local plugin provider crates.
 corvid-ai-agents = { path = "ai-agents" }
@@ -28,6 +29,7 @@ corvid-code-guide = { path = "code-guide" }
 anyhow = "1.0"
 async-channel = "=2.5.0"
 async-process = "=2.6.0"
+base64 = "0.23.1"
 cc = "=1.14.0"
 clap = { version = "4.6", features = ["derive"] }
 compio = { version = "=0.19.2", default-features = false, features = ["runtime", "time", "macros", "io-uring", "polling"] }
@@ -60,6 +62,7 @@ tree-sitter-rust = "0.24.2"
 tree-sitter-toml-ng = "0.7.0"
 tree-sitter-typescript = "0.23.2"
 tree-sitter-yaml = "0.7.2"
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 uuid = { version = "1.29", features = ["v4", "serde"] }
 windows = "=0.62.2"
 windows-sys = "=0.61.2"

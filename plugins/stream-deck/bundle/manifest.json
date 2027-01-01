@@ -1,0 +1,90 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "SDKVersion": 2,
+  "UUID": "app.corvid.streamdeck",
+  "Name": "Corvid",
+  "Description": "Monitor, prioritize, and focus Corvid AI coding agents from Stream Deck.",
+  "Author": "Corvid",
+  "URL": "https://github.com/DosangGu/corvid",
+  "Version": "0.1.0.0",
+  "Category": "Corvid",
+  "CategoryIcon": "imgs/category",
+  "Icon": "imgs/plugin",
+  "CodePath": "bin/corvid-stream-deck",
+  "CodePathWin": "bin/corvid-stream-deck.exe",
+  "CodePathMac": "bin/corvid-stream-deck",
+  "OS": [
+    {
+      "Platform": "mac",
+      "MinimumVersion": "15"
+    },
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Software": {
+    "MinimumVersion": "6.4"
+  },
+  "Actions": [
+    {
+      "UUID": "app.corvid.streamdeck.agent-slot",
+      "Name": "Agent Slot",
+      "Tooltip": "Shows a prioritized Corvid AI agent. Short press focuses; long press pins or acknowledges.",
+      "Icon": "imgs/agent-slot",
+      "PropertyInspectorPath": "ui/agent-slot.html",
+      "SupportedInMultiActions": false,
+      "States": [
+        {
+          "Image": "imgs/agent-slot",
+          "TitleAlignment": "middle",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "UUID": "app.corvid.streamdeck.queue-page",
+      "Name": "Queue / Page",
+      "Tooltip": "Shows overflow agent count and cycles visible pages. Long press resets to page 1.",
+      "Icon": "imgs/queue-page",
+      "PropertyInspectorPath": "ui/queue-page.html",
+      "SupportedInMultiActions": false,
+      "States": [
+        {
+          "Image": "imgs/queue-page",
+          "TitleAlignment": "middle",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "UUID": "app.corvid.streamdeck.focus-next",
+      "Name": "Focus Next Waiting",
+      "Tooltip": "Focuses the highest-priority waiting or attention Corvid AI agent.",
+      "Icon": "imgs/focus-next",
+      "PropertyInspectorPath": "ui/focus-next.html",
+      "SupportedInMultiActions": false,
+      "States": [
+        {
+          "Image": "imgs/focus-next",
+          "TitleAlignment": "middle",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "UUID": "app.corvid.streamdeck.hosts-status",
+      "Name": "Hosts Status",
+      "Tooltip": "Displays connected, connecting, and offline Corvid hosts.",
+      "Icon": "imgs/hosts-status",
+      "SupportedInMultiActions": false,
+      "States": [
+        {
+          "Image": "imgs/hosts-status",
+          "TitleAlignment": "middle",
+          "ShowTitle": false
+        }
+      ]
+    }
+  ]
+}

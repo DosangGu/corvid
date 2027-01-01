@@ -1,0 +1,39 @@
+[package]
+name = "corvid-stream-deck"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+repository.workspace = true
+description = "Elgato Stream Deck plugin for Corvid AI agents"
+publish.workspace = true
+
+[lib]
+name = "corvid_stream_deck"
+path = "src/lib.rs"
+
+[[bin]]
+name = "corvid-stream-deck"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+base64.workspace = true
+corvid-ai-agents.workspace = true
+corvid-plugin-sdk.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tungstenite.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+compio.workspace = true
+corvid-extension-host = { workspace = true, default-features = false, features = ["plugin-runtime"] }
+corvid-hub.workspace = true
+corvid-protocol.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Corvid Queue / Page</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 12px 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 12px;
+      color: #ededf0;
+      background: #2d2d2d;
+    }
+    .field {
+      margin-bottom: 12px;
+    }
+    label {
+      display: block;
+      margin-bottom: 4px;
+      color: #c8c8cc;
+    }
+    input[type="text"] {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 8px;
+      border-radius: 4px;
+      border: 1px solid #4a4a50;
+      background: #1c1c1e;
+      color: #ededf0;
+      font-size: 12px;
+    }
+    .hint {
+      margin-top: 4px;
+      font-size: 11px;
+      color: #8b8b95;
+    }
+  </style>
+</head>
+<body>
+  <div class="field">
+    <label for="hostFilter">Host Filter (optional UUID)</label>
+    <input id="hostFilter" type="text" placeholder="All connected hosts">
+    <div class="hint">Match the Host Filter of the Agent Slot group to page.</div>
+  </div>
+  <script>
+    (function () {
+      let ws = null;
+      let uuid = "";
+      const hostFilter = document.getElementById("hostFilter");
+
+      function applySettings(settings) {
+        const value = settings || {};
+        hostFilter.value = typeof value.hostFilter === "string" ? value.hostFilter : "";
+      }
+
+      function saveSettings() {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        ws.send(JSON.stringify({
+          event: "setSettings",
+          context: uuid,
+          payload: { hostFilter: hostFilter.value.trim() || null }
+        }));
+      }
+
+      window.connectElgatoStreamDeckSocket = function (inPort, inPropertyInspectorUUID, inRegisterEvent, _inInfo, inActionInfo) {
+        uuid = inPropertyInspectorUUID;
+        const actionInfo = JSON.parse(inActionInfo || "{}");
+        applySettings(actionInfo.payload && actionInfo.payload.settings);
+        ws = new WebSocket("ws://127.0.0.1:" + inPort);
+        ws.onopen = function () {
+          ws.send(JSON.stringify({ event: inRegisterEvent, uuid: inPropertyInspectorUUID }));
+          ws.send(JSON.stringify({ event: "getSettings", context: uuid }));
+        };
+        ws.onmessage = function (evt) {
+          const msg = JSON.parse(evt.data);
+          if (msg.event === "didReceiveSettings" && msg.payload) {
+            applySettings(msg.payload.settings);
+          }
+        };
+      };
+
+      hostFilter.addEventListener("change", saveSettings);
+    })();
+  </script>
+</body>
+</html>

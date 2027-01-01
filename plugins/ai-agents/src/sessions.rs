@@ -82,6 +82,7 @@ impl SavedSessionRecord {
             reported_unix_secs: self.updated_unix_secs,
             arg_count: 0,
             osc_7577: false,
+            source_plugin_id: None,
         })
     }
 }
@@ -529,10 +530,12 @@ mod tests {
                 reported_unix_secs: 1_700_000_000,
                 arg_count: 3,
                 osc_7577: true,
+                source_plugin_id: None,
             }),
             program_status_observed_unix_ms: None,
             last_input_unix_ms: None,
             last_notification: None,
+            process: None,
             reported_directory: cwd.map(|path| ReportedDirectorySummary {
                 host: None,
                 path: path.to_owned(),

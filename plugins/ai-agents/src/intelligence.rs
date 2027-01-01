@@ -1543,6 +1543,7 @@ mod tests {
                 program_status_observed_unix_ms: Some(1000 + i as u64),
                 last_input_unix_ms: None,
                 last_notification: None,
+                process: None,
             }));
         }
         engine.apply_hub_events(&events);
@@ -1755,6 +1756,7 @@ mod tests {
                 program_status_observed_unix_ms: Some(NOW),
                 last_input_unix_ms: None,
                 last_notification: None,
+                process: None,
             }),
             HubEvent::TerminalUpserted(TerminalInfo {
                 key: corvid_plugin_sdk::TerminalKey {
@@ -1785,6 +1787,7 @@ mod tests {
                 program_status_observed_unix_ms: Some(NOW - 5 * MINUTE_MS),
                 last_input_unix_ms: None,
                 last_notification: None,
+                process: None,
             }),
             HubEvent::TerminalUpserted(TerminalInfo {
                 key: corvid_plugin_sdk::TerminalKey {
@@ -1806,6 +1809,7 @@ mod tests {
                 program_status_observed_unix_ms: Some(NOW - 10 * MINUTE_MS),
                 last_input_unix_ms: None,
                 last_notification: None,
+                process: None,
             }),
             HubEvent::TerminalUpserted(TerminalInfo {
                 key: corvid_plugin_sdk::TerminalKey {
@@ -1836,6 +1840,7 @@ mod tests {
                 program_status_observed_unix_ms: Some(NOW),
                 last_input_unix_ms: None,
                 last_notification: None,
+                process: None,
             }),
             HubEvent::TerminalRemoved {
                 key: corvid_plugin_sdk::TerminalKey {
@@ -1939,6 +1944,7 @@ mod tests {
                     program_status_observed_unix_ms: Some(NOW - 5 * MINUTE_MS),
                     last_input_unix_ms: None,
                     last_notification: None,
+                    process: None,
                 }),
                 HubEvent::TerminalUpserted(TerminalInfo {
                     key: corvid_plugin_sdk::TerminalKey {
@@ -1969,6 +1975,7 @@ mod tests {
                     program_status_observed_unix_ms: Some(NOW),
                     last_input_unix_ms: None,
                     last_notification: None,
+                    process: None,
                 }),
             ],
             &catalog,
@@ -2056,6 +2063,7 @@ mod tests {
             program_status_observed_unix_ms: None,
             last_input_unix_ms: None,
             last_notification: None,
+            process: None,
         };
 
         // 1. Working -> Done emits Response attention + plugin OS notification.
@@ -2175,6 +2183,7 @@ mod tests {
                     reported_unix_secs: 1_700_000_000,
                     arg_count: 2,
                     osc_7577: true,
+                    source_plugin_id: None,
                 }),
                 reported_directory: None,
                 execution_context: Vec::new(),
@@ -2182,6 +2191,7 @@ mod tests {
                 program_status_observed_unix_ms: None,
                 last_input_unix_ms: None,
                 last_notification: None,
+                process: None,
             }),
             HubEvent::TerminalUpserted(TerminalInfo {
                 key: corvid_plugin_sdk::TerminalKey {
@@ -2202,6 +2212,7 @@ mod tests {
                     reported_unix_secs: 1_700_000_001,
                     arg_count: 1,
                     osc_7577: true,
+                    source_plugin_id: None,
                 }),
                 reported_directory: None,
                 execution_context: Vec::new(),
@@ -2209,6 +2220,7 @@ mod tests {
                 program_status_observed_unix_ms: None,
                 last_input_unix_ms: None,
                 last_notification: None,
+                process: None,
             }),
         ]));
 
@@ -2280,6 +2292,7 @@ mod tests {
                     reported_unix_secs: 1_700_000_100,
                     arg_count: 2,
                     osc_7577: true,
+                    source_plugin_id: None,
                 }),
                 reported_directory: Some(corvid_plugin_sdk::ReportedDirectorySummary {
                     host: None,
@@ -2290,6 +2303,7 @@ mod tests {
                 program_status_observed_unix_ms: None,
                 last_input_unix_ms: None,
                 last_notification: None,
+                process: None,
             };
 
         assert!(engine.apply_hub_events_with_catalog(
