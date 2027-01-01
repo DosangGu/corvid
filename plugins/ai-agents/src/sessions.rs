@@ -334,7 +334,8 @@ impl SavedSessionStore {
             .is_some_and(|resume| resume.osc_7577);
         if has_7577 {
             self.live_osc7577_panes.insert(pane_key);
-        } else if self.live_osc7577_panes.remove(&pane_key)
+        } else if term.program_resume.is_none()
+            && self.live_osc7577_panes.remove(&pane_key)
             && self.records.remove(&pane_key).is_some()
         {
             self.dirty = true;
@@ -414,7 +415,10 @@ fn valid_persisted_record(record: &SavedSessionRecord) -> bool {
         })
 }
 
-fn is_nested_remote(context: &[ExecutionContextEntrySummary], local_host: Option<&str>) -> bool {
+pub(crate) fn is_nested_remote(
+    context: &[ExecutionContextEntrySummary],
+    local_host: Option<&str>,
+) -> bool {
     context.iter().any(|entry| {
         entry
             .container
@@ -448,7 +452,7 @@ fn extract_session_user_vars(vars: &[UserVarSummary]) -> Option<(Option<&str>, O
     Some((session, provider))
 }
 
-fn valid_reported_cwd(dir: Option<&ReportedDirectorySummary>) -> Option<&str> {
+pub(crate) fn valid_reported_cwd(dir: Option<&ReportedDirectorySummary>) -> Option<&str> {
     let path = dir.map(|d| d.path.as_str())?;
     if path.is_empty()
         || path.len() > MAX_CWD_BYTES
@@ -825,25 +829,64 @@ mod tests {
             300,
         ));
 
-        // Live OSC 7577 clear=1 (osc_7577: true -> false on live pane) removes plugin SavedSession too.
+        // Live OSC 7577 clear=1 (osc_7577: true -> None on live pane) removes plugin SavedSession too.
+        let mut cleared_term = live_term(
+            host,
+            epoch,
+            pane_cleared,
+            Some("claude"),
+            true,
+            Some("ses_cleared"),
+            vec![],
+            Some("/work/c"),
+            vec![],
+            false,
+        );
+        cleared_term.program_resume = None;
+        assert!(store.observe_terminal(&cleared_term, Some("local"), &catalog, 305));
+        assert!(store.get(host, pane_cleared).is_none());
+
+        // Replacing OSC 7577 with a plugin-registered resume preserves SavedSession.
+        let pane_plugin = Uuid::new_v4();
         assert!(store.observe_terminal(
             &live_term(
                 host,
                 epoch,
-                pane_cleared,
-                Some("claude"),
+                pane_plugin,
+                Some("codex"),
                 true,
-                Some("ses_cleared"),
+                Some("ses_plugin"),
                 vec![],
-                Some("/work/c"),
+                Some("/work/p"),
                 vec![],
-                false,
+                true,
             ),
             Some("local"),
             &catalog,
-            305,
+            306,
         ));
-        assert!(store.get(host, pane_cleared).is_none());
+        let mut plugin_override = live_term(
+            host,
+            epoch,
+            pane_plugin,
+            Some("codex"),
+            true,
+            Some("ses_plugin"),
+            vec![],
+            Some("/work/p"),
+            vec![],
+            false,
+        );
+        plugin_override.program_resume = Some(ProgramResumeSummary {
+            program: "codex".into(),
+            cwd: Some("/work/p".into()),
+            reported_unix_secs: 1_700_000_001,
+            arg_count: 3,
+            osc_7577: false,
+            source_plugin_id: Some("corvid.ai-agents".into()),
+        });
+        assert!(!store.observe_terminal(&plugin_override, Some("local"), &catalog, 307));
+        assert!(store.get(host, pane_plugin).is_some());
 
         // TerminalRemoved keeps persisted records.
         store.observe_terminal_removed(host, pane_restarted);

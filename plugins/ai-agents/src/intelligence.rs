@@ -1049,6 +1049,18 @@ impl AgentStateEngine {
         changed
     }
 
+    pub fn host(&self, host_id: Uuid) -> Option<&HostInfo> {
+        self.hosts.get(&host_id)
+    }
+
+    pub fn terminal(&self, key: (Uuid, Uuid, Uuid)) -> Option<&TerminalInfo> {
+        self.terminals.get(&key)
+    }
+
+    pub fn saved_session(&self, host_id: Uuid, pane_id: Uuid) -> Option<&SavedSessionRecord> {
+        self.saved_sessions.get(host_id, pane_id)
+    }
+
     fn terminal_for_pane(&self, host_id: Uuid, pane_id: Uuid) -> Option<&TerminalInfo> {
         let preferred_epoch = self.hosts.get(&host_id).and_then(|host| host.epoch);
         if let Some(epoch) = preferred_epoch
@@ -1151,7 +1163,10 @@ impl AgentStateEngine {
         catalog: &ProviderCatalog,
     ) -> Result<ResolvedPaneResume, (&'static str, String)> {
         if let Some(term) = self.terminal_for_pane(host_id, pane_id)
-            && let Some(resume) = term.program_resume.as_ref().filter(|r| r.osc_7577)
+            && let Some(resume) = term
+                .program_resume
+                .as_ref()
+                .filter(|r| r.osc_7577 || r.source_plugin_id.is_some())
         {
             return Ok(ResolvedPaneResume::Osc7577 {
                 host_id: term.key.host_id,
@@ -2247,7 +2262,19 @@ mod tests {
     fn saved_session_tracking_unifies_resumable_list_resolves_panes_and_survives_reset() {
         use corvid_plugin_sdk::{ProgramPhase, ProgramStatusSummary, ProgramWaitKind};
 
-        let catalog = ProviderCatalog::default();
+        let providers_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            providers_dir.path().join("no-resume.json"),
+            r#"{
+                "id": "no-resume",
+                "display_name": "No Resume",
+                "osc_app_names": ["no-resume"],
+                "command_names": ["no-resume"],
+                "launchable": true
+            }"#,
+        )
+        .unwrap();
+        let catalog = ProviderCatalog::load_from_dir(providers_dir.path());
         let mut engine = AgentStateEngine::default();
         let host = Uuid::new_v4();
         let epoch_1 = Uuid::new_v4();
@@ -2338,8 +2365,8 @@ mod tests {
                 )),
                 HubEvent::TerminalUpserted(make_term(
                     pane_unsupported,
-                    "antigravity",
-                    Some("agy_1"),
+                    "no-resume",
+                    Some("nr_1"),
                     false,
                     vec![],
                 )),

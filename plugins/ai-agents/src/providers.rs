@@ -170,7 +170,7 @@ impl ProviderCatalog {
                     icon_hint: None,
                     accent_color: None,
                     launch_args: Vec::new(),
-                    resume_args: Vec::new(),
+                    resume_args: vec!["--resume".to_owned(), "{session_id}".to_owned()],
                     prompt_args: Vec::new(),
                     mcp_args: Vec::new(),
                 },
