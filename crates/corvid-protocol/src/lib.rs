@@ -2,7 +2,10 @@ mod framing;
 mod schema;
 pub mod snapshot;
 mod terminal;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(all(
+    feature = "compio",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 mod transport;
 
 #[cfg(feature = "ansi-screen")]
@@ -26,19 +29,28 @@ pub use schema::extension;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use schema::upgrade;
 pub use terminal::{dnd, execution_context, history, reported_directory, user_vars};
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "compio", target_os = "linux"))]
 pub use transport::linux;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(all(
+    feature = "compio",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub use transport::local;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "compio", target_os = "macos"))]
 pub use transport::macos;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(all(
+    feature = "compio",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub use transport::paths;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(all(
+    feature = "compio",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub use transport::subprocess;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "compio", any(target_os = "linux", target_os = "macos")))]
 pub use transport::unix;
-#[cfg(windows)]
+#[cfg(all(feature = "compio", windows))]
 pub use transport::windows;
 
 #[allow(clippy::large_enum_variant)]
