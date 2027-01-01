@@ -33,10 +33,13 @@ class PluginReleaseTests(unittest.TestCase):
             win_bin = root / "corvid-ai-agents.exe"
             win_bin.write_bytes(b"MZ")
 
+            ai_version, _ = plugin_release.validate_plugin("ai-agents")
+            ai_tag = f"plugin-ai-agents-v{ai_version}"
+
             plugin_release.package_plugin(SimpleNamespace(
                 plugin="ai-agents",
                 target="x86_64-unknown-linux-musl",
-                tag="plugin-ai-agents-v0.1.0",
+                tag=ai_tag,
                 binary=linux_bin,
                 macos_app=None,
                 output=out,
@@ -44,14 +47,14 @@ class PluginReleaseTests(unittest.TestCase):
             plugin_release.package_plugin(SimpleNamespace(
                 plugin="ai-agents",
                 target="x86_64-pc-windows-msvc",
-                tag="plugin-ai-agents-v0.1.0",
+                tag=ai_tag,
                 binary=win_bin,
                 macos_app=None,
                 output=out,
             ))
 
-            tar_path = out / "corvid-ai-agents-0.1.0-x86_64-unknown-linux-musl.tar.gz"
-            zip_path = out / "corvid-ai-agents-0.1.0-x86_64-pc-windows-msvc.zip"
+            tar_path = out / f"corvid-ai-agents-{ai_version}-x86_64-unknown-linux-musl.tar.gz"
+            zip_path = out / f"corvid-ai-agents-{ai_version}-x86_64-pc-windows-msvc.zip"
             self.assertTrue(tar_path.is_file())
             self.assertTrue(zip_path.is_file())
             with tarfile.open(tar_path) as tf:
@@ -74,7 +77,7 @@ class PluginReleaseTests(unittest.TestCase):
             self.assertEqual(len(reg["plugins"]), 1)
             entry = reg["plugins"][0]
             self.assertEqual(entry["id"], "corvid.ai-agents")
-            self.assertEqual(entry["latest_version"], "0.1.0")
+            self.assertEqual(entry["latest_version"], ai_version)
             self.assertIn("x86_64-unknown-linux-musl", entry["releases"][0]["assets"])
             self.assertIn("x86_64-pc-windows-msvc", entry["releases"][0]["assets"])
 
