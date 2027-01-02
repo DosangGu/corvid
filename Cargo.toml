@@ -49,7 +49,7 @@ publish = false
 # Keep the registry versions of workspace crates in sync with the release version.
 anyhow = "1.0"
 async-channel = "=2.5.0"
-async-io = "=2.6.0"
+async-io = "=2.7.0"
 async-lock = "=3.5.0"
 async-process = "=2.6.0"
 base64 = "=0.23.1"
