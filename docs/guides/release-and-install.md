@@ -259,11 +259,15 @@ binaries and binaries exceeding the existing 32 MiB provisioning limit.
 | PR to `feature/**` changes matching inputs | **Checks / Feature** runs the [matching component checks](../contributing/ci-and-validation.md#pull-requests), alongside **Checks / Advisories** when dependencies change. |
 | Non-documentation PR to `main` or `release/**` | **Checks / Release** builds all five release targets, runs full runtime/workspace/UI/installer/WSL 2 qualification, and verifies Cargo source packages (alongside matching **Checks / Advisories** checks). |
 | Push to `main` updating lockfile, toolchain, or build configuration | **Checks / Release** warms release caches on `main` (skipped when `deploy/release-notes.md` changes to avoid overlapping with a release tag push). |
-| Manual **Run workflow** on **Checks / Release** | Full release qualification runs for the selected ref. |
-| Push of a `v*` tag | **Publish Corvid Release** runs **Checks / Release**, then publishes the GitHub release and Cargo source packages to crates.io. |
+| Manual **Run workflow** on **Checks / Release** | Unsigned release qualification runs for the selected ref (`package.yml`). |
+| Manual **Run workflow** on **Checks / macOS Signing** | Signed release package and notarization dry-run runs on demand for the selected ref (`package-signed.yml`). |
+| Push of a `v*` tag | **Publish Corvid Release** runs `source-packages.yml` and signed packaging (`package-signed.yml`), then publishes the GitHub release and Cargo source packages to crates.io. |
 
-Release qualification and publication share **Package Corvid**, which calls
-the native build workflow. Desktop packages bundle all five standalone daemon targets for SSH and WSL.
+Release qualification uses **Package Corvid** (`package.yml`, unsigned), while
+release publication and on-demand **Checks / macOS Signing** dry-runs use
+**Package Corvid (Signed)** (`package-signed.yml`). Both share the native build
+workflow (`native.yml`) and platform packaging composite actions. Desktop
+packages bundle all five standalone daemon targets for SSH and WSL.
 Managed remote installs keep the existing on-disk filename so an older client
 can still find the daemon it installed. The client accepts version banners
 from both executables.

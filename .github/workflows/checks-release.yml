@@ -1,12 +1,6 @@
 name: Checks / Release
 
 on:
-  workflow_call:
-    inputs:
-      sign_macos:
-        description: Sign and notarize macOS release artifacts using the macos-signing environment
-        type: boolean
-        default: false
   pull_request:
     branches: [main, 'release/**']
     paths:
@@ -21,22 +15,19 @@ on:
       - 'tests/**'
       - '.github/actions/apt-install/**'
       - '.github/actions/install-zig/**'
+      - '.github/actions/linux-package-desktop/**'
       - '.github/actions/macos-package-desktop/**'
-      - '.github/actions/macos-signing-cleanup/**'
-      - '.github/actions/macos-signing-setup/**'
       - '.github/actions/rust-cache/**'
+      - '.github/actions/windows-package-desktop/**'
       - '.github/scripts/**'
       - '.github/workflows/checks-release.yml'
       - '.github/workflows/native.yml'
       - '.github/workflows/package.yml'
+      - '.github/workflows/source-packages.yml'
   workflow_dispatch:
     inputs:
       require_wsl:
         description: Fail if WSL 2 cannot boot on the Windows qualification runner
-        type: boolean
-        default: false
-      sign_macos:
-        description: Sign and notarize macOS release artifacts using the macos-signing environment
         type: boolean
         default: false
   push:
@@ -46,13 +37,14 @@ on:
       - 'rust-toolchain.toml'
       - '.cargo/**'
       - '.github/actions/install-zig/**'
+      - '.github/actions/linux-package-desktop/**'
       - '.github/actions/macos-package-desktop/**'
-      - '.github/actions/macos-signing-cleanup/**'
-      - '.github/actions/macos-signing-setup/**'
       - '.github/actions/rust-cache/**'
+      - '.github/actions/windows-package-desktop/**'
       - '.github/workflows/checks-release.yml'
       - '.github/workflows/native.yml'
       - '.github/workflows/package.yml'
+      - '.github/workflows/source-packages.yml'
 
 permissions:
   contents: read
@@ -107,61 +99,9 @@ jobs:
     uses: ./.github/workflows/package.yml
     with:
       require_wsl: ${{ inputs.require_wsl || false }}
-      sign_macos: ${{ inputs.sign_macos || false }}
-    secrets: inherit
 
   source-packages:
     needs: check
     if: needs.check.outputs.should_run == 'true'
-    name: Cargo source packages (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: >-
-      ${{
-        fromJSON(
-          (
-            matrix.os == 'macos-latest' &&
-            vars.MACOS_SELF_HOSTED_ENABLED == 'true' &&
-            (github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && github.event.pull_request.head.repo.full_name == github.repository))
-          )
-          && '["self-hosted","macOS","ARM64","corvid-macos-ondemand"]'
-          || toJSON(matrix.os)
-        )
-      }}
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_TARGET_DIR: target/crates-io
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/install-zig
-      - name: Install terminfo compiler
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get -o Acquire::Retries=3 update --error-on=any
-          sudo apt-get -o Acquire::Retries=3 install -y ncurses-bin
-      - name: Install Rust toolchain
-        run: rustup toolchain install --no-self-update
-      - uses: ./.github/actions/rust-cache/restore
-        id: rust-cache
-        with:
-          target-path: &source-packages-cache-paths |
-            target/crates-io/debug
-          target-key: source-packages-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/crates_io.py') }}-${{ hashFiles('Cargo.lock') }}
-          target-restore-keys: source-packages-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/actions/install-zig/**', 'deploy/crates_io.py') }}-
-      - run: python deploy/crates_io.py verify
-      - uses: ./.github/actions/rust-cache/save
-        if: success()
-        with:
-          target-path: *source-packages-cache-paths
-          target-key: ${{ steps.rust-cache.outputs.target-primary-key }}
-          target-cache-hit: ${{ steps.rust-cache.outputs.target-cache-hit }}
-          sources-key: ${{ steps.rust-cache.outputs.sources-primary-key }}
-          sources-cache-hit: ${{ steps.rust-cache.outputs.sources-cache-hit }}
-          sources-matched-key: ${{ steps.rust-cache.outputs.sources-matched-key }}
-          save-target: ${{ github.ref == 'refs/heads/main' || (runner.os == 'Linux' && github.event_name == 'push' && github.ref_type == 'tag') }}
-          profile-dirs: target/crates-io/debug
+    name: Cargo source packages
+    uses: ./.github/workflows/source-packages.yml
