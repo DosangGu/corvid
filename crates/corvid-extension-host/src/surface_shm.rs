@@ -1,3 +1,16 @@
+//! Cross-platform RAM double-buffered BGRA8 shared memory for offscreen `ui.pane`
+//! surfaces (zero SSD writes, `SIGBUS`-safe host reads).
+//!
+//! Dimensions are capped at `MAX_PLUGIN_PANE_SURFACE_DIM` (4096x4096) with two
+//! slots (`0` and `1`) paced to one in-flight frame.
+//! - **Linux**: `shm_open` + `ftruncate` + immediate `shm_unlink` after attach;
+//!   host reads via `pread` so a misbehaving plugin cannot trigger `SIGBUS` in
+//!   Corvid Desktop.
+//! - **macOS**: fixed-size `shm_open` + `ftruncate` + `mmap` (unlinked after
+//!   attach), keeping names within `PSHMNAMLEN` (31 bytes).
+//! - **Windows**: `CreateFileMappingW(INVALID_HANDLE_VALUE, ...)` with an
+//!   owner-only DACL and `MapViewOfFile`.
+
 use std::ptr::NonNull;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -8,8 +21,10 @@ use corvid_protocol::{
 };
 use uuid::Uuid;
 
+/// Pixel stride multiplier for premultiplied BGRA8 offscreen surfaces.
 pub const SURFACE_BYTES_PER_PIXEL: u32 = 4;
 
+/// Byte offsets and sizes for a validated double-buffered BGRA8 surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SurfaceLayout {
     pub width_px: u32,

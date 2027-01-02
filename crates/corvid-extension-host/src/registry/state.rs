@@ -1,3 +1,8 @@
+//! Persistent plugin store state (`state.json`) covering enabled plugins,
+//! `PluginInstallSource` update provenance, previously approved permissions
+//! (for escalation re-approval on update), extra registry URLs, and per-plugin
+//! `PluginGrantScope` host/workspace restrictions.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,9 +14,11 @@ use uuid::Uuid;
 
 use crate::permissions::PluginPermission;
 
+/// Current schema version for the plugin store's `state.json`.
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 const STATE_FILE_NAME: &str = "state.json";
 
+/// Recorded installation origin enabling update checks and permission-diff prompts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PluginInstallSource {

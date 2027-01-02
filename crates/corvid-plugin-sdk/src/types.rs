@@ -1,3 +1,6 @@
+//! `serde`-serializable domain DTOs exposed by `corvid-plugin-sdk`, keeping
+//! plugin crates decoupled from generated Protobuf wire types.
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -12,6 +15,7 @@ pub use corvid_hub::dto::{
     TerminalNotificationObservationSummary, TerminalProcessInfo, TerminalTarget, UserVarSummary,
 };
 
+/// Exact host/epoch target for a Desktop focus request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusTarget {
     pub host_id: Uuid,
@@ -20,6 +24,7 @@ pub struct FocusTarget {
     pub pane_id: Option<Uuid>,
 }
 
+/// Incoming cross-plugin `ServiceBus` RPC request payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceCall {
     pub call_id: String,
@@ -29,6 +34,7 @@ pub struct ServiceCall {
     pub payload_json: Vec<u8>,
 }
 
+/// Published cross-plugin `ServiceBus` event carrying an optional originating `host_id`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceEvent {
     pub service_id: String,
@@ -39,6 +45,7 @@ pub struct ServiceEvent {
     pub host_id: Option<Uuid>,
 }
 
+/// Command Palette entry registered statically or dynamically by a plugin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginCommand {
     pub id: String,
@@ -46,6 +53,7 @@ pub struct PluginCommand {
     pub action_id: Option<String>,
 }
 
+/// Tab or split placement requested when launching a validated command pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaneLaunchTarget {

@@ -1,3 +1,6 @@
+//! Framework-neutral offscreen `ui.pane` surface API backed by double-buffered
+//! RAM shared memory (`BGRA8`, paced to one in-flight frame).
+
 pub use corvid_extension_host::{FILE_VIEWER_VIEW_KIND, FileViewerState};
 use corvid_extension_host::{PluginSurfaceShm, SurfaceLayout};
 use corvid_protocol::wire::envelope::Body;
@@ -17,11 +20,13 @@ use uuid::Uuid;
 use crate::error::SdkError;
 use crate::host::{HostClient, decode_unit, unexpected_reply};
 
+/// Keyboard modifier bitflags forwarded in `PaneInput` events.
 pub const PANE_MOD_SHIFT: u32 = 1 << 0;
 pub const PANE_MOD_CTRL: u32 = 1 << 1;
 pub const PANE_MOD_ALT: u32 = 1 << 2;
 pub const PANE_MOD_META: u32 = 1 << 3;
 
+/// Tab split-layout action requested by a plugin pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaneTabArrangeAction {
@@ -29,6 +34,7 @@ pub enum PaneTabArrangeAction {
     SwapPanes,
 }
 
+/// Preferred placement when opening a plugin pane from a plugin request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaneOpenTarget {
@@ -39,6 +45,7 @@ pub enum PaneOpenTarget {
     ReuseOrSplit,
 }
 
+/// Parameters for opening or focusing an offscreen plugin pane inside Desktop.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenPluginPaneRequest {
     pub view_kind: String,

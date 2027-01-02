@@ -1,3 +1,9 @@
+//! Supervised single-worker `corvid-wasm-host` binary.
+//!
+//! Connects to `PluginSupervisor` over `LocalRole::WasmHost` using
+//! `CORVID_WASM_HOST_AUTH_TOKEN` and shares one `wasmi::Engine` across isolated
+//! per-plugin `Store` instances with fuel and memory limits.
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};

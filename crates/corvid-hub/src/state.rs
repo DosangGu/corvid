@@ -1,3 +1,10 @@
+//! Multi-host Hub state tables and secret-free terminal projections.
+//!
+//! Tracks up to `MAX_HOSTS` hosts and `MAX_TERMINALS_PER_HOST` panes per host.
+//! Entries are keyed by `(host_id, epoch, pane_id)` so both live PTYs
+//! (`is_live = true`) and empty rebooted panes retaining persisted resume
+//! metadata (`is_live = false`, `terminal_id = None`) are projected uniformly.
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -5,9 +12,12 @@ use uuid::Uuid;
 
 use crate::extract::HostSnapshot;
 
+/// Maximum number of hosts tracked concurrently by a single Hub instance.
 pub const MAX_HOSTS: usize = 32;
+/// Maximum number of terminal/pane records retained per tracked host.
 pub const MAX_TERMINALS_PER_HOST: usize = 256;
 
+/// Transport synchronization state reported for a tracked daemon host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostConnectionState {
@@ -17,6 +27,7 @@ pub enum HostConnectionState {
     Incompatible,
 }
 
+/// Summary metadata for a daemon host registered with the Hub.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostRecord {
     pub host_id: Uuid,
@@ -26,6 +37,7 @@ pub struct HostRecord {
     pub connection: HostConnectionState,
 }
 
+/// Exact live terminal target addressed by safe focus actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct HubTerminalTarget {
     pub host_id: Uuid,
@@ -33,6 +45,7 @@ pub struct HubTerminalTarget {
     pub terminal_id: Uuid,
 }
 
+/// Stable Hub key identifying a live or resumable empty pane within an epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct HubTerminalKey {
     pub host_id: Uuid,
@@ -40,6 +53,7 @@ pub struct HubTerminalKey {
     pub pane_id: Uuid,
 }
 
+/// Normalized, secret-free terminal/pane observation projected onto `HubTopic::Terminals`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HubTerminalRecord {
     pub key: HubTerminalKey,

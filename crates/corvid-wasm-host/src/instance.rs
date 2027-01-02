@@ -237,7 +237,6 @@ fn run_instance(
             break;
         }
 
-        // Fire all due timers before blocking for the next event.
         let now = Instant::now();
         let due: Vec<u64> = store
             .data()
@@ -269,7 +268,6 @@ fn run_instance(
             continue;
         }
 
-        // Non-blocking drain of already queued events.
         match events_rx.try_recv() {
             Ok(ev) => {
                 let is_shutdown = matches!(ev, WasmGuestEvent::Shutdown);

@@ -1,3 +1,13 @@
+//! Multi-host snapshot extraction, state diffing, Event Bus, and allowlisted
+//! service bridging for Corvid plugins (`hub.sock`).
+//!
+//! `PeerRole::Hub` strictly exposes read-only multi-host terminal metadata
+//! (`hub.events.v1`), exact safe focus actions (`hub.actions.v1`), and
+//! allowlisted plugin service calls/events (`hub.services.v1`, used by
+//! external integrations such as Stream Deck). Hub never carries raw PTY byte
+//! streams, `OSC7577_TOKEN`, raw `OSC 7577` `argv`, or PTY write/attach/approval
+//! operations.
+
 #[cfg(feature = "runtime")]
 pub mod client;
 pub mod dto;

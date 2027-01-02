@@ -1,3 +1,5 @@
+//! Projection from validated daemon snapshots into bounded Hub state.
+
 use std::collections::BTreeMap;
 
 use corvid_protocol::ProtocolFault;
@@ -7,6 +9,7 @@ use uuid::Uuid;
 
 use crate::state::{HubTerminalKey, HubTerminalRecord, MAX_TERMINALS_PER_HOST};
 
+/// Normalized terminal/pane inventory extracted for a single host epoch and sequence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostSnapshot {
     pub epoch: Uuid,
@@ -14,6 +17,7 @@ pub struct HostSnapshot {
     pub terminals: BTreeMap<HubTerminalKey, HubTerminalRecord>,
 }
 
+/// Extracts a `HostSnapshot` from a synchronized client snapshot cache.
 pub fn extract_host_snapshot(cache: &SynchronizedSnapshot) -> Result<HostSnapshot, ProtocolFault> {
     let host_id = parse_id(&cache.session().host_id)?;
     let epoch = parse_id(&cache.session().server_epoch)?;
@@ -21,6 +25,7 @@ pub fn extract_host_snapshot(cache: &SynchronizedSnapshot) -> Result<HostSnapsho
     extract_host_snapshot_from_entities(host_id, epoch, snapshot.sequence(), snapshot.entities())
 }
 
+/// Projects raw validated `SnapshotEntity` records into a bounded `HostSnapshot`.
 pub fn extract_host_snapshot_from_entities<'a>(
     host_id: Uuid,
     epoch: Uuid,
