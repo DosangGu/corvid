@@ -1,3 +1,11 @@
+//! Residual OSC/CSI sidecar parsers supplementing `libghostty-vt` callbacks.
+//!
+//! Handles sequences not yet exposed through the pinned `libghostty-vt` C ABI
+//! (`OSC 99`, `OSC 3008`, `OSC 72`, `OSC 1337`, `OSC 22`, `CSI # P/Q/R` color
+//! stack, and the `OSC 7501` `session=`/`session_b64=` extension hint) while
+//! leaving core VT parsing, `OSC 7501`, `OSC 9;4`, `OSC 52`, `OSC 133`/`633`,
+//! `OSC 7577`, and `RIS` with `libghostty-vt`.
+
 // TODO: Retire remaining residual OSC/CSI sidecars once libghostty-vt exposes C callbacks and stack state
 // `libghostty-vt 1.1.0` now owns SGR colon-RGB, `OSC 7501`, `OSC 9;4`, `OSC 52`, `OSC 133`, `OSC 633`, `OSC 7577`, and `RIS`.
 // Remaining sidecars stay here until upstream exposes C ABI callbacks for `OSC 99`, `OSC 3008`, `OSC 72`, and `OSC 1337` (`SetUserVar`/`SetMark`/`AddAnnotation`), stack/unset semantics for `OSC 22`, and `CSI # P/Q/R` color stack handling.

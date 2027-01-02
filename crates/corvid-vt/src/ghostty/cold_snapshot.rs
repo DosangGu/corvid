@@ -1,3 +1,9 @@
+//! Cold scrollback snapshot (`GHOSTSNP`) export filtering and restore sanitization.
+//!
+//! Strips optional Kitty graphics records (`TAG_KITTY_IMAGE_*`) unless opted in,
+//! emits `COLD_RESTORE_SANITIZE_SEQ` to clear sticky terminal modes without
+//! erasing primary scrollback, and appends the restored-scrollback divider line.
+
 use std::io::{self, Write};
 
 use anyhow::Result;
@@ -11,7 +17,7 @@ const GHOSTSNP_MAGIC: &[u8; 8] = b"GHOSTSNP";
 const GHOSTSNP_VERSION_V1: u16 = 1;
 const GHOSTSNP_RECORD_HEADER_LEN: usize = 10;
 
-// Optional Kitty graphics records defined in libghostty-vt's snapshot v1 format.
+/// Optional Kitty graphics records defined in `libghostty-vt`'s snapshot v1 format.
 const TAG_KITTY_IMAGE_STORAGE: u16 = 8;
 const TAG_KITTY_IMAGE_PAYLOAD: u16 = 9;
 const TAG_KITTY_IMAGE_PAGE_PLACEMENTS: u16 = 10;

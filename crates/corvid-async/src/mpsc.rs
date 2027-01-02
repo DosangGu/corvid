@@ -6,11 +6,13 @@ pub mod error {
     pub use async_channel::{TryRecvError, TrySendError};
 }
 
+/// Creates a bounded multi-producer, single-consumer channel.
 pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     let (send, receive) = async_channel::bounded(capacity);
     (send, Receiver(receive))
 }
 
+/// Creates an unbounded multi-producer, single-consumer channel.
 pub fn unbounded_channel<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
     let (send, receive) = async_channel::unbounded();
     (UnboundedSender(send), Receiver(receive))
@@ -18,6 +20,7 @@ pub fn unbounded_channel<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
 
 pub type UnboundedReceiver<T> = Receiver<T>;
 
+/// Receiving half of a bounded or unbounded `mpsc` channel.
 #[derive(Debug)]
 pub struct Receiver<T>(async_channel::Receiver<T>);
 
@@ -47,6 +50,7 @@ impl<T> Receiver<T> {
     }
 }
 
+/// Sending half of an unbounded `mpsc` channel.
 #[derive(Debug)]
 pub struct UnboundedSender<T>(async_channel::Sender<T>);
 

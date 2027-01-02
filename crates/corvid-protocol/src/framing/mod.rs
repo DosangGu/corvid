@@ -1,3 +1,16 @@
+//! `CRV1` length-prefixed framing over ordered byte streams.
+//!
+//! Each direction begins with `FRAME_PREAMBLE` (`CRV1`), followed by frames of
+//! `u32_be length | u8 kind | payload` where `length` includes the kind byte.
+//! Kind 1 (`STRUCTURED`, max `CONTROL_LIMIT` = 256 KiB) carries a Protobuf
+//! `Envelope`; kind 2 (`RENDER`, max `RENDER_LIMIT` = 4 MiB, header max 16 KiB)
+//! carries a `RenderHeader` plus raw ANSI bytes and is permitted only on
+//! daemon-to-TUI streams; kind 3 (`END_OF_STREAM`) signals clean EOF.
+//!
+//! Framing errors never attempt magic-byte resynchronization: close the stream
+//! and re-handshake. `Frame::Structured` retains opaque bytes so SSH/WSL relays
+//! forward additive fields from newer peers without re-encoding.
+
 #![cfg_attr(not(feature = "compio"), allow(dead_code))]
 
 use std::io;
@@ -10,8 +23,11 @@ use crate::wire::{Envelope, RenderHeader};
 use session::COMMAND_TIMEOUT;
 use session::valid_id;
 
+/// Four-byte framing version 1 preamble required at the start of both directions.
 pub const FRAME_PREAMBLE: [u8; 4] = *b"CRV1";
+/// Maximum size in bytes of a kind-1 structured control frame (including kind byte).
 pub const CONTROL_LIMIT: usize = 256 * 1024;
+/// Maximum size in bytes of a kind-2 daemon-to-TUI render frame (including kind byte).
 pub const RENDER_LIMIT: usize = 4 * 1024 * 1024;
 
 const STRUCTURED: u8 = 1;
@@ -24,6 +40,7 @@ pub(crate) mod compio;
 mod preflight;
 pub(crate) mod session;
 
+/// Stream direction/role governing allowed frame kinds and pre-allocation bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameRole {
     StructuredOnly,
@@ -52,6 +69,7 @@ impl FrameRole {
     }
 }
 
+/// Errors produced by `CRV1` framing, preflight bounds, or underlying stream I/O.
 #[derive(Debug, Error)]
 pub enum FrameError {
     #[error("unsupported framing preamble")]
@@ -82,6 +100,7 @@ pub enum FrameError {
     Io(#[from] io::Error),
 }
 
+/// Decoded `CRV1` frame keeping structured Protobuf bytes opaque for relay pass-through.
 #[derive(Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum Frame {

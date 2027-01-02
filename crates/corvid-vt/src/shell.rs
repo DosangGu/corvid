@@ -136,7 +136,7 @@ enum ShellLocale {
 /// Align the default interactive shell's character encoding with the UTF-8 PTY.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn configure_shell(command: &mut CommandBuilder) {
-    // Default shells inherit the same locale settings from the host process.
+    /// Default shells inherit the same locale settings from the host process.
     static SHELL_LOCALE: OnceLock<ShellLocale> = OnceLock::new();
     SHELL_LOCALE
         .get_or_init(|| ShellLocale::detect(command))

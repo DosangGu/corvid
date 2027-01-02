@@ -219,7 +219,7 @@ impl HistoryBuilder {
         }
     }
 
-    // Collect newest first so the same wire budget covers both text and attributes.
+    /// Collects newest lines first so the same wire budget covers both text and attributes.
     pub(super) fn push(&mut self, line: HistoryLine, wrapped: bool) -> bool {
         let size = line.text.len()
             + 8

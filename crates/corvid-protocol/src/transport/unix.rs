@@ -824,8 +824,8 @@ mod macos_acl {
     const ACL_EXTENDED_ALLOW: AclTagT = 1;
     const ACL_EXTENDED_DENY: AclTagT = 2;
 
-    // macOS <sys/acl.h> write/modify permissions that let another account alter
-    // directory contents, metadata, or ACLs on an ancestor directory.
+    /// macOS `<sys/acl.h>` write/modify permissions that let another account alter
+    /// directory contents, metadata, or ACLs on an ancestor directory.
     const WRITE_PERMS: &[AclPermT] = &[
         1 << 2,  // ACL_WRITE_DATA / ACL_ADD_FILE
         1 << 4,  // ACL_APPEND_DATA / ACL_ADD_SUBDIRECTORY

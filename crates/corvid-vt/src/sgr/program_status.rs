@@ -1,3 +1,9 @@
+//! Passive `OSC 7501` program status tracking with `OSC 9;4` progress fallback.
+//!
+//! Tracks `OSC 9;4` progress indicators as fallback status only until an
+//! explicit `OSC 7501` report arrives on the PTY; full terminal reset (`RIS`)
+//! clears active records and restores fallback eligibility.
+
 use std::collections::VecDeque;
 
 use base64::{Engine, engine::general_purpose};

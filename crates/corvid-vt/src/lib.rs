@@ -1,3 +1,21 @@
+//! Virtual terminal wrapper over `libghostty-vt` plus residual OSC/CSI sidecars.
+//!
+//! Corvid treats terminal OSC parsing as a native-only responsibility: all
+//! framing, bounding, sanitization, and cryptographic checks execute inside
+//! `corvid-vt` and `corvid-daemon`. Plugins never receive raw PTY byte streams
+//! or per-PTY authentication secrets (`OSC7577_TOKEN`).
+//!
+//! Four-tier OSC trust model:
+//! - **Tier 0 (Display-only)**: titles (`OSC 0/2`), palette/colors (`OSC 4/10-12/21`),
+//!   hyperlinks (`OSC 8`). Untrusted text; no side effects or persistence.
+//! - **Tier 1 (Observation & hints)**: `OSC 7`/`9;9` CWD, `OSC 9;4` progress fallback,
+//!   `OSC 9`/`777`/`99` notifications, `OSC 133`/`633` shell markers, `OSC 1337;SetUserVar`,
+//!   `OSC 3008` execution context, and `OSC 7501` program status.
+//! - **Tier 2 (Writer-gated host mediation)**: `OSC 52` clipboard writes (write-only,
+//!   64 KiB cap) and `OSC 72` Kitty drag-and-drop scoped to the active writer route.
+//! - **Tier 3 (Token-authenticated control)**: `OSC 7577` program resume reports verified
+//!   with per-PTY `OSC7577_TOKEN` + SHA-256 MAC + monotonic timestamp; survives `RIS`.
+
 use anyhow::Result;
 use corvid_core::Viewport;
 use corvid_protocol::wire::{TerminalHistory, WheelEncoding};
@@ -23,6 +41,7 @@ pub use sgr::program_resume::{
 };
 pub use snapshot::ScreenSnapshot;
 
+/// Serializable engine and sidecar metadata transferred during `live_migrate.v1` handoff.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerminalHandoff {
     pub engine: GhosttyHandoffMeta,
@@ -33,6 +52,7 @@ const MAX_REPLY_BYTES: usize = 32 * 1024;
 const DEVICE_ATTRIBUTES: &str = "\x1b[?6c";
 pub const GHOSTTY_COMPAT_VERSION: &str = corvid_ghostty_vt::GHOSTTY_VERSION;
 
+/// Policy governing Kitty graphics decoding and file-transfer permissions for a PTY.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KittyGraphicsPolicy {
     pub enabled: bool,
@@ -62,6 +82,7 @@ impl KittyGraphicsPolicy {
     }
 }
 
+/// Bounded PNG-encoded Kitty graphics image ready for wire transmission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedTerminalImage {
     pub generation: u64,
@@ -70,6 +91,7 @@ pub struct EncodedTerminalImage {
     pub png_bytes: Vec<u8>,
 }
 
+/// Normalized single-pass VT observation events emitted between poll ticks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VtEvent {
     ProgramStatusChanged(Option<corvid_protocol::wire::ProgramStatus>),
@@ -77,6 +99,7 @@ pub enum VtEvent {
     ProgramResume(ProgramResumeEvent),
 }
 
+/// Per-PTY terminal screen owning the `libghostty-vt` instance and residual sidecars.
 pub struct TerminalScreen {
     engine: ghostty::Ghostty,
     sgr: sgr::Normalizer,
@@ -96,6 +119,7 @@ impl TerminalScreen {
         })
     }
 
+    /// Exports the terminal snapshot and sidecar state for live daemon handoff.
     pub fn export_handoff(
         &self,
         snapshot_writer: &mut dyn std::io::Write,
@@ -109,6 +133,7 @@ impl TerminalScreen {
         Ok(TerminalHandoff { engine, sidecar })
     }
 
+    /// Reconstructs a live terminal screen from a `live_migrate.v1` handoff stream.
     pub fn from_handoff(
         snapshot_reader: impl std::io::Read,
         mut handoff: TerminalHandoff,
@@ -136,6 +161,7 @@ impl TerminalScreen {
         Ok(screen)
     }
 
+    /// Exports a `GHOSTSNP` cold scrollback snapshot, optionally stripping Kitty image data.
     pub fn export_cold_snapshot(
         &self,
         writer: &mut dyn std::io::Write,
@@ -145,6 +171,7 @@ impl TerminalScreen {
             .export_cold_snapshot(writer, include_kitty_images)
     }
 
+    /// Seeds a new terminal screen from a validated cold snapshot and optional divider label.
     pub fn from_cold_snapshot(
         reader: impl std::io::Read,
         viewport: Viewport,
@@ -174,6 +201,7 @@ impl TerminalScreen {
         self.engine.reported_directory.clone()
     }
 
+    /// Feeds ordered PTY bytes through sidecars and `libghostty-vt`, returning queued query replies.
     pub fn process(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
         let mut replies = Vec::new();
         let mut result = Ok(());
@@ -282,6 +310,7 @@ impl TerminalScreen {
         self.engine.program_status()
     }
 
+    /// Installs or clears the per-PTY secret token used to authenticate `OSC 7577` reports.
     pub fn set_program_resume_token(&mut self, token: Option<String>) {
         self.engine.set_program_resume_token(token);
     }
@@ -295,6 +324,7 @@ impl TerminalScreen {
         self.engine.program_resume_records()
     }
 
+    /// Drains all queued status transitions, notifications, and `OSC 7577` resume events.
     pub fn take_vt_events(&mut self) -> Vec<VtEvent> {
         let transitions = self
             .engine
@@ -513,10 +543,12 @@ fn effective_kitty_graphics_policy(
     }
 }
 
+/// Returns `true` when `data` contains no unsafe paste control sequences.
 pub fn is_safe_paste(data: &str) -> bool {
     corvid_ghostty_vt::paste::is_safe(data)
 }
 
+/// Returns `true` when `ch` is a Unicode bidirectional formatting character.
 pub fn is_bidi_control(ch: char) -> bool {
     corvid_core::layout::is_bidi_format_char(ch)
 }

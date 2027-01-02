@@ -21,13 +21,16 @@ struct Shared<T> {
     unobserved: Event,
 }
 
+/// Publishing half of a watch channel that retains the latest value.
 pub struct Sender<T>(Arc<Shared<T>>);
 
+/// Subscribing half of a watch channel tracking its last observed version.
 pub struct Receiver<T> {
     shared: Arc<Shared<T>>,
     seen: usize,
 }
 
+/// Borrowed read guard pointing to the latest watch snapshot.
 pub struct Ref<'a, T>(RwLockReadGuard<'a, Versioned<T>>);
 
 impl<T> Deref for Ref<'_, T> {
@@ -38,6 +41,7 @@ impl<T> Deref for Ref<'_, T> {
     }
 }
 
+/// Creates a watch channel initialized with `value`.
 pub fn channel<T>(value: T) -> (Sender<T>, Receiver<T>) {
     let shared = Arc::new(Shared {
         value: RwLock::new(Versioned { value, version: 0 }),

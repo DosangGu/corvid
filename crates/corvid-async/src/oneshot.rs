@@ -10,11 +10,13 @@ pub mod error {
 }
 pub use futures_channel::oneshot::Canceled;
 
+/// Creates a single-value oneshot channel.
 pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
     let (send, receive) = oneshot::channel();
     (Sender(send), Receiver(receive))
 }
 
+/// Sending half of a oneshot channel; resolves once on `send` or drop.
 #[derive(Debug)]
 pub struct Sender<T>(oneshot::Sender<T>);
 
@@ -32,6 +34,7 @@ impl<T> Sender<T> {
     }
 }
 
+/// Receiving half of a oneshot channel.
 #[derive(Debug)]
 pub struct Receiver<T>(oneshot::Receiver<T>);
 

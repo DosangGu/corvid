@@ -1,3 +1,11 @@
+//! Atomic snapshot and incremental watch assembly, validation, and projection.
+//!
+//! Validation enforces layout and entity invariants before exposing a cache:
+//! split nodes must not carry `plugin_pane` or `saved_snapshot_unix_secs`,
+//! plugin panes must not have live `TerminalState` or resume/snapshot metadata,
+//! and failed deltas leave the previously published cache intact. Snapshots
+//! never carry raw PTY bytes, prompts, credentials, or `OSC7577_TOKEN`.
+
 mod cache;
 pub mod project;
 mod validate;
@@ -5,7 +13,9 @@ mod validate;
 use crate::wire::snapshot_entity::Body;
 use crate::wire::{EntityKind, EntityRef, SnapshotEntity};
 
+/// Capability advertising one-shot consistent snapshots (`GetSnapshot`).
 pub const SNAPSHOT_CAPABILITY: &str = "snapshot.v1";
+/// Capability advertising atomic snapshot-plus-delta watches (`SnapshotWatch`).
 pub const WATCH_CAPABILITY: &str = "snapshot_watch.v1";
 
 impl crate::wire::ClientState {

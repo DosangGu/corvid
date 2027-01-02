@@ -1,3 +1,12 @@
+//! OS-level process sandboxing and environment scrubbing for native Corvid plugins.
+//!
+//! Every spawned plugin receives a scrubbed environment (`BASE_ENV_ALLOWLIST`
+//! removes `OSC7577_TOKEN`, credentials, and display variables outside
+//! `SandboxProfile::UiSurface`), process-group or Job-Object lifetime binding
+//! (`ENV_HOST_LIFETIME_STDIN` on Unix, Job Object on Windows), and the native
+//! backend enforcement for the active platform (Linux Landlock + seccomp-bpf,
+//! macOS Seatbelt, Windows Restricted Token + Job Object).
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 #[cfg(not(windows))]
@@ -13,23 +22,39 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
+/// Env var set to `"1"` on Unix when stdin EOF signals parent host exit.
 pub const ENV_HOST_LIFETIME_STDIN: &str = "CORVID_HOST_LIFETIME_STDIN";
+/// Env var carrying the launching host PID for Windows liveness monitoring.
 pub const ENV_HOST_PID: &str = "CORVID_HOST_PID";
+/// Env var carrying the host process creation time to guard against PID reuse.
 pub const ENV_HOST_START_TIME: &str = "CORVID_HOST_START_TIME";
 
+/// Resource isolation tier enforced for a native plugin subprocess.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxProfile {
+    /// Headless background worker: no display sockets, restricted filesystem,
+    /// and local IPC only to ExtensionHost.
     Strict,
+    /// Offscreen `ui.pane` renderer positioned strictly between `Strict` and
+    /// `UiSurface`: adds read-only fonts, RAM SHM, and optional headless GPU
+    /// render nodes while denying display sockets, arbitrary disk, direct
+    /// network, credentials, and daemon sockets.
     OffscreenPane,
+    /// Desktop UI surface process granted window-system display variables and
+    /// display sockets while remaining isolated from credentials and daemon sockets.
     UiSurface,
 }
 
+/// Behavior when a host platform lacks required sandbox primitives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxFallback {
+    /// Degrade to environment scrubbing and report `SandboxEnforceMode::Degraded`.
     EnforceOrDegrade,
+    /// Refuse to spawn the plugin unless full OS sandboxing succeeds.
     FailClosed,
 }
 
+/// Effective sandbox enforcement level achieved when spawning a child process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxEnforceMode {
     Enforced,
@@ -37,6 +62,7 @@ pub enum SandboxEnforceMode {
     Unsupported,
 }
 
+/// Diagnostic summary of the sandbox backend applied to a spawned child.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxStatus {
     pub mode: SandboxEnforceMode,
@@ -44,6 +70,7 @@ pub struct SandboxStatus {
     pub detail: Option<String>,
 }
 
+/// Launch configuration and directory/profile policy passed to `spawn_sandboxed`.
 #[derive(Clone, Debug)]
 pub struct SandboxPolicy {
     pub plugin_id: String,
@@ -59,6 +86,7 @@ pub struct SandboxPolicy {
     pub env: Vec<(String, String)>,
 }
 
+/// Handle to a sandboxed child process, owning its host-liveness channel or Job Object.
 pub struct SandboxedChild {
     #[cfg(not(windows))]
     child: Child,
@@ -107,7 +135,7 @@ impl SandboxedChild {
                 Ok(None) => {
                     let pid = self.child.id() as libc::pid_t;
                     if pid > 0 {
-                        // Safety: child has not been reaped and was placed in its own process group.
+                        // SAFETY: child has not been reaped and was placed in its own process group.
                         unsafe {
                             libc::killpg(pid, libc::SIGKILL);
                         }
