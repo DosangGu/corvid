@@ -116,8 +116,6 @@ pub struct SandboxConfig {
     pub allow_http_domains: Vec<String>,
     #[serde(default)]
     pub read_config_subdirs: Vec<String>,
-    #[serde(default)]
-    pub read_home_subdirs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,21 +301,6 @@ impl PluginManifest {
                 "duplicate sandbox read_config_subdirs entry '{subdir}'"
             );
         }
-        ensure!(
-            self.sandbox.read_home_subdirs.len() <= 8,
-            "too many read_home_subdirs entries (max 8)"
-        );
-        let mut seen_home_subdirs = BTreeSet::new();
-        for subdir in &self.sandbox.read_home_subdirs {
-            ensure!(
-                valid_home_subdir(subdir),
-                "invalid sandbox read_home_subdirs entry '{subdir}'"
-            );
-            ensure!(
-                seen_home_subdirs.insert(subdir.as_str()),
-                "duplicate sandbox read_home_subdirs entry '{subdir}'"
-            );
-        }
         let has_net = self.permissions.contains(&PluginPermission::NetHttp);
         if has_net {
             ensure!(
@@ -501,48 +484,6 @@ fn valid_config_subdir(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-}
-
-fn valid_home_subdir(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > 128
-        || value.starts_with('/')
-        || value.ends_with('/')
-        || value.contains('\\')
-        || value.chars().any(char::is_control)
-    {
-        return false;
-    }
-    let segments: Vec<&str> = value.split('/').collect();
-    if segments.is_empty() || segments.len() > 3 {
-        return false;
-    }
-    if segments.iter().any(|seg| {
-        seg.is_empty()
-            || *seg == "."
-            || *seg == ".."
-            || !seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    }) {
-        return false;
-    }
-    let normalized = value.to_ascii_lowercase();
-    let denied_prefixes = [
-        ".ssh",
-        ".gnupg",
-        ".aws",
-        ".kube",
-        ".docker",
-        ".pki",
-        ".password-store",
-        ".netrc",
-        ".git-credentials",
-        ".config/corvid",
-    ];
-    !denied_prefixes
-        .iter()
-        .any(|denied| normalized == *denied || normalized.starts_with(&format!("{denied}/")))
 }
 
 pub(crate) fn valid_relative_subpath(raw: &str) -> bool {
@@ -989,49 +930,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn validates_read_home_subdirs_and_rejects_sensitive_or_traversal_paths() {
+    fn ignores_legacy_read_home_subdirs_field() {
         let dir = tempfile::tempdir().unwrap();
 
-        let valid = sample_agent_deck_json().replace(
+        let legacy = sample_agent_deck_json().replace(
             r#""permissions": ["#,
             r#""sandbox": { "read_home_subdirs": [".claude/sessions", ".codex"] }, "permissions": ["#,
         );
-        let valid_path = dir.path().join("valid-home.json");
-        std::fs::write(&valid_path, valid).unwrap();
-        let parsed = PluginManifest::load_from_file(&valid_path, PluginTrust::User).unwrap();
-        assert_eq!(
-            parsed.sandbox.read_home_subdirs,
-            vec![".claude/sessions", ".codex"]
-        );
-
-        for bad in [
-            "../secret",
-            "/etc",
-            ".ssh",
-            ".ssh/keys",
-            ".gnupg",
-            ".aws",
-            ".config/corvid",
-            "a/b/c/d",
-        ] {
-            let bad_json = sample_agent_deck_json().replace(
-                r#""permissions": ["#,
-                &format!(r#""sandbox": {{ "read_home_subdirs": ["{bad}"] }}, "permissions": ["#),
-            );
-            let bad_path = dir.path().join("bad-home.json");
-            std::fs::write(&bad_path, bad_json).unwrap();
-            assert!(
-                PluginManifest::load_from_file(&bad_path, PluginTrust::User).is_err(),
-                "expected invalid read_home_subdirs '{bad}' to be rejected"
-            );
-        }
-
-        let dup_json = sample_agent_deck_json().replace(
-            r#""permissions": ["#,
-            r#""sandbox": { "read_home_subdirs": [".codex", ".codex"] }, "permissions": ["#,
-        );
-        let dup_path = dir.path().join("dup-home.json");
-        std::fs::write(&dup_path, dup_json).unwrap();
-        assert!(PluginManifest::load_from_file(&dup_path, PluginTrust::User).is_err());
+        let legacy_path = dir.path().join("legacy-home.json");
+        std::fs::write(&legacy_path, legacy).unwrap();
+        let parsed = PluginManifest::load_from_file(&legacy_path, PluginTrust::User).unwrap();
+        assert_eq!(parsed.sandbox, SandboxConfig::default());
     }
 }
