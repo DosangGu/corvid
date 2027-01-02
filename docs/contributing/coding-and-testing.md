@@ -1,10 +1,12 @@
 # Coding and Testing Guidelines
 
-Always-on coding style, testing, and Protobuf guidelines live in
+Always-on coding style, docstring-first documentation, minimal inline comment,
+testing, and Protobuf guidelines live in
 [`AGENTS.md`](../../AGENTS.md#coding-style-and-testing) (and
 [Architecture and Security Invariants](../../AGENTS.md#architecture-and-security-invariants)).
 Follow the [documentation placement policy](../README.md#where-to-place-documentation)
-when deciding between root `docs/` and project-local docs. No coverage threshold is
+when choosing between code docstrings, project-scoped docs, root `docs/`, and inline
+comments. No coverage threshold is
 configured; follow the acceptance matrix below for identity, reconnection, input fencing,
 and malformed frames.
 
