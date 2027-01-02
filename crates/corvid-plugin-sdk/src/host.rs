@@ -10,9 +10,10 @@ use corvid_protocol::wire::{
     CallService, DismissPluginNotification, FocusDesktopTarget, LaunchPluginPane, ListHubHosts,
     ListHubTerminals, PluginCommandContribution, PluginHttpHeader, PluginHttpRequest,
     PluginLaunchTarget as WireLaunchTarget, PluginRetired, PluginStorageDelete, PluginStorageGet,
-    PluginStorageSet, PublishServiceEvent, RegisterPlugin, RegisterPluginCommands, RegisterService,
-    RequestSessionRestore, SendPluginNotification, ServiceResponse, SessionRestoreMode,
-    SubscribeHubEvents, SubscribeService, WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
+    PluginStorageSet, PublishServiceEvent, ReadPluginConfigDirRequest, RegisterPlugin,
+    RegisterPluginCommands, RegisterService, RequestSessionRestore, SendPluginNotification,
+    ServiceResponse, SessionRestoreMode, SubscribeHubEvents, SubscribeService,
+    WorkspaceGitQueryRequest as WireWorkspaceGitQueryRequest,
     WorkspaceListDirRequest as WireWorkspaceListDirRequest,
     WorkspaceReadFileRequest as WireWorkspaceReadFileRequest,
     WorkspaceScmQueryRequest as WireWorkspaceScmQueryRequest,
@@ -28,7 +29,7 @@ use crate::env::PluginEnv;
 use crate::error::SdkError;
 use crate::types::{
     FocusTarget, HostEvent, HostInfo, HttpHeader, HttpRequest, HttpResponse, HubEvent, HubTopic,
-    PaneLaunchRequest, PaneLaunchTarget, PluginCommand, PluginNotification,
+    PaneLaunchRequest, PaneLaunchTarget, PluginCommand, PluginConfigFile, PluginNotification,
     PluginNotificationAction, RestoreSessionMode, RestoreSessionRequest, ServiceCall, ServiceEvent,
     TerminalInfo, WorkspaceDirEntry, WorkspaceGitQueryRequest, WorkspaceGitQueryResponse,
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
@@ -829,6 +830,25 @@ impl HostClient {
             .await
     }
 
+    fn read_plugin_config_dir_body(&self, subdir: &str) -> Body {
+        Body::ReadPluginConfigDirRequest(ReadPluginConfigDirRequest {
+            plugin_id: self.plugin_id.clone(),
+            subdir: subdir.to_owned(),
+        })
+    }
+
+    pub fn read_plugin_config_dir(&self, subdir: &str) -> Result<Vec<PluginConfigFile>, SdkError> {
+        self.call_rpc_sync(self.read_plugin_config_dir_body(subdir), decode_config_dir)
+    }
+
+    pub async fn read_plugin_config_dir_async(
+        &self,
+        subdir: &str,
+    ) -> Result<Vec<PluginConfigFile>, SdkError> {
+        self.call_rpc_async(self.read_plugin_config_dir_body(subdir), decode_config_dir)
+            .await
+    }
+
     fn http_request_body(&self, request: HttpRequest) -> Body {
         Body::PluginHttpRequest(PluginHttpRequest {
             plugin_id: self.plugin_id.clone(),
@@ -1133,67 +1153,11 @@ impl HostClient {
     }
 }
 
-pub(crate) fn unexpected_reply(expected: &str, got: Body) -> SdkError {
-    SdkError::Protocol {
-        code: "UnexpectedReply".into(),
-        message: format!("expected {expected}, got {got:?}"),
-    }
-}
-
-pub(crate) fn decode_unit(body: Body) -> Result<(), SdkError> {
-    match body {
-        Body::Pong(_) => Ok(()),
-        Body::HubActionResult(res) if res.ok => Ok(()),
-        Body::HubActionResult(res) => Err(SdkError::Protocol {
-            code: res.error_code.unwrap_or_else(|| "HubActionFailed".into()),
-            message: res
-                .error_message
-                .unwrap_or_else(|| "hub action failed".into()),
-        }),
-        other => Err(unexpected_reply("Pong or HubActionResult", other)),
-    }
-}
-
-fn decode_services(body: Body) -> Result<Vec<String>, SdkError> {
-    match body {
-        Body::ServiceRegistered(reg) => Ok(reg.registered_service_ids),
-        other => Err(unexpected_reply("ServiceRegistered", other)),
-    }
-}
-
-fn decode_service_bytes(body: Body) -> Result<Vec<u8>, SdkError> {
-    match body {
-        Body::ServiceResponse(resp) if resp.ok => Ok(resp.payload_json),
-        Body::ServiceResponse(resp) => Err(SdkError::Protocol {
-            code: resp.error_code.unwrap_or_else(|| "ServiceError".into()),
-            message: resp
-                .error_message
-                .unwrap_or_else(|| "service call failed".into()),
-        }),
-        other => Err(unexpected_reply("ServiceResponse", other)),
-    }
-}
-
-fn decode_storage_get(body: Body) -> Result<Option<Vec<u8>>, SdkError> {
-    match body {
-        Body::PluginStorageResult(r) => Ok(r.found.then(|| r.value.unwrap_or_default())),
-        other => Err(unexpected_reply("PluginStorageResult", other)),
-    }
-}
-
-fn decode_storage_set(body: Body) -> Result<(), SdkError> {
-    match body {
-        Body::PluginStorageResult(_) => Ok(()),
-        other => Err(unexpected_reply("PluginStorageResult", other)),
-    }
-}
-
-fn decode_storage_delete(body: Body) -> Result<bool, SdkError> {
-    match body {
-        Body::PluginStorageResult(r) => Ok(r.found),
-        other => Err(unexpected_reply("PluginStorageResult", other)),
-    }
-}
+pub(crate) use crate::codec::{
+    decode_config_dir, decode_hub_events, decode_hub_hosts, decode_hub_terminals,
+    decode_service_bytes, decode_services, decode_storage_delete, decode_storage_get,
+    decode_storage_set, decode_unit, unexpected_reply,
+};
 
 fn decode_http(body: Body) -> Result<HttpResponse, SdkError> {
     match body {
@@ -1262,45 +1226,6 @@ fn decode_workspace_scm_query(body: Body) -> Result<WorkspaceScmQueryResponse, S
             exit_code: r.exit_code,
         }),
         other => Err(unexpected_reply("WorkspaceScmQueryResponse", other)),
-    }
-}
-
-pub(crate) fn decode_hub_hosts(body: Body) -> Result<Vec<HostInfo>, SdkError> {
-    match body {
-        Body::HubHostList(list) => list
-            .hosts
-            .iter()
-            .map(corvid_hub::wire::host_from_wire)
-            .collect::<anyhow::Result<Vec<_>>>()
-            .map(|v| v.into_iter().map(Into::into).collect())
-            .map_err(SdkError::from_anyhow),
-        other => Err(unexpected_reply("HubHostList", other)),
-    }
-}
-
-pub(crate) fn decode_hub_terminals(body: Body) -> Result<Vec<TerminalInfo>, SdkError> {
-    match body {
-        Body::HubTerminalList(list) => list
-            .terminals
-            .iter()
-            .map(corvid_hub::wire::terminal_from_wire)
-            .collect::<anyhow::Result<Vec<_>>>()
-            .map(|v| v.into_iter().map(Into::into).collect())
-            .map_err(SdkError::from_anyhow),
-        other => Err(unexpected_reply("HubTerminalList", other)),
-    }
-}
-
-fn decode_hub_events(body: Body) -> Result<Vec<HubEvent>, SdkError> {
-    match body {
-        Body::HubEventBatch(batch) => batch
-            .events
-            .iter()
-            .map(corvid_hub::wire::event_from_wire)
-            .collect::<anyhow::Result<Vec<_>>>()
-            .map(|v| v.into_iter().map(Into::into).collect())
-            .map_err(SdkError::from_anyhow),
-        other => Err(unexpected_reply("HubEventBatch", other)),
     }
 }
 

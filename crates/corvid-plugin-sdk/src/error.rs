@@ -18,6 +18,7 @@ pub enum SdkError {
     MissingEnv(&'static str),
 }
 
+#[cfg(any(feature = "native", feature = "wasm"))]
 impl SdkError {
     pub(crate) fn from_anyhow(err: anyhow::Error) -> Self {
         if let Some(fault) = err.downcast_ref::<corvid_protocol::ProtocolFault>() {

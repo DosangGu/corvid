@@ -1,9 +1,11 @@
+#[cfg(not(target_arch = "wasm32"))]
 mod registry;
 #[cfg(feature = "plugin-runtime")]
 pub mod server;
 mod spec;
 #[cfg(feature = "plugin-runtime")]
 pub mod supervisor;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod surface_shm;
 
 #[cfg(feature = "installer")]
@@ -20,9 +22,10 @@ pub use catalog::{
 };
 #[cfg(feature = "plugin-runtime")]
 pub use corvid_sandbox::{SandboxEnforceMode, SandboxStatus};
+#[cfg(not(target_arch = "wasm32"))]
 pub use discovery::{
     DiscoveredPlugin, ENV_PLUGINS_DIR, default_plugin_dirs, discover_in_dirs,
-    primary_user_plugins_dir, resolve_entrypoint,
+    primary_user_plugins_dir, resolve_entrypoint, resolve_wasm_entrypoint,
 };
 pub use env::{
     ENV_EXTENSION_RUNTIME_DIR, ENV_PLUGIN_AUTH_TOKEN, ENV_PLUGIN_DATA_DIR, ENV_PLUGIN_ID,
@@ -42,14 +45,15 @@ pub use installer::{
 pub use manifest::{
     CommandContribution, CompanionPaneTarget, MAX_MANIFEST_BYTES, MAX_PANES_PER_PLUGIN_MANIFEST,
     MAX_PLUGINS, PaneContribution, PluginContributions, PluginEntrypoint, PluginKind,
-    PluginManifest, PluginScope, PluginTrust, SCHEMA_VERSION, SandboxConfig, SandboxProfile,
-    SettingsContribution,
+    PluginManifest, PluginRuntime, PluginScope, PluginTrust, SCHEMA_VERSION, SandboxConfig,
+    SandboxProfile, SettingsContribution,
 };
 pub use permissions::{CapabilityBoundary, PermissionTargetScope, PluginPermission};
 #[cfg(feature = "plugin-runtime")]
 pub use registry::host;
 #[cfg(feature = "installer")]
 pub use registry::{catalog, installer};
+#[cfg(not(target_arch = "wasm32"))]
 pub use registry::{discovery, state};
 #[cfg(feature = "plugin-runtime")]
 pub use server::{
@@ -62,6 +66,7 @@ pub use server::{
 #[cfg(feature = "plugin-runtime")]
 pub use server::{http_proxy, storage};
 pub use spec::{FILE_VIEWER_VIEW_KIND, FileViewerState, env, manifest, permissions};
+#[cfg(not(target_arch = "wasm32"))]
 pub use state::{PluginGrantScope, PluginInstallSource, PluginStoreState, STATE_SCHEMA_VERSION};
 #[cfg(feature = "plugin-runtime")]
 pub use supervisor::{
@@ -70,4 +75,5 @@ pub use supervisor::{
     ReconcileMode, StoreFingerprint, executable_fingerprint, reconcile_registry_update,
     retire_and_shutdown, run_reconcile_loop, run_watch_reconcile_loop, store_fingerprint,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use surface_shm::{HostSurfaceShm, PluginSurfaceShm, SURFACE_BYTES_PER_PIXEL, SurfaceLayout};

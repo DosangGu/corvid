@@ -26,7 +26,7 @@ corvid-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 crossterm.workspace = true

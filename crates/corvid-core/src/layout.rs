@@ -411,6 +411,7 @@ impl Layout {
         matches!(self.pane_content(location), Some(PaneContent::Plugin(_)))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn empty_terminal() -> Self {
         Self {
             workspaces: vec![Workspace {

@@ -1,10 +1,14 @@
+#![cfg_attr(not(feature = "compio"), allow(dead_code))]
+
 use std::io;
 
 use prost::Message;
 use thiserror::Error;
 
 use crate::wire::{Envelope, RenderHeader};
-use session::{COMMAND_TIMEOUT, valid_id};
+#[cfg(feature = "compio")]
+use session::COMMAND_TIMEOUT;
+use session::valid_id;
 
 pub const FRAME_PREAMBLE: [u8; 4] = *b"CRV1";
 pub const CONTROL_LIMIT: usize = 256 * 1024;
@@ -15,6 +19,7 @@ const RENDER: u8 = 2;
 const END_OF_STREAM: u8 = 3;
 const RENDER_HEADER_LIMIT: usize = 16 * 1024;
 
+#[cfg(feature = "compio")]
 pub(crate) mod compio;
 mod preflight;
 pub(crate) mod session;

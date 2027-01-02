@@ -297,6 +297,7 @@ pub fn list_installed_plugins(
         .map(|plugin| {
             let enabled = plugin.manifest.trust == PluginTrust::Bundled
                 || state.is_enabled(&plugin.manifest.id);
+            let executable_present = plugin.has_runnable_entrypoint();
             PluginInventoryRecord {
                 id: plugin.manifest.id,
                 name: plugin.manifest.name,
@@ -309,7 +310,7 @@ pub fn list_installed_plugins(
                 provides: plugin.manifest.provides,
                 requires: plugin.manifest.requires,
                 enabled,
-                executable_present: plugin.executable.is_some(),
+                executable_present,
                 description: plugin
                     .manifest
                     .contributions

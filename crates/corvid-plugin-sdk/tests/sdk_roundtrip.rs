@@ -1500,3 +1500,99 @@ fn hub_client_calls_and_subscribes_to_extension_service_via_bridge() {
     drop(ext_stop_tx);
     let _ = ext_thread.join();
 }
+
+#[test]
+fn read_plugin_config_dir_enforces_manifest_subdirs_and_reads_files() {
+    struct EnvRestore {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.prev {
+                // SAFETY: test restores the saved process env variable before returning.
+                Some(val) => unsafe { std::env::set_var(self.key, val) },
+                // SAFETY: test clears the env variable that was unset before the test.
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ext_dir = dir.path().join("ext");
+    let plugins_dir = dir.path().join("plugins");
+    let cfg_root = dir.path().join("cfg");
+    let subdir_path = cfg_root.join("corvid").join("wasm-cfg-test");
+    std::fs::create_dir_all(plugins_dir.join("reader")).unwrap();
+    std::fs::create_dir_all(&subdir_path).unwrap();
+    std::fs::write(subdir_path.join("b.json"), b"{\"b\":2}").unwrap();
+    std::fs::write(subdir_path.join("a.json"), b"{\"a\":1}").unwrap();
+
+    #[cfg(windows)]
+    let env_key = "APPDATA";
+    #[cfg(not(windows))]
+    let env_key = "XDG_CONFIG_HOME";
+    let _restore = EnvRestore {
+        key: env_key,
+        prev: std::env::var_os(env_key),
+    };
+    // SAFETY: no other test in this integration test binary reads this env var.
+    unsafe { std::env::set_var(env_key, &cfg_root) };
+
+    std::fs::write(
+        plugins_dir.join("reader/plugin.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "corvid.config-reader",
+            "name": "Config Reader",
+            "version": "0.1.0",
+            "publisher": "corvid",
+            "kind": ["background-service"],
+            "min_corvid_version": "0.26.0",
+            "entrypoint": { "unix": "bin" },
+            "sandbox": { "read_config_subdirs": ["wasm-cfg-test"] },
+            "permissions": []
+        }"#,
+    )
+    .unwrap();
+
+    let registry = ExtensionRegistry::from_discovered(discover_in_dirs(&[], &[plugins_dir]));
+    let (ext_server, _ext_handle, _ext_events) =
+        ExtensionServer::new(&ext_dir, registry, Uuid::new_v4(), Uuid::new_v4()).unwrap();
+    let (ext_stop_tx, ext_stop_rx) = async_channel::bounded::<()>(1);
+    let (ext_ready_tx, ext_ready_rx) = async_channel::bounded::<()>(1);
+    let ext_thread = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(ext_server.run(ext_stop_rx, Some(ext_ready_tx)))
+    });
+    ext_ready_rx.recv_blocking().unwrap();
+
+    let (client, _events) =
+        HostClient::connect(&ext_dir, "corvid.config-reader", "0.1.0", &[]).unwrap();
+
+    let files = client.read_plugin_config_dir("wasm-cfg-test").unwrap();
+    let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, vec!["a.json", "b.json"]);
+    assert_eq!(files[0].content, br#"{"a":1}"#);
+    assert_eq!(files[1].content, br#"{"b":2}"#);
+
+    assert!(matches!(
+        client.read_plugin_config_dir("other-dir"),
+        Err(SdkError::PermissionDenied(_))
+    ));
+    for invalid in ["../etc", "plugins", "UPPER"] {
+        assert!(
+            matches!(
+                client.read_plugin_config_dir(invalid),
+                Err(SdkError::InvalidArgument(_))
+            ),
+            "expected InvalidArgument for '{invalid}'"
+        );
+    }
+
+    drop(client);
+    drop(ext_stop_tx);
+    let _ = ext_thread.join();
+}

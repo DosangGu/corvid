@@ -45,6 +45,9 @@ pub const MAX_PLUGIN_PANE_STATUS_SUMMARY_BYTES: usize = 256;
 pub const MAX_PLUGIN_PANE_IME_TEXT_BYTES: usize = 4096;
 pub const MAX_PLUGIN_PANE_CLIPBOARD_BYTES: usize = 64 * 1024;
 pub const MAX_PLUGIN_PANE_SHM_NAME_BYTES: usize = 128;
+pub const MAX_PLUGIN_CONFIG_FILES: usize = 32;
+pub const MAX_PLUGIN_CONFIG_FILE_BYTES: usize = 16 * 1024;
+pub const MAX_PLUGIN_CONFIG_TOTAL_BYTES: usize = 192 * 1024;
 
 pub fn sanitize_fault_message(msg: &str) -> String {
     let mut out = String::with_capacity(msg.len().min(512));
@@ -126,6 +129,15 @@ pub fn valid_storage_key(key: &str) -> bool {
         && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+pub fn valid_config_subdir(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value != "plugins"
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 pub fn valid_http_domain(domain: &str) -> bool {

@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use corvid_extension_host::{
-    CapabilityBoundary, PermissionTargetScope, PluginManifest, PluginPermission, PluginTrust,
+    CapabilityBoundary, PermissionTargetScope, PluginManifest, PluginPermission, PluginRuntime,
+    PluginTrust,
 };
 pub use corvid_hub::dto::{
     ExecutionContextEntrySummary, HostConnection, HostInfo, HubEvent, HubTopic, ProgramPhase,
@@ -207,6 +208,12 @@ pub struct WorkspaceScmQueryResponse {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginConfigFile {
+    pub name: String,
+    pub content: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PluginNotificationAction {
     FocusTerminal(FocusTarget),
@@ -237,6 +244,7 @@ pub enum HostEvent {
         host_id: Option<Uuid>,
     },
     HubEvents(Vec<HubEvent>),
+    #[cfg(feature = "native")]
     Pane(crate::pane::PaneHostEvent),
 }
 

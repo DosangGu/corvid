@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::manifest::{MAX_PLUGINS, PluginEntrypoint, PluginManifest, PluginTrust};
+use crate::manifest::{MAX_PLUGINS, PluginEntrypoint, PluginManifest, PluginRuntime, PluginTrust};
 
 pub const ENV_PLUGINS_DIR: &str = "CORVID_PLUGINS_DIR";
 
@@ -12,6 +12,19 @@ pub struct DiscoveredPlugin {
     pub manifest: PluginManifest,
     pub root_dir: PathBuf,
     pub executable: Option<PathBuf>,
+    pub wasm_module: Option<PathBuf>,
+}
+
+impl DiscoveredPlugin {
+    /// Returns whether this plugin has a runnable native executable or WASM module.
+    pub fn has_runnable_entrypoint(&self) -> bool {
+        self.executable.is_some() || self.wasm_module.is_some()
+    }
+
+    /// Returns the path of the runnable artifact (native binary or `.wasm` module).
+    pub fn artifact_path(&self) -> Option<&Path> {
+        self.executable.as_deref().or(self.wasm_module.as_deref())
+    }
 }
 
 pub fn primary_user_plugins_dir() -> Result<PathBuf> {
@@ -106,11 +119,18 @@ fn scan_root(
         if !seen_ids.insert(manifest.id.clone()) {
             continue;
         }
-        let executable = resolve_entrypoint(&plugin_dir, &manifest.entrypoint);
+        let (executable, wasm_module) = match manifest.runtime {
+            PluginRuntime::Native => (resolve_entrypoint(&plugin_dir, &manifest.entrypoint), None),
+            PluginRuntime::Wasm => (
+                None,
+                resolve_wasm_entrypoint(&plugin_dir, &manifest.entrypoint),
+            ),
+        };
         out.push(DiscoveredPlugin {
             manifest,
             root_dir: plugin_dir,
             executable,
+            wasm_module,
         });
     }
 }
@@ -133,6 +153,15 @@ fn is_confined_dir(root_dir: &Path, candidate: &Path) -> bool {
         return false;
     };
     canonical_candidate.starts_with(&canonical_root) && canonical_candidate.is_dir()
+}
+
+pub fn resolve_wasm_entrypoint(root_dir: &Path, entrypoint: &PluginEntrypoint) -> Option<PathBuf> {
+    let rel = entrypoint.wasm.as_deref()?;
+    if !crate::manifest::valid_relative_subpath(rel) || !rel.ends_with(".wasm") {
+        return None;
+    }
+    let candidate = root_dir.join(rel);
+    is_confined_file(root_dir, &candidate).then_some(candidate)
 }
 
 pub fn resolve_entrypoint(root_dir: &Path, entrypoint: &PluginEntrypoint) -> Option<PathBuf> {
@@ -290,6 +319,7 @@ mod tests {
             unix: Some("escaped-bin".into()),
             windows: Some("escaped-bin".into()),
             macos_app: None,
+            wasm: None,
             args: Vec::new(),
         };
         assert_eq!(resolve_entrypoint(root.path(), &escaped), None);
@@ -298,6 +328,7 @@ mod tests {
             unix: Some("../outside-bin".into()),
             windows: Some("../outside-bin".into()),
             macos_app: None,
+            wasm: None,
             args: Vec::new(),
         };
         assert_eq!(resolve_entrypoint(root.path(), &traversal), None);
@@ -306,9 +337,48 @@ mod tests {
             unix: Some(target.to_string_lossy().into_owned()),
             windows: Some(target.to_string_lossy().into_owned()),
             macos_app: None,
+            wasm: None,
             args: Vec::new(),
         };
         assert_eq!(resolve_entrypoint(root.path(), &absolute), None);
+    }
+
+    #[test]
+    fn resolve_wasm_entrypoint_validates_extension_and_confinement() {
+        let root = tempfile::tempdir().unwrap();
+        let module = root.path().join("plugin.wasm");
+        std::fs::write(&module, b"\0asm\x01\0\0\0").unwrap();
+
+        let valid = PluginEntrypoint {
+            wasm: Some("plugin.wasm".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_wasm_entrypoint(root.path(), &valid), Some(module));
+
+        let bad_ext = PluginEntrypoint {
+            wasm: Some("plugin.exe".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_wasm_entrypoint(root.path(), &bad_ext), None);
+
+        let traversal = PluginEntrypoint {
+            wasm: Some("../plugin.wasm".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_wasm_entrypoint(root.path(), &traversal), None);
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let target = outside.path().join("outside.wasm");
+            std::fs::write(&target, b"\0asm\x01\0\0\0").unwrap();
+            std::os::unix::fs::symlink(&target, root.path().join("escaped.wasm")).unwrap();
+            let escaped = PluginEntrypoint {
+                wasm: Some("escaped.wasm".into()),
+                ..Default::default()
+            };
+            assert_eq!(resolve_wasm_entrypoint(root.path(), &escaped), None);
+        }
     }
 
     #[test]

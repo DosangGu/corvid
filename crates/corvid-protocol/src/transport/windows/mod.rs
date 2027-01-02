@@ -20,6 +20,7 @@ pub enum DaemonPipe {
     TerminalHost,
     Hub,
     Extension,
+    WasmHost,
 }
 
 impl DaemonPipe {
@@ -31,6 +32,7 @@ impl DaemonPipe {
             Self::TerminalHost => "corvid-terminal-host-v1",
             Self::Hub => "corvid-hub-v1",
             Self::Extension => "corvid-extension-host-v1",
+            Self::WasmHost => "corvid-wasm-host-v1",
         }
     }
 
@@ -42,6 +44,7 @@ impl DaemonPipe {
             Self::TerminalHost => "terminal-host.pipe.lock",
             Self::Hub => "hub.pipe.lock",
             Self::Extension => "extension.pipe.lock",
+            Self::WasmHost => "wasm-host.pipe.lock",
         }
     }
 
@@ -53,6 +56,7 @@ impl DaemonPipe {
             Self::TerminalHost => "terminal-host.pipe",
             Self::Hub => "hub.pipe",
             Self::Extension => "extension.pipe",
+            Self::WasmHost => "wasm-host.pipe",
         }
     }
 

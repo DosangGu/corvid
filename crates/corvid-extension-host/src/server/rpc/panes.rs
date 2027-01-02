@@ -663,6 +663,7 @@ mod tests {
             manifest,
             root_dir: dir.to_path_buf(),
             executable: None,
+            wasm_module: None,
         }
     }
 

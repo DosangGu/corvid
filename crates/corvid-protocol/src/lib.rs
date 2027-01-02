@@ -2,11 +2,16 @@ mod framing;
 mod schema;
 pub mod snapshot;
 mod terminal;
+#[cfg(all(
+    feature = "compio",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 mod transport;
 
 #[cfg(feature = "ansi-screen")]
 pub use terminal::ansi_screen;
 
+#[cfg(feature = "compio")]
 pub use framing::compio::{CompioFrameReader, CompioFrameWriter};
 
 pub use framing::session::{
@@ -21,21 +26,31 @@ pub use framing::{
     decode_envelope,
 };
 pub use schema::extension;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use schema::upgrade;
 pub use terminal::{dnd, execution_context, history, reported_directory, user_vars};
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "compio", target_os = "linux"))]
 pub use transport::linux;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(all(
+    feature = "compio",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub use transport::local;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "compio", target_os = "macos"))]
 pub use transport::macos;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(all(
+    feature = "compio",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub use transport::paths;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(all(
+    feature = "compio",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub use transport::subprocess;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "compio", any(target_os = "linux", target_os = "macos")))]
 pub use transport::unix;
-#[cfg(windows)]
+#[cfg(all(feature = "compio", windows))]
 pub use transport::windows;
 
 #[allow(clippy::large_enum_variant)]
@@ -89,6 +104,7 @@ pub const HUB_SERVICES_CAPABILITY: &str = "hub.services.v1";
 pub const EXTENSION_HOST_CAPABILITY: &str = "extension_host.v1";
 pub const EXTENSION_SERVICE_BUS_CAPABILITY: &str = "extension_service_bus.v1";
 pub const EXTENSION_PLUGIN_PANES_CAPABILITY: &str = "extension_plugin_panes.v1";
+pub const EXTENSION_CONFIG_READ_CAPABILITY: &str = "extension_config_read.v1";
 pub const DESKTOP_FOCUS_TARGET_CAPABILITY: &str = "desktop_focus_target.v1";
 pub const WORKSPACE_MEDIATION_CAPABILITY: &str = "corvid.workspace_mediation.v1";
 pub const REMOTE_SERVICE_BUS_CAPABILITY: &str = "corvid.remote_service_bus.v1";
@@ -98,13 +114,14 @@ pub const CONTROL_PLUGIN_PANES_CAPABILITY: &str = "control_plugin_panes.v1";
 pub const PLUGIN_RESUME_CAPABILITY: &str = "plugin_resume.v1";
 pub use extension::{
     MAX_DYNAMIC_COMMANDS_PER_PLUGIN, MAX_GIT_OUTPUT_BYTES, MAX_HTTP_DOMAINS_PER_PLUGIN,
-    MAX_LAUNCHER_ARGV_BYTES, MAX_LAUNCHER_ARGV_ITEMS, MAX_PLUGIN_PANE_CLIPBOARD_BYTES,
+    MAX_LAUNCHER_ARGV_BYTES, MAX_LAUNCHER_ARGV_ITEMS, MAX_PLUGIN_CONFIG_FILE_BYTES,
+    MAX_PLUGIN_CONFIG_FILES, MAX_PLUGIN_CONFIG_TOTAL_BYTES, MAX_PLUGIN_PANE_CLIPBOARD_BYTES,
     MAX_PLUGIN_PANE_DIRTY_RECTS, MAX_PLUGIN_PANE_IME_TEXT_BYTES, MAX_PLUGIN_PANE_SHM_NAME_BYTES,
     MAX_PLUGIN_PANE_STATE_BYTES, MAX_PLUGIN_PANE_STATUS_SUMMARY_BYTES, MAX_PLUGIN_PANE_SURFACE_DIM,
     MAX_PLUGIN_PANE_TITLE_BYTES, MAX_REMOTE_SERVICE_SUBSCRIPTIONS, MAX_SCM_OUTPUT_BYTES,
     MAX_SERVICE_PAYLOAD_BYTES, MAX_SERVICE_TOPICS_PER_SUB, MAX_SERVICES_PER_PLUGIN,
     MAX_WORKSPACE_DIR_ENTRIES, MAX_WORKSPACE_READ_BYTES, is_shell_wrapper, sanitize_fault_message,
-    valid_command_id, valid_command_title, valid_http_domain, valid_item_id,
+    valid_command_id, valid_command_title, valid_config_subdir, valid_http_domain, valid_item_id,
     valid_launch_plugin_pane, valid_launcher_argv, valid_pane_pixel_rect, valid_pane_shm_name,
     valid_pane_status_summary, valid_plugin_id, valid_plugin_pane_create, valid_plugin_pane_state,
     valid_plugin_pane_state_json, valid_plugin_pane_title, valid_register_plugin_commands,
