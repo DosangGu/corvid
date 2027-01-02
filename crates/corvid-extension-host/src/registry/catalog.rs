@@ -12,6 +12,12 @@ use crate::state::PluginInstallSource;
 pub const DEFAULT_REGISTRY_URL: &str = "https://dosanggu.github.io/corvid/registry.json";
 pub const ENV_REGISTRY_URL: &str = "CORVID_PLUGIN_REGISTRY_URL";
 pub const FIRST_PARTY_GITHUB_OWNER: &str = "DosangGu";
+pub const DEFAULT_STREAM_DECK_REPO: &str = "DosangGu/corvid";
+pub const STREAM_DECK_TAG_PREFIX: &str = "stream-deck-v";
+pub const STREAM_DECK_ASSET_PREFIX: &str = "app.corvid.streamdeck-";
+pub const STREAM_DECK_ASSET_SUFFIX: &str = ".streamDeckPlugin";
+pub const STREAM_DECK_MANIFEST_ENTRY: &str = "app.corvid.streamdeck.sdPlugin/manifest.json";
+pub const STREAM_DECK_BUNDLE_UUID: &str = "app.corvid.streamdeck";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -198,7 +204,18 @@ pub struct CatalogPluginEntry {
 pub struct GitHubRelease {
     pub tag_name: String,
     #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
     pub assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedStreamDeckBundle {
+    pub tag_name: String,
+    pub version: String,
+    pub asset_name: String,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -618,6 +635,120 @@ pub fn select_release_asset(
     Ok((asset, checksums))
 }
 
+pub fn select_latest_stream_deck_release(
+    releases: &[GitHubRelease],
+) -> Result<(&GitHubRelease, semver::Version, ReleaseAsset, ReleaseAsset)> {
+    let mut best_stable: Option<(&GitHubRelease, semver::Version, ReleaseAsset, ReleaseAsset)> =
+        None;
+    let mut best_pre: Option<(&GitHubRelease, semver::Version, ReleaseAsset, ReleaseAsset)> = None;
+
+    for release in releases {
+        if release.draft {
+            continue;
+        }
+        let Some(raw_version) = release.tag_name.strip_prefix(STREAM_DECK_TAG_PREFIX) else {
+            continue;
+        };
+        let Ok(version) = semver::Version::parse(raw_version) else {
+            continue;
+        };
+        let Some(asset) = release.assets.iter().find(|asset| {
+            asset.name.starts_with(STREAM_DECK_ASSET_PREFIX)
+                && asset.name.ends_with(STREAM_DECK_ASSET_SUFFIX)
+        }) else {
+            continue;
+        };
+        let per_asset_sha = format!("{}.sha256", asset.name);
+        let Some(checksums) = release
+            .assets
+            .iter()
+            .find(|candidate| candidate.name == "SHA256SUMS")
+            .or_else(|| {
+                release
+                    .assets
+                    .iter()
+                    .find(|candidate| candidate.name == per_asset_sha)
+            })
+        else {
+            continue;
+        };
+
+        let slot = if version.pre.is_empty() {
+            &mut best_stable
+        } else {
+            &mut best_pre
+        };
+        let replace = slot
+            .as_ref()
+            .is_none_or(|(_, best_ver, _, _)| version > *best_ver);
+        if replace {
+            *slot = Some((release, version, asset.clone(), checksums.clone()));
+        }
+    }
+
+    best_stable
+        .or(best_pre)
+        .context("No published Stream Deck plugin release (stream-deck-v*) found.")
+}
+
+pub fn verify_stream_deck_archive(bytes: &[u8], expected_sha256: &str) -> Result<()> {
+    let normalized = expected_sha256.to_ascii_lowercase();
+    crate::installer::validate_sha256_hex(&normalized)?;
+    ensure!(
+        sha256_hex(bytes) == normalized,
+        "downloaded Stream Deck plugin failed SHA-256 verification"
+    );
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .context("downloaded Stream Deck plugin is not a valid ZIP archive")?;
+    let manifest_file = archive
+        .by_name(STREAM_DECK_MANIFEST_ENTRY)
+        .with_context(|| format!("archive is missing {STREAM_DECK_MANIFEST_ENTRY}"))?;
+    let manifest: serde_json::Value = serde_json::from_reader(manifest_file)
+        .with_context(|| format!("invalid JSON in {STREAM_DECK_MANIFEST_ENTRY}"))?;
+    ensure!(
+        manifest.get("UUID").and_then(serde_json::Value::as_str) == Some(STREAM_DECK_BUNDLE_UUID),
+        "Stream Deck manifest UUID does not match {STREAM_DECK_BUNDLE_UUID}"
+    );
+    Ok(())
+}
+
+pub fn download_and_verify_stream_deck_release(repo: &str) -> Result<PreparedStreamDeckBundle> {
+    let parsed = parse_github_repo(repo)?;
+    let url = format!(
+        "https://api.github.com/repos/{}/{}/releases?per_page=30",
+        parsed.owner, parsed.repo
+    );
+    let bytes = download_https_bytes(&url, MAX_RELEASE_JSON_BYTES)?;
+    let releases: Vec<GitHubRelease> = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid GitHub releases JSON from {url}"))?;
+    let (release, version, asset, checksums_asset) = select_latest_stream_deck_release(&releases)?;
+    ensure!(
+        asset.size > 0 && asset.size <= MAX_PLUGIN_DOWNLOAD_BYTES,
+        "Stream Deck asset '{}' size {} exceeds limit",
+        asset.name,
+        asset.size
+    );
+
+    let checksums_bytes =
+        download_https_bytes(&checksums_asset.browser_download_url, MAX_SHA256SUMS_BYTES)?;
+    let checksums_text =
+        std::str::from_utf8(&checksums_bytes).context("SHA256SUMS must be valid UTF-8")?;
+    let expected_sha256 = parse_sha256sums(checksums_text, &asset.name)?;
+
+    let archive_bytes =
+        download_https_bytes(&asset.browser_download_url, MAX_PLUGIN_DOWNLOAD_BYTES)?;
+    verify_stream_deck_archive(&archive_bytes, &expected_sha256)?;
+
+    Ok(PreparedStreamDeckBundle {
+        tag_name: release.tag_name.clone(),
+        version: version.to_string(),
+        asset_name: asset.name,
+        sha256: expected_sha256,
+        bytes: archive_bytes,
+    })
+}
+
 pub fn download_and_verify_release(
     repo: &str,
     tag: Option<&str>,
@@ -887,6 +1018,7 @@ mod tests {
 
         let release = GitHubRelease {
             tag_name: "v0.1.0".into(),
+            draft: false,
             assets: vec![
                 ReleaseAsset {
                     name: "SHA256SUMS".into(),
@@ -1022,5 +1154,87 @@ mod tests {
         let plan2 = resolve_catalog_dependencies(&index, "corvid.agent-deck", &already_installed);
         let ids2: Vec<&str> = plan2.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids2, vec!["corvid.agent-deck"]);
+    }
+
+    #[test]
+    fn selects_latest_stream_deck_release_and_verifies_archive() {
+        use std::io::Write as _;
+
+        let release = |tag: &str, draft: bool, asset_name: &str, sha_name: &str| GitHubRelease {
+            tag_name: tag.to_owned(),
+            draft,
+            assets: vec![
+                ReleaseAsset {
+                    name: asset_name.to_owned(),
+                    browser_download_url: format!("https://example.com/{asset_name}"),
+                    size: 123,
+                },
+                ReleaseAsset {
+                    name: sha_name.to_owned(),
+                    browser_download_url: format!("https://example.com/{sha_name}"),
+                    size: 64,
+                },
+            ],
+        };
+        let releases = vec![
+            release("v0.26.0", false, "corvid.tar.gz", "corvid.tar.gz.sha256"),
+            release(
+                "stream-deck-v0.3.0",
+                true,
+                "app.corvid.streamdeck-0.3.0.streamDeckPlugin",
+                "SHA256SUMS",
+            ),
+            release(
+                "stream-deck-v0.2.0-rc.1",
+                false,
+                "app.corvid.streamdeck-0.2.0-rc.1.streamDeckPlugin",
+                "SHA256SUMS",
+            ),
+            release(
+                "stream-deck-v0.1.0",
+                false,
+                "app.corvid.streamdeck-0.1.0.streamDeckPlugin",
+                "app.corvid.streamdeck-0.1.0.streamDeckPlugin.sha256",
+            ),
+        ];
+
+        let (selected, version, asset, checksum) =
+            select_latest_stream_deck_release(&releases).unwrap();
+        assert_eq!(selected.tag_name, "stream-deck-v0.1.0");
+        assert_eq!(version, semver::Version::new(0, 1, 0));
+        assert_eq!(asset.name, "app.corvid.streamdeck-0.1.0.streamDeckPlugin");
+        assert_eq!(
+            checksum.name,
+            "app.corvid.streamdeck-0.1.0.streamDeckPlugin.sha256"
+        );
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default();
+            writer
+                .start_file(STREAM_DECK_MANIFEST_ENTRY, options)
+                .unwrap();
+            writer
+                .write_all(br#"{"UUID":"app.corvid.streamdeck","Version":"0.1.0.0"}"#)
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let valid_bytes = buf.into_inner();
+        let valid_sha = sha256_hex(&valid_bytes);
+        verify_stream_deck_archive(&valid_bytes, &valid_sha).unwrap();
+        assert!(verify_stream_deck_archive(&valid_bytes, &"0".repeat(64)).is_err());
+
+        let mut missing_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut missing_buf);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("other/file.txt", options).unwrap();
+            writer.write_all(b"nope").unwrap();
+            writer.finish().unwrap();
+        }
+        let missing_bytes = missing_buf.into_inner();
+        let missing_sha = sha256_hex(&missing_bytes);
+        assert!(verify_stream_deck_archive(&missing_bytes, &missing_sha).is_err());
     }
 }

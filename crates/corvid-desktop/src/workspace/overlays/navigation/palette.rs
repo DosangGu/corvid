@@ -41,6 +41,7 @@ impl WorkspaceView {
             Quit,
             Settings,
             Plugins,
+            InstallStreamDeckPlugin,
             McpSetup {
                 agent: "claude",
                 title: "Connect Claude Code",
@@ -256,6 +257,7 @@ impl WorkspaceView {
                 cx,
             ),
             Plugins => self.open_plugins(window, cx),
+            InstallStreamDeckPlugin => self.run_install_stream_deck_plugin(window, cx),
             McpSetup {
                 agent,
                 title,

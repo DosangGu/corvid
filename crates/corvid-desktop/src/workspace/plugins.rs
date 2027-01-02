@@ -449,6 +449,68 @@ impl WorkspaceView {
         .detach();
     }
 
+    pub(in crate::workspace) fn run_install_stream_deck_plugin(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlay(window, cx);
+        let downloads_dir = self.windows.state_dir().join("downloads");
+        let plugins = self.windows.plugin_snapshot();
+        let ai_agents_installed = plugins
+            .registry
+            .plugins()
+            .iter()
+            .any(|plugin| plugin.manifest.id == "corvid.ai-agents");
+        self.show_toast(
+            "Downloading Stream Deck plugin…".to_owned(),
+            ToastKind::Info,
+            ToastSource::LocalError,
+            cx,
+        );
+        let view = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let outcome: Result<String, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let bundle = corvid_extension_host::download_and_verify_stream_deck_release(
+                        corvid_extension_host::DEFAULT_STREAM_DECK_REPO,
+                    )
+                    .map_err(|err| format!("{err:#}"))?;
+                    let path = write_stream_deck_bundle(&downloads_dir, &bundle.asset_name, &bundle.bytes)
+                        .map_err(|err| format!("{err:#}"))?;
+                    open_file_with_os(&path).map_err(|err| {
+                        format!(
+                            "Downloaded to {}, but failed to launch Stream Deck installer: {err}. Open the file manually after installing Elgato Stream Deck or OpenDeck.",
+                            path.display()
+                        )
+                    })?;
+                    let message = if ai_agents_installed {
+                        format!("Opened Stream Deck plugin v{} installer.", bundle.version)
+                    } else {
+                        format!(
+                            "Opened Stream Deck plugin v{} installer. Enable the AI Agents plugin in Corvid Plugins to connect.",
+                            bundle.version
+                        )
+                    };
+                    Ok(message)
+                })
+                .await;
+            let _ = view.update(cx, |this, cx| match outcome {
+                Ok(msg) => {
+                    this.show_toast(msg, ToastKind::Info, ToastSource::LocalError, cx);
+                }
+                Err(err) => {
+                    this.set_error(
+                        crate::error_format::sanitize_desktop_message(&err),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn open_file_in_viewer(
         &mut self,
         req: crate::terminal::view::FileLinkOpenRequest,
@@ -548,6 +610,86 @@ fn resolve_local_corvid_executable(current_exe: Option<&std::path::Path>) -> std
         }
     }
     std::path::PathBuf::from("corvid")
+}
+
+fn write_stream_deck_bundle(
+    dir: &std::path::Path,
+    asset_name: &str,
+    bytes: &[u8],
+) -> anyhow::Result<std::path::PathBuf> {
+    let valid_name = !asset_name.is_empty()
+        && !asset_name.contains('/')
+        && !asset_name.contains('\\')
+        && !asset_name.contains("..")
+        && asset_name.ends_with(corvid_extension_host::STREAM_DECK_ASSET_SUFFIX);
+    anyhow::ensure!(
+        valid_name,
+        "invalid Stream Deck bundle filename: {asset_name}"
+    );
+    std::fs::create_dir_all(dir)?;
+    let destination = dir.join(asset_name);
+    let tmp_path = dir.join(format!(".{asset_name}.tmp"));
+    std::fs::write(&tmp_path, bytes)?;
+    std::fs::rename(&tmp_path, &destination)?;
+    Ok(destination)
+}
+
+fn open_file_with_os(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let file: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result as isize) > 32 {
+            Ok(())
+        } else {
+            Err(format!("ShellExecuteW returned code {}", result as isize))
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg(path)
+            .status()
+            .map_err(|err| err.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("open exited with {status}"))
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::process::Command::new("xdg-open")
+            .arg(path)
+            .status()
+            .map_err(|err| err.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("xdg-open exited with {status}"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -707,5 +849,45 @@ mod tests {
         );
         std::fs::write(&cli, []).unwrap();
         assert_eq!(resolve_local_corvid_executable(Some(&desktop)), cli);
+    }
+
+    #[test]
+    fn write_stream_deck_bundle_rejects_traversal_and_writes_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(write_stream_deck_bundle(dir.path(), "../evil.streamDeckPlugin", b"x").is_err());
+        assert!(write_stream_deck_bundle(dir.path(), "sub/file.streamDeckPlugin", b"x").is_err());
+        assert!(write_stream_deck_bundle(dir.path(), "file.exe", b"x").is_err());
+
+        let path = write_stream_deck_bundle(
+            dir.path(),
+            "app.corvid.streamdeck-0.1.0.streamDeckPlugin",
+            b"bundle-bytes",
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"bundle-bytes");
+    }
+
+    #[test]
+    fn palette_ranks_install_stream_deck_plugin_command() {
+        use super::super::overlays::navigation::Command;
+        use corvid_core::navigation::rank_commands;
+
+        let cmd = Command::InstallStreamDeckPlugin;
+        assert_eq!(cmd.category(), "App");
+        assert_eq!(cmd.label(), "Install Stream Deck plugin");
+        assert_eq!(cmd.palette_id(), "core:install-stream-deck-plugin");
+
+        let ranked = rank_commands(
+            vec![Command::Plugins, cmd],
+            "stream deck",
+            &[],
+            |item| std::borrow::Cow::Owned(item.palette_id()),
+            Command::category,
+            Command::label,
+        );
+        assert_eq!(
+            ranked.first().map(|r| r.item.palette_id()),
+            Some("core:install-stream-deck-plugin".to_owned())
+        );
     }
 }
