@@ -226,6 +226,8 @@ jobs:
                   "crates/corvid-extension-host/",
                   "crates/corvid-plugin-sdk/",
                   "crates/corvid-sandbox/",
+                  "crates/corvid-wasm-abi/",
+                  "crates/corvid-wasm-host/",
               ))
               for path in files
           )
@@ -295,16 +297,19 @@ jobs:
         if: needs.changes.outputs.daemon == 'true'
         run: |
           cargo clippy --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-ghostty-vt-sys -p corvid-ghostty-vt -p corvid-vt -p corvid-daemon -p corvid-update --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-ghostty-vt-sys -p corvid-ghostty-vt -p corvid-vt -p corvid-daemon -p corvid-update --no-deps
           cargo test --locked -p corvid-async -p corvid-core -p corvid-protocol -p corvid-ghostty-vt-sys -p corvid-ghostty-vt -p corvid-vt -p corvid-daemon -p corvid-update
       - name: Plugin Platform clippy and tests
         if: needs.changes.outputs.plugins == 'true'
         run: |
-          cargo clippy --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox --all-targets -- -D warnings
-          cargo test --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox
+          cargo clippy --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox -p corvid-wasm-abi -p corvid-wasm-host --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox -p corvid-wasm-abi -p corvid-wasm-host --no-deps
+          cargo test --locked -p corvid-hub -p corvid-extension-host -p corvid-plugin-sdk -p corvid-sandbox -p corvid-wasm-abi -p corvid-wasm-host
       - name: TUI clippy and unit tests
         if: needs.changes.outputs.tui == 'true'
         run: |
           cargo clippy --locked -p corvid-tui -p corvid-client --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked -p corvid-tui -p corvid-client --no-deps
           cargo test --locked -p corvid-client
           cargo test --locked -p corvid-tui --lib --bins
       - name: Verify client dependency graphs
@@ -342,7 +347,9 @@ jobs:
         run: python3 tests/platform/linux/run.py --build target/debug --case tui-pty-tty
       - name: Desktop clippy
         if: needs.changes.outputs.desktop == 'true'
-        run: cargo clippy --locked -p corvid-desktop --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked -p corvid-desktop --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked -p corvid-desktop --no-deps
       - name: Desktop unit and IPC fixture tests
         # Real-daemon terminal, relaunch and recovery scenarios run in release qualification.
         if: needs.changes.outputs.desktop == 'true'

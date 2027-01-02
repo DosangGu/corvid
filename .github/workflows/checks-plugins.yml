@@ -75,6 +75,10 @@ jobs:
           target-restore-keys: checks-plugins-linux-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', '.github/workflows/checks-plugins.yml') }}-
       - run: cargo fmt --manifest-path plugins/Cargo.toml --all -- --check
       - run: cargo clippy --manifest-path plugins/Cargo.toml --locked --workspace --all-targets -- -D warnings
+      - name: Plugin workspace rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --manifest-path plugins/Cargo.toml --locked --workspace --no-deps
       - run: cargo clippy --manifest-path plugins/Cargo.toml --locked -p corvid-agent-deck-ui --features platform-tests --all-targets -- -D warnings
       - run: cargo test --manifest-path plugins/Cargo.toml --locked --workspace
       - run: python3 deploy/test_plugin_release.py
