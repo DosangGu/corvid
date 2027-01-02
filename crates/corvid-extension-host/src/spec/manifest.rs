@@ -1,3 +1,11 @@
+//! `plugin.json` manifest schema, validation bounds, and runtime declarations.
+//!
+//! Corvid uses a uniform capability model: `PluginTrust` is derived strictly
+//! from the discovery directory (a user manifest can never elevate itself to
+//! `Bundled`), and structural permissions (`service.provide`, `service.consume`,
+//! `ui.settings`, `ui.commands`, `ui.surface`, `ui.pane`) are inferred from
+//! `kind`, `provides`, `requires`, and `contributions`.
+
 use std::collections::BTreeSet;
 use std::path::{Component, Path};
 
@@ -11,12 +19,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::permissions::PluginPermission;
 
+/// Current supported `plugin.json` schema version.
 pub const SCHEMA_VERSION: u32 = 1;
+/// Maximum file size permitted for a single `plugin.json` manifest (32 KiB).
 pub const MAX_MANIFEST_BYTES: u64 = 32 * 1024;
+/// Maximum number of plugins loaded concurrently by one ExtensionHost.
 pub const MAX_PLUGINS: usize = 32;
+/// Maximum number of read-only config subdirectories declared per manifest.
 pub const MAX_READ_CONFIG_SUBDIRS: usize = 8;
+/// Maximum number of `contributions.panes` entries declared per manifest.
 pub const MAX_PANES_PER_PLUGIN_MANIFEST: usize = 16;
 
+/// Installation trust tier derived from the directory where a plugin was discovered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginTrust {
@@ -25,6 +39,7 @@ pub enum PluginTrust {
     User,
 }
 
+/// Lifecycle/presentation roles declared by a plugin manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PluginKind {
@@ -33,6 +48,7 @@ pub enum PluginKind {
     BackgroundService,
 }
 
+/// Execution host scope indicating local Desktop and/or remote daemon compatibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PluginScope {
@@ -40,6 +56,7 @@ pub enum PluginScope {
     Remote,
 }
 
+/// Execution runtime hosting a plugin (`native` subprocess vs `wasm` guest).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PluginRuntime {
@@ -48,6 +65,7 @@ pub enum PluginRuntime {
     Wasm,
 }
 
+/// Platform-specific executable or WASM module paths declared in `plugin.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginEntrypoint {
     #[serde(default)]
@@ -62,6 +80,7 @@ pub struct PluginEntrypoint {
     pub args: Vec<String>,
 }
 
+/// Static Settings category card contributed by a plugin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsContribution {
     pub category: String,
@@ -71,6 +90,7 @@ pub struct SettingsContribution {
     pub open_label: Option<String>,
 }
 
+/// Static Command Palette entry contributed by a plugin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandContribution {
     pub id: String,

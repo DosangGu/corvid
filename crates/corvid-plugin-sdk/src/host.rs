@@ -1,3 +1,9 @@
+//! ExtensionHost client exposing both blocking and runtime-agnostic `*_async` APIs.
+//!
+//! Connects using `CORVID_EXTENSION_RUNTIME_DIR` and `CORVID_PLUGIN_AUTH_TOKEN`
+//! over an internal `compio` I/O worker thread so callers remain safe inside
+//! `tokio`, `compio`, `smol`, or `gpui`.
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -47,6 +53,7 @@ pub(crate) enum Outbound {
     OneWay { body: Body, reply: ReplyTx<()> },
 }
 
+/// Cloneable client handle for communicating with the Corvid ExtensionHost.
 #[derive(Clone)]
 pub struct HostClient {
     plugin_id: String,

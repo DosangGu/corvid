@@ -1,3 +1,16 @@
+//! Out-of-process Rust SDK for native (`feature = "native"`) and WebAssembly
+//! (`feature = "wasm"`) Corvid plugins.
+//!
+//! Hides internal `prost` and `compio` details behind `serde`-serializable
+//! domain DTOs and an internal I/O worker + `async-channel`, exposing both
+//! synchronous and runtime-agnostic `*_async` methods (`HostClient`,
+//! `HubClient`, `PaneSurface`, and `WasmHostClient`).
+//!
+//! Licensed under `GPL-3.0-or-later` so plugin users can inspect how plugins
+//! running on their machines work; core Corvid binaries remain `Apache-2.0`.
+//! Feature-gated symbols are written in backticks rather than intra-doc links
+//! so `--no-default-features --features wasm` rustdoc builds stay clean.
+
 #[cfg(any(feature = "native", feature = "wasm"))]
 mod codec;
 #[cfg(feature = "native")]

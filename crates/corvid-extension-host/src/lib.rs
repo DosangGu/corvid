@@ -1,3 +1,10 @@
+//! Plugin discovery, manifest validation, two-axis permission enforcement,
+//! OS-sandboxed supervision, cross-platform RAM SHM offscreen surfaces, and
+//! registry/installer lifecycle for native and WebAssembly Corvid plugins.
+//!
+//! Keep feature-gated module references in backticks rather than intra-doc
+//! links so `--no-default-features` rustdoc builds stay warning-free.
+
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
 #[cfg(feature = "plugin-runtime")]

@@ -1,3 +1,8 @@
+//! Local `hub.sock` server enforcing `PeerRole::Hub`, bounded fan-out queues
+//! (`MAX_PEERS`, `SUBSCRIBER_QUEUE_LIMIT`, `MAX_HUB_EVENTS_PER_BATCH`,
+//! `MAX_HUB_LIST_ITEMS`), safe focus dispatch, and allowlisted
+//! `hub.services.v1` forwarding.
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,9 +35,11 @@ use crate::wire;
 
 const MAX_PEERS: usize = 32;
 const SUBSCRIBER_QUEUE_LIMIT: usize = 64;
+/// Maximum number of Hub events packed into one `HubEventBatch`.
 pub const MAX_HUB_EVENTS_PER_BATCH: usize = 256;
 const MAX_HUB_LIST_ITEMS: usize = 1024;
 
+/// Host-side callback executing safe exact-focus actions received over Hub.
 pub trait HubActionHandler: Send + Sync {
     fn focus_terminal(
         &self,
@@ -40,6 +47,7 @@ pub trait HubActionHandler: Send + Sync {
     ) -> std::result::Result<(), (String, String)>;
 }
 
+/// Default `HubActionHandler` that rejects actions when no host router is attached.
 pub struct UnavailableActions;
 
 impl HubActionHandler for UnavailableActions {

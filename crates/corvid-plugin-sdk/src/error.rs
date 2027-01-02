@@ -1,5 +1,8 @@
+//! SDK error type shielding plugins from internal transport and Protobuf errors.
+
 use thiserror::Error;
 
+/// Error returned by synchronous and async `corvid-plugin-sdk` client operations.
 #[derive(Debug, Error)]
 pub enum SdkError {
     #[error("connection failed: {0}")]

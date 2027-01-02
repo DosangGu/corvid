@@ -1,3 +1,16 @@
+//! ExtensionHost IPC server (`extension.sock`) mediating plugin permissions,
+//! Hub proxies, private storage, notifications, and offscreen `ui.pane` RPCs.
+//!
+//! Security invariants enforced on every peer:
+//! - Checks manifest permissions and per-plugin `PluginGrantScope`
+//!   (`allowed_hosts` / `allowed_workspaces`).
+//! - Strips `user_vars` unless the plugin holds `read.user_vars`, and strips
+//!   `process` unless it holds `read.terminal_process`, on both query replies
+//!   and replay/live `TerminalUpserted` event batches.
+//! - Rate-limits notifications (10 per 10 s) and namespaces IDs as
+//!   `plugin:<plugin_id>:<id>` in Desktop.
+//! - Never exposes `OSC7577_TOKEN`, raw `OSC 7577` `argv`, or direct daemon sockets.
+
 pub mod http_proxy;
 pub mod storage;
 
@@ -41,10 +54,12 @@ pub(super) const MAX_SUBSCRIBERS_PER_SERVICE: usize = 32;
 pub type ExtensionServerStream = LocalServerStream;
 pub type ExtensionClientStream = LocalClientStream;
 
+/// Connects a local plugin peer to the ExtensionHost socket under `runtime_dir`.
 pub async fn connect_extension(runtime_dir: &Path) -> Result<ExtensionClientStream> {
     connect_runtime(runtime_dir, LocalRole::Extension).await
 }
 
+/// Requested tab or split placement when launching a validated command pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PluginLaunchTarget {
     #[default]
@@ -55,6 +70,7 @@ pub enum PluginLaunchTarget {
     SplitVerticalBefore,
 }
 
+/// Persisted binding state passed when opening or restoring an offscreen plugin pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginPaneLaunchState {
     pub plugin_id: String,

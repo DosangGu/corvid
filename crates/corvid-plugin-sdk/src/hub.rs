@@ -1,3 +1,7 @@
+//! Direct client for the local Corvid Hub (`hub.sock`), supporting multi-host
+//! queries, event subscriptions, safe focus actions, and allowlisted
+//! `hub.services.v1` calls/subscriptions.
+
 use std::path::{Path, PathBuf};
 
 use corvid_protocol::wire::envelope::Body;
@@ -17,6 +21,7 @@ struct HubRequest {
     reply: ReplyTx<Body>,
 }
 
+/// Cloneable client handle for querying and subscribing to the local Corvid Hub.
 #[derive(Clone)]
 pub struct HubClient {
     runtime_dir: PathBuf,

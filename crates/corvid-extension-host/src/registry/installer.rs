@@ -1,3 +1,10 @@
+//! Verified, bounded plugin archive extraction and atomic install/uninstall.
+//!
+//! Enforces archive size, file count, and extracted byte limits before
+//! publishing files, verifies expected SHA-256 digests prior to installation,
+//! and sanitizes regular-file Unix modes (preserving executable bits while
+//! stripping setuid/setgid/sticky bits and ensuring owner `rw`).
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Cursor, Read};
@@ -14,10 +21,14 @@ use crate::manifest::{PluginKind, PluginManifest, PluginScope, PluginTrust};
 use crate::permissions::PluginPermission;
 use crate::state::{PluginInstallSource, PluginStoreState};
 
+/// Maximum compressed plugin archive size accepted for verification (64 MiB).
 pub const MAX_PLUGIN_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of entries extracted from a single plugin archive.
 pub const MAX_ARCHIVE_FILES: usize = 512;
+/// Maximum total uncompressed size extracted from a single plugin archive (128 MiB).
 pub const MAX_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Supported archive container formats for plugin distribution packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveFormat {
     TarGz,
@@ -25,6 +36,7 @@ pub enum ArchiveFormat {
     Tar,
 }
 
+/// Summary row describing an installed or discovered plugin in CLI/UI inventory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginInventoryRecord {
     pub id: String,

@@ -5,7 +5,9 @@ Out-of-process plugin SDK for [Corvid](https://github.com/DosangGu/corvid), prov
 ## Overview
 
 - **`HostClient`**: Connects to the Corvid ExtensionHost (`CORVID_EXTENSION_RUNTIME_DIR` + `CORVID_PLUGIN_AUTH_TOKEN` via `HostClient::connect_from_env`), registers dynamic Command Palette entries, launches validated panes, manages isolated plugin storage, emits native notifications, and receives host lifecycle/action/service-bus events.
-- **`HubClient`**: Connects to the local Corvid Hub (`HubClient::connect_default` or `HubClient::connect`) to query multi-host terminal and attention state, subscribe to live diffs, focus panes, and acknowledge attention records.
+- **`HubClient`**: Connects to the local Corvid Hub (`HubClient::connect_default` or `HubClient::connect`) to query multi-host terminal metadata, subscribe to live diffs, invoke safe focus actions, and call/subscribe to allowlisted `hub.services.v1` services.
+- **`PaneSurface`**: Framework-neutral offscreen `ui.pane` API backed by double-buffered RAM shared memory (`BGRA8`) for embedding plugin-rendered UIs directly inside Corvid Desktop panes.
+- **WebAssembly Support (`feature = "wasm"`)**: `WasmHostClient` and `PluginGuest` expose the Corvid plugin ABI for `wasm32-unknown-unknown` guests hosted by `corvid-wasm-host`.
 - **Sync and Async Support**: Exposes blocking methods alongside `*_async` variants backed by an internal I/O worker and `async-channel`, compatible with `tokio`, `compio`, `smol`, and `gpui`.
 
 See the [Corvid Plugins & `corvid-plugin-sdk` guide](https://github.com/DosangGu/corvid/blob/main/docs/guides/plugins.md) for manifest fields, permissions, sandbox profiles, and packaging details.

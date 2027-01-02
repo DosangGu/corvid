@@ -1,3 +1,12 @@
+//! Plugin catalog (`registry.json` v2/v1), open GitHub release resolution, and
+//! Stream Deck bundle verification (`stream-deck-v*`).
+//!
+//! Resolves the highest compatible release entry matching the running Corvid
+//! version (`min_corvid_version`..=`max_corvid_version`) and target triple,
+//! computes transitive `provides`/`requires` dependencies, and classifies
+//! plugin provenance (`PluginOrigin::FirstParty` vs `PluginOrigin::External`)
+//! without restricting installs to first-party repositories.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
@@ -9,7 +18,9 @@ use crate::manifest::{PluginManifest, PluginScope};
 use crate::permissions::PluginPermission;
 use crate::state::PluginInstallSource;
 
+/// Default official GitHub Pages catalog URL.
 pub const DEFAULT_REGISTRY_URL: &str = "https://dosanggu.github.io/corvid/registry.json";
+/// Environment variable overriding the default plugin registry URL.
 pub const ENV_REGISTRY_URL: &str = "CORVID_PLUGIN_REGISTRY_URL";
 pub const FIRST_PARTY_GITHUB_OWNER: &str = "DosangGu";
 pub const DEFAULT_STREAM_DECK_REPO: &str = "DosangGu/corvid";
@@ -19,6 +30,7 @@ pub const STREAM_DECK_ASSET_SUFFIX: &str = ".streamDeckPlugin";
 pub const STREAM_DECK_MANIFEST_ENTRY: &str = "app.corvid.streamdeck.sdPlugin/manifest.json";
 pub const STREAM_DECK_BUNDLE_UUID: &str = "app.corvid.streamdeck";
 
+/// Provenance label displayed during install disclosure and consent prompts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginOrigin {

@@ -1,3 +1,10 @@
+//! Two-axis plugin permission model (`PermissionTargetScope` x
+//! `CapabilityBoundary`) and locked capability exclusions.
+//!
+//! Forbidden operations (`pty.write`, `agent.approve`, `terminal.spawn`, raw
+//! PTY byte streams, `OSC7577_TOKEN`, and direct daemon sockets) are excluded
+//! from `PluginPermission` and the wire protocol at every trust tier.
+
 use serde::{Deserialize, Serialize};
 
 /// Bounded capability permissions a plugin manifest may request.
