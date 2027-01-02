@@ -1,22 +1,13 @@
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
 
 use corvid_plugin_sdk::{
     ClearPaneResumeRequest, HubEvent, RegisterPaneResumeRequest, TerminalInfo, TerminalProcessInfo,
 };
-use rusqlite::{Connection, OpenFlags};
-use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::intelligence::AgentStateEngine;
 use crate::providers::{ProviderCatalog, ProviderId, valid_session_id};
 use crate::sessions::{is_nested_remote, valid_reported_cwd};
-
-const MAX_SESSION_JSON_BYTES: u64 = 64 * 1024;
-const MAX_SQLITE_DB_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_SQLITE_WAL_BYTES: u64 = 64 * 1024 * 1024;
-const SQLITE_MATCH_LIMIT: usize = 32;
 
 const TRACKED_PROVIDERS: &[&str] = &["claude", "codex", "antigravity"];
 
@@ -34,40 +25,12 @@ struct RegisteredResume {
     owner_pid: Option<u32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PaneResumeTracker {
-    home_dir: Option<PathBuf>,
-    scratch_dir: Option<PathBuf>,
-    local_hostname: Option<String>,
     registered: HashMap<(Uuid, Uuid, Uuid), RegisteredResume>,
 }
 
-impl Default for PaneResumeTracker {
-    fn default() -> Self {
-        Self::with_paths(
-            default_home_dir(),
-            default_scratch_dir(),
-            default_local_hostname(),
-        )
-    }
-}
-
 impl PaneResumeTracker {
-    pub fn with_paths(
-        home_dir: Option<PathBuf>,
-        scratch_dir: Option<PathBuf>,
-        local_hostname: Option<String>,
-    ) -> Self {
-        Self {
-            home_dir,
-            scratch_dir,
-            local_hostname: local_hostname
-                .map(|host| host.trim().to_owned())
-                .filter(|host| !host.is_empty()),
-            registered: HashMap::new(),
-        }
-    }
-
     pub fn plan_updates(
         &mut self,
         events: &[HubEvent],
@@ -138,7 +101,6 @@ impl PaneResumeTracker {
             return None;
         }
         let key = (term.key.host_id, term.key.epoch, term.key.pane_id);
-        let is_local = self.is_local_host(host_label);
 
         let proc_provider = term.process.as_ref().and_then(detect_process_provider);
         let osc_provider = term
@@ -175,8 +137,7 @@ impl PaneResumeTracker {
             return None;
         }
 
-        let resolved =
-            self.resolve_session(provider_id, term, matching_proc, engine, catalog, is_local)?;
+        let resolved = resolve_session(provider_id, term, matching_proc, engine, catalog)?;
 
         let desired = RegisteredResume {
             argv: resolved.argv,
@@ -198,182 +159,6 @@ impl PaneResumeTracker {
             owner_pid: desired.owner_pid,
         }))
     }
-
-    fn is_local_host(&self, host_label: Option<&str>) -> bool {
-        let Some(label) = host_label.map(str::trim).filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        if label.eq_ignore_ascii_case("local") {
-            return true;
-        }
-        let Some(local) = self.local_hostname.as_deref() else {
-            return false;
-        };
-        if label.eq_ignore_ascii_case(local) {
-            return true;
-        }
-        let label_short = label.split('.').next().unwrap_or(label);
-        let local_short = local.split('.').next().unwrap_or(local);
-        !label_short.is_empty() && label_short.eq_ignore_ascii_case(local_short)
-    }
-
-    fn resolve_session(
-        &self,
-        provider_id: &str,
-        term: &TerminalInfo,
-        matching_proc: Option<&TerminalProcessInfo>,
-        engine: &AgentStateEngine,
-        catalog: &ProviderCatalog,
-        is_local: bool,
-    ) -> Option<ResolvedTarget> {
-        let fallback_cwd = matching_proc
-            .and_then(|proc| proc.cwd.as_deref())
-            .filter(|cwd| is_absolute_path(cwd))
-            .map(str::to_owned)
-            .or_else(|| valid_reported_cwd(term.reported_directory.as_ref()).map(str::to_owned));
-
-        let saved_session_id = engine
-            .saved_session(term.key.host_id, term.key.pane_id)
-            .filter(|rec| rec.verified && rec.provider_id == provider_id)
-            .map(|rec| rec.session_id.as_str())
-            .filter(|id| valid_session_id(id));
-
-        let status_title = term
-            .program_status
-            .as_ref()
-            .map(|status| status.title.trim())
-            .filter(|title| !title.is_empty());
-
-        let (session_id, explicit_cwd) = match provider_id {
-            "claude" => self.resolve_claude(matching_proc, saved_session_id, is_local)?,
-            "antigravity" => self.resolve_antigravity(
-                matching_proc,
-                saved_session_id,
-                status_title,
-                fallback_cwd.as_deref(),
-                is_local,
-            )?,
-            "codex" => self.resolve_codex(
-                matching_proc,
-                saved_session_id,
-                status_title,
-                fallback_cwd.as_deref(),
-                is_local,
-            )?,
-            _ => return None,
-        };
-
-        if !valid_session_id(&session_id) {
-            return None;
-        }
-        let parsed_provider = ProviderId::parse(provider_id)?;
-        let spec = catalog
-            .resolve_resume_spec(&parsed_provider, &session_id)
-            .ok()?;
-        let mut argv = Vec::with_capacity(1 + spec.argv.len());
-        argv.push(spec.program);
-        argv.extend(spec.argv);
-        let cwd = explicit_cwd
-            .filter(|path| is_absolute_path(path))
-            .or(fallback_cwd);
-        let cwd_required = cwd.is_some();
-        Some(ResolvedTarget {
-            argv,
-            cwd,
-            cwd_required,
-        })
-    }
-
-    fn resolve_claude(
-        &self,
-        matching_proc: Option<&TerminalProcessInfo>,
-        saved_session_id: Option<&str>,
-        is_local: bool,
-    ) -> Option<(String, Option<String>)> {
-        if is_local
-            && let Some(proc) = matching_proc
-            && let Some(home) = self.home_dir.as_deref()
-            && let Some(found) = read_claude_session_file(home, proc.pid)
-        {
-            return Some(found);
-        }
-        if let Some(proc) = matching_proc
-            && let Some(id) = extract_flag_value(
-                &proc.argv,
-                &["--resume", "-r", "--session-id"],
-                &["--resume=", "--session-id="],
-            )
-        {
-            return Some((id, None));
-        }
-        saved_session_id.map(|id| (id.to_owned(), None))
-    }
-
-    fn resolve_antigravity(
-        &self,
-        matching_proc: Option<&TerminalProcessInfo>,
-        saved_session_id: Option<&str>,
-        status_title: Option<&str>,
-        cwd: Option<&str>,
-        is_local: bool,
-    ) -> Option<(String, Option<String>)> {
-        if let Some(proc) = matching_proc
-            && let Some(id) = extract_flag_value(
-                &proc.argv,
-                &["--resume", "--conversation", "--conversation-id"],
-                &["--resume=", "--conversation=", "--conversation-id="],
-            )
-        {
-            return Some((id, None));
-        }
-        if let Some(id) = saved_session_id {
-            return Some((id.to_owned(), None));
-        }
-        if is_local
-            && let (Some(home), Some(title), Some(cwd)) =
-                (self.home_dir.as_deref(), status_title, cwd)
-        {
-            let db_path = home
-                .join(".gemini")
-                .join("antigravity-cli")
-                .join("conversation_summaries.db");
-            let id = lookup_antigravity_unique_conversation(
-                &db_path,
-                self.scratch_dir.as_deref(),
-                title,
-                cwd,
-            )?;
-            return Some((id, None));
-        }
-        None
-    }
-
-    fn resolve_codex(
-        &self,
-        matching_proc: Option<&TerminalProcessInfo>,
-        saved_session_id: Option<&str>,
-        status_title: Option<&str>,
-        cwd: Option<&str>,
-        is_local: bool,
-    ) -> Option<(String, Option<String>)> {
-        if let Some(proc) = matching_proc
-            && let Some(id) = extract_codex_resume_id(&proc.argv)
-        {
-            return Some((id, None));
-        }
-        if let Some(id) = saved_session_id {
-            return Some((id.to_owned(), None));
-        }
-        if is_local
-            && let (Some(home), Some(title), Some(cwd)) =
-                (self.home_dir.as_deref(), status_title, cwd)
-            && let Some(db_path) = find_latest_codex_state_db(&home.join(".codex"))
-        {
-            let id = lookup_codex_unique_thread(&db_path, self.scratch_dir.as_deref(), title, cwd)?;
-            return Some((id, None));
-        }
-        None
-    }
 }
 
 struct ResolvedTarget {
@@ -382,200 +167,92 @@ struct ResolvedTarget {
     cwd_required: bool,
 }
 
-#[derive(Deserialize)]
-struct ClaudeSessionFile {
-    #[serde(rename = "sessionId")]
-    session_id: String,
-    #[serde(default)]
-    pid: Option<u32>,
-    #[serde(default)]
-    cwd: Option<String>,
-}
+fn resolve_session(
+    provider_id: &str,
+    term: &TerminalInfo,
+    matching_proc: Option<&TerminalProcessInfo>,
+    engine: &AgentStateEngine,
+    catalog: &ProviderCatalog,
+) -> Option<ResolvedTarget> {
+    let cwd = matching_proc
+        .and_then(|proc| proc.cwd.as_deref())
+        .filter(|path| is_absolute_path(path))
+        .map(str::to_owned)
+        .or_else(|| valid_reported_cwd(term.reported_directory.as_ref()).map(str::to_owned));
 
-fn read_claude_session_file(home: &Path, pid: u32) -> Option<(String, Option<String>)> {
-    let path = home
-        .join(".claude")
-        .join("sessions")
-        .join(format!("{pid}.json"));
-    let meta = fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_SESSION_JSON_BYTES {
+    let saved_session_id = engine
+        .saved_session(term.key.host_id, term.key.pane_id)
+        .filter(|rec| rec.verified && rec.provider_id == provider_id)
+        .map(|rec| rec.session_id.as_str())
+        .filter(|id| valid_session_id(id));
+
+    let session_id = match provider_id {
+        "claude" => resolve_claude(matching_proc, saved_session_id)?,
+        "antigravity" => resolve_antigravity(matching_proc, saved_session_id)?,
+        "codex" => resolve_codex(matching_proc, saved_session_id)?,
+        _ => return None,
+    };
+
+    if !valid_session_id(&session_id) {
         return None;
     }
-    let bytes = fs::read(&path).ok()?;
-    let parsed: ClaudeSessionFile = serde_json::from_slice(&bytes).ok()?;
-    if let Some(file_pid) = parsed.pid
-        && file_pid != pid
-    {
-        return None;
-    }
-    if !valid_session_id(&parsed.session_id) {
-        return None;
-    }
-    let cwd = parsed.cwd.filter(|dir| is_absolute_path(dir));
-    Some((parsed.session_id, cwd))
+    let parsed_provider = ProviderId::parse(provider_id)?;
+    let spec = catalog
+        .resolve_resume_spec(&parsed_provider, &session_id)
+        .ok()?;
+    let mut argv = Vec::with_capacity(1 + spec.argv.len());
+    argv.push(spec.program);
+    argv.extend(spec.argv);
+    let cwd_required = cwd.is_some();
+    Some(ResolvedTarget {
+        argv,
+        cwd,
+        cwd_required,
+    })
 }
 
-fn find_latest_codex_state_db(codex_dir: &Path) -> Option<PathBuf> {
-    let entries = fs::read_dir(codex_dir).ok()?;
-    let mut best: Option<(u32, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        let Some(num_str) = name_str
-            .strip_prefix("state_")
-            .and_then(|rest| rest.strip_suffix(".sqlite"))
-        else {
-            continue;
-        };
-        let Ok(version) = num_str.parse::<u32>() else {
-            continue;
-        };
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        if best
-            .as_ref()
-            .is_none_or(|(best_ver, _)| version > *best_ver)
-        {
-            best = Some((version, path));
-        }
-    }
-    best.map(|(_, path)| path)
-}
-
-fn lookup_antigravity_unique_conversation(
-    db_path: &Path,
-    scratch_dir: Option<&Path>,
-    title: &str,
-    cwd: &str,
+fn resolve_claude(
+    matching_proc: Option<&TerminalProcessInfo>,
+    saved_session_id: Option<&str>,
 ) -> Option<String> {
-    let target_cwd = normalize_path_for_match(cwd)?;
-    let matches = with_sqlite_ro(db_path, scratch_dir, |conn| {
-        let mut stmt = conn.prepare(
-            "SELECT conversation_id, workspace_uris \
-             FROM conversation_summaries \
-             WHERE non_top_level = 0 AND killed = 0 AND title = ?1 \
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![title, SQLITE_MATCH_LIMIT as i64], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut found = Vec::new();
-        for row in rows {
-            let (id, uris_json) = row?;
-            let Ok(uris) = serde_json::from_str::<Vec<String>>(&uris_json) else {
-                continue;
-            };
-            if uris
-                .iter()
-                .filter_map(|uri| normalize_path_for_match(uri))
-                .any(|uri| uri == target_cwd)
-                && valid_session_id(&id)
-            {
-                found.push(id);
-            }
-        }
-        Ok(found)
-    })?;
-    if matches.len() == 1 {
-        matches.into_iter().next()
-    } else {
-        None
+    if let Some(proc) = matching_proc
+        && let Some(id) = extract_flag_value(
+            &proc.argv,
+            &["--resume", "-r", "--session-id"],
+            &["--resume=", "--session-id="],
+        )
+    {
+        return Some(id);
     }
+    saved_session_id.map(str::to_owned)
 }
 
-fn lookup_codex_unique_thread(
-    db_path: &Path,
-    scratch_dir: Option<&Path>,
-    title: &str,
-    cwd: &str,
+fn resolve_antigravity(
+    matching_proc: Option<&TerminalProcessInfo>,
+    saved_session_id: Option<&str>,
 ) -> Option<String> {
-    let target_cwd = normalize_path_for_match(cwd)?;
-    let matches = with_sqlite_ro(db_path, scratch_dir, |conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, cwd \
-             FROM threads \
-             WHERE archived = 0 AND title = ?1 \
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![title, SQLITE_MATCH_LIMIT as i64], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut found = Vec::new();
-        for row in rows {
-            let (id, row_cwd) = row?;
-            if normalize_path_for_match(&row_cwd).as_deref() == Some(target_cwd.as_str())
-                && valid_session_id(&id)
-            {
-                found.push(id);
-            }
-        }
-        Ok(found)
-    })?;
-    if matches.len() == 1 {
-        matches.into_iter().next()
-    } else {
-        None
+    if let Some(proc) = matching_proc
+        && let Some(id) = extract_flag_value(
+            &proc.argv,
+            &["--resume", "--conversation", "--conversation-id"],
+            &["--resume=", "--conversation=", "--conversation-id="],
+        )
+    {
+        return Some(id);
     }
+    saved_session_id.map(str::to_owned)
 }
 
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn with_sqlite_ro<T, F>(db_path: &Path, scratch_dir: Option<&Path>, query: F) -> Option<T>
-where
-    F: Fn(&Connection) -> rusqlite::Result<T>,
-{
-    let meta = fs::metadata(db_path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_SQLITE_DB_BYTES {
-        return None;
-    }
-
-    if let Ok(conn) = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) && let Ok(value) = query(&conn)
+fn resolve_codex(
+    matching_proc: Option<&TerminalProcessInfo>,
+    saved_session_id: Option<&str>,
+) -> Option<String> {
+    if let Some(proc) = matching_proc
+        && let Some(id) = extract_codex_resume_id(&proc.argv)
     {
-        return Some(value);
+        return Some(id);
     }
-
-    // Fallback for WAL-mode SQLite DBs inside read-only sandbox directories
-    // (where SQLite cannot create or map `-shm` writable).
-    let base_scratch = scratch_dir?;
-    let temp_dir = base_scratch.join(format!("corvid-ai-agents-db-{}", Uuid::new_v4().simple()));
-    fs::create_dir_all(&temp_dir).ok()?;
-    let _guard = TempDirGuard(temp_dir.clone());
-
-    let db_copy = temp_dir.join("db.sqlite");
-    fs::copy(db_path, &db_copy).ok()?;
-
-    let mut wal_os = db_path.as_os_str().to_os_string();
-    wal_os.push("-wal");
-    let wal_src = PathBuf::from(wal_os);
-    if let Ok(wal_meta) = fs::metadata(&wal_src)
-        && wal_meta.is_file()
-        && wal_meta.len() <= MAX_SQLITE_WAL_BYTES
-    {
-        let wal_copy = temp_dir.join("db.sqlite-wal");
-        let _ = fs::copy(&wal_src, &wal_copy);
-    }
-
-    let conn = Connection::open_with_flags(
-        &db_copy,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    let result = query(&conn).ok();
-    drop(conn);
-    result
+    saved_session_id.map(str::to_owned)
 }
 
 pub fn detect_process_provider(proc: &TerminalProcessInfo) -> Option<&'static str> {
@@ -700,115 +377,6 @@ fn is_absolute_path(path: &str) -> bool {
         && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
-pub(crate) fn normalize_path_for_match(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut decoded = if let Some(rest) = trimmed.strip_prefix("file://") {
-        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
-        let pct = percent_decode_utf8(path_part)?;
-        if pct.len() >= 4
-            && pct.starts_with('/')
-            && pct.as_bytes()[1].is_ascii_alphabetic()
-            && pct.as_bytes()[2] == b':'
-            && (pct.as_bytes()[3] == b'/' || pct.as_bytes()[3] == b'\\')
-        {
-            pct[1..].to_owned()
-        } else {
-            pct
-        }
-    } else {
-        trimmed.to_owned()
-    };
-
-    decoded = decoded.replace('\\', "/");
-    let is_windows_drive = decoded.len() >= 3
-        && decoded.as_bytes()[0].is_ascii_alphabetic()
-        && decoded.as_bytes()[1] == b':'
-        && decoded.as_bytes()[2] == b'/';
-
-    while decoded.ends_with('/') {
-        if decoded == "/" || (is_windows_drive && decoded.len() == 3) {
-            break;
-        }
-        decoded.pop();
-    }
-
-    if is_windows_drive {
-        decoded = decoded.to_ascii_lowercase();
-    }
-    (!decoded.is_empty()).then_some(decoded)
-}
-
-fn percent_decode_utf8(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = hex_digit(bytes[i + 1])?;
-            let lo = hex_digit(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn default_home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    #[cfg(not(windows))]
-    let home = std::env::var_os("HOME");
-    home.filter(|v| !v.is_empty()).map(PathBuf::from)
-}
-
-fn default_scratch_dir() -> Option<PathBuf> {
-    std::env::var_os("CORVID_PLUGIN_DATA_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| Some(std::env::temp_dir()))
-}
-
-fn default_local_hostname() -> Option<String> {
-    #[cfg(windows)]
-    {
-        std::env::var("COMPUTERNAME")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var("HOSTNAME")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                fs::read_to_string("/etc/hostname")
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-            })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,28 +450,6 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_file_uris_and_windows_paths() {
-        assert_eq!(
-            normalize_path_for_match("file:///home/user/my%20repo/").as_deref(),
-            Some("/home/user/my repo")
-        );
-        assert_eq!(
-            normalize_path_for_match("file://localhost/home/user/repo").as_deref(),
-            Some("/home/user/repo")
-        );
-        assert_eq!(
-            normalize_path_for_match("file:///C:/Users/Dev/My%20Repo/").as_deref(),
-            Some("c:/users/dev/my repo")
-        );
-        assert_eq!(
-            normalize_path_for_match(r"C:\Users\Dev\My Repo\").as_deref(),
-            Some("c:/users/dev/my repo")
-        );
-        assert_eq!(normalize_path_for_match("file:///").as_deref(), Some("/"));
-        assert_eq!(normalize_path_for_match("C:\\").as_deref(), Some("c:/"));
-    }
-
-    #[test]
     fn detects_agents_and_js_wrappers_and_shells() {
         let claude = TerminalProcessInfo {
             pid: 100,
@@ -949,28 +495,10 @@ mod tests {
     }
 
     #[test]
-    fn claude_session_file_pid_mismatch_argv_dedup_and_clear() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("home");
-        let scratch = temp.path().join("scratch");
-        let sessions_dir = home.join(".claude").join("sessions");
-        fs::create_dir_all(&sessions_dir).unwrap();
-        fs::create_dir_all(&scratch).unwrap();
-
-        fs::write(
-            sessions_dir.join("4242.json"),
-            r#"{"pid":4242,"sessionId":"ses_claude_42","cwd":"/work/app"}"#,
-        )
-        .unwrap();
-        fs::write(
-            sessions_dir.join("4243.json"),
-            r#"{"pid":9999,"sessionId":"ses_wrong_pid","cwd":"/work/app"}"#,
-        )
-        .unwrap();
-
+    fn claude_argv_saved_session_dedup_and_clear() {
         let catalog = ProviderCatalog::default();
         let mut engine = AgentStateEngine::default();
-        let mut tracker = PaneResumeTracker::with_paths(Some(home), Some(scratch), None);
+        let mut tracker = PaneResumeTracker::default();
         let host = Uuid::new_v4();
         let epoch = Uuid::new_v4();
         let pane = Uuid::new_v4();
@@ -983,8 +511,12 @@ mod tests {
             Some(TerminalProcessInfo {
                 pid: 4242,
                 executable: "claude".to_owned(),
-                argv: vec!["claude".to_owned()],
-                cwd: Some("/work/fallback".to_owned()),
+                argv: vec![
+                    "claude".to_owned(),
+                    "--session-id".to_owned(),
+                    "ses_claude_42".to_owned(),
+                ],
+                cwd: Some("/work/app".to_owned()),
             }),
             Some(("claude", "Working")),
             None,
@@ -1012,33 +544,33 @@ mod tests {
                 .is_empty()
         );
 
-        // PID mismatch rejects session file; argv fallback kicks in.
+        // Verified SavedSession fallback (e.g., from OSC 7501 session= or SetUserVar)
+        // resolves when argv has no session flags.
         let pane2 = Uuid::new_v4();
-        let term2 = make_term(
+        let mut term2 = make_term(
             host,
             epoch,
             pane2,
             Some(TerminalProcessInfo {
                 pid: 4243,
                 executable: "claude".to_owned(),
-                argv: vec![
-                    "claude".to_owned(),
-                    "--resume".to_owned(),
-                    "ses_argv".to_owned(),
-                ],
-                cwd: Some("/work/argv".to_owned()),
+                argv: vec!["claude".to_owned()],
+                cwd: Some("/work/saved".to_owned()),
             }),
             Some(("claude", "Working")),
             None,
         );
+        if let Some(status) = term2.program_status.as_mut() {
+            status.session_id = Some("ses_saved_43".to_owned());
+        }
         let ev2 = vec![HubEvent::TerminalUpserted(term2)];
         engine.apply_hub_events_with_catalog(&ev2, &catalog, 2_000);
         let actions2 = tracker.plan_updates(&ev2, &engine, &catalog);
         assert_eq!(actions2.len(), 1);
         match &actions2[0] {
             PaneResumeAction::Register(req) => {
-                assert_eq!(req.argv, vec!["claude", "--resume", "ses_argv"]);
-                assert_eq!(req.cwd.as_deref(), Some("/work/argv"));
+                assert_eq!(req.argv, vec!["claude", "--resume", "ses_saved_43"]);
+                assert_eq!(req.cwd.as_deref(), Some("/work/saved"));
             }
             _ => panic!("expected Register action"),
         }
@@ -1071,275 +603,141 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_strict_mode_matches_unique_row_and_rejects_ambiguity_and_wal_ro() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("home");
-        let scratch = temp.path().join("scratch");
-        let agy_dir = home.join(".gemini").join("antigravity-cli");
-        fs::create_dir_all(&agy_dir).unwrap();
-        fs::create_dir_all(&scratch).unwrap();
-
-        let db_path = agy_dir.join("conversation_summaries.db");
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 CREATE TABLE conversation_summaries (
-                     conversation_id TEXT PRIMARY KEY,
-                     title TEXT NOT NULL,
-                     workspace_uris TEXT NOT NULL,
-                     non_top_level INTEGER NOT NULL DEFAULT 0,
-                     killed INTEGER NOT NULL DEFAULT 0
-                 );
-                 INSERT INTO conversation_summaries VALUES
-                     ('conv-unique', 'Unique Chat', '[\"file:///work/my%20repo\"]', 0, 0),
-                     ('conv-unique-sub', 'Unique Chat', '[\"file:///work/my%20repo\"]', 1, 0),
-                     ('conv-unique-dead', 'Unique Chat', '[\"file:///work/my%20repo\"]', 0, 1),
-                     ('conv-dup-1', 'Dup Chat', '[\"file:///work/my%20repo\"]', 0, 0),
-                     ('conv-dup-2', 'Dup Chat', '[\"file:///work/my%20repo\"]', 0, 0),
-                     ('conv-win', 'Win Chat', '[\"file:///C:/Users/Dev/My%20Repo\"]', 0, 0);",
-            )
-            .unwrap();
-        }
-
-        // Make DB files and dir read-only on Unix to exercise the WAL copy fallback.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444));
-            let _ = fs::set_permissions(&agy_dir, fs::Permissions::from_mode(0o555));
-        }
-
+    fn antigravity_and_codex_argv_and_saved_session_resolution() {
         let catalog = ProviderCatalog::default();
         let mut engine = AgentStateEngine::default();
-        let mut tracker = PaneResumeTracker::with_paths(Some(home), Some(scratch.clone()), None);
+        let mut tracker = PaneResumeTracker::default();
         let host = Uuid::new_v4();
         let epoch = Uuid::new_v4();
 
-        let host_ev = HubEvent::HostStateChanged(make_local_host(host, epoch));
-        engine.apply_hub_events_with_catalog(&[host_ev], &catalog, 1_000);
-
-        // 1. Unique match registers `agy --resume conv-unique`.
-        let pane_unique = Uuid::new_v4();
-        let ev_unique = vec![HubEvent::TerminalUpserted(make_term(
-            host,
-            epoch,
-            pane_unique,
-            Some(TerminalProcessInfo {
-                pid: 500,
-                executable: "agy".to_owned(),
-                argv: vec!["agy".to_owned()],
-                cwd: Some("/work/my repo".to_owned()),
-            }),
-            Some(("agy", "Unique Chat")),
-            None,
-        ))];
-        engine.apply_hub_events_with_catalog(&ev_unique, &catalog, 1_001);
-        let actions = tracker.plan_updates(&ev_unique, &engine, &catalog);
-        assert_eq!(actions.len(), 1);
-        match &actions[0] {
-            PaneResumeAction::Register(req) => {
-                assert_eq!(req.argv, vec!["agy", "--resume", "conv-unique"]);
-                assert_eq!(req.cwd.as_deref(), Some("/work/my repo"));
-            }
-            _ => panic!("expected Register action"),
-        }
-
-        // 2. Ambiguous match returns None (strict mode: no `-c` fallback).
-        let pane_dup = Uuid::new_v4();
-        let ev_dup = vec![HubEvent::TerminalUpserted(make_term(
-            host,
-            epoch,
-            pane_dup,
-            Some(TerminalProcessInfo {
-                pid: 501,
-                executable: "agy".to_owned(),
-                argv: vec!["agy".to_owned()],
-                cwd: Some("/work/my repo".to_owned()),
-            }),
-            Some(("agy", "Dup Chat")),
-            None,
-        ))];
-        engine.apply_hub_events_with_catalog(&ev_dup, &catalog, 1_002);
-        assert!(tracker.plan_updates(&ev_dup, &engine, &catalog).is_empty());
-
-        // 3. Explicit --conversation flag resolves without DB lookup.
-        let pane_flag = Uuid::new_v4();
-        let ev_flag = vec![HubEvent::TerminalUpserted(make_term(
-            host,
-            epoch,
-            pane_flag,
-            Some(TerminalProcessInfo {
-                pid: 502,
-                executable: "agy".to_owned(),
-                argv: vec![
-                    "agy".to_owned(),
-                    "--conversation".to_owned(),
-                    "conv-flag-1".to_owned(),
-                ],
-                cwd: Some("/work/other".to_owned()),
-            }),
-            Some(("agy", "")),
-            None,
-        ))];
-        engine.apply_hub_events_with_catalog(&ev_flag, &catalog, 1_003);
-        let flag_actions = tracker.plan_updates(&ev_flag, &engine, &catalog);
-        assert_eq!(flag_actions.len(), 1);
-        match &flag_actions[0] {
-            PaneResumeAction::Register(req) => {
-                assert_eq!(req.argv, vec!["agy", "--resume", "conv-flag-1"]);
-            }
-            _ => panic!("expected Register action"),
-        }
-
-        // 4. Windows file:///C:/ URI matches case-insensitively.
-        assert_eq!(
-            lookup_antigravity_unique_conversation(
-                &db_path,
-                Some(&scratch),
-                "Win Chat",
-                r"C:\Users\dev\my repo",
-            )
-            .as_deref(),
-            Some("conv-win")
-        );
-
-        // Ensure temp scratch subdirs are cleaned up.
-        let leftover: Vec<_> = fs::read_dir(&scratch).unwrap().collect();
-        assert!(leftover.is_empty(), "temp sqlite copies should be cleaned");
-
-        // Restore write permission so tempdir cleanup succeeds.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&agy_dir, fs::Permissions::from_mode(0o755));
-            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644));
-        }
-    }
-
-    #[test]
-    fn codex_picks_highest_state_db_and_ignores_resume_last() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("home");
-        let scratch = temp.path().join("scratch");
-        let codex_dir = home.join(".codex");
-        fs::create_dir_all(&codex_dir).unwrap();
-        fs::create_dir_all(&scratch).unwrap();
-
-        // Older state_4.sqlite should be ignored in favor of state_5.sqlite.
-        {
-            let conn = Connection::open(codex_dir.join("state_4.sqlite")).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0);
-                 INSERT INTO threads VALUES ('old-thread', '/work/codex', 'Codex Task', 0);",
-            )
-            .unwrap();
-        }
-        {
-            let conn = Connection::open(codex_dir.join("state_5.sqlite")).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0);
-                 INSERT INTO threads VALUES
-                     ('thr-new', '/work/codex', 'Codex Task', 0),
-                     ('thr-arch', '/work/codex', 'Codex Task', 1),
-                     ('thr-dup-1', '/work/codex', 'Ambiguous', 0),
-                     ('thr-dup-2', '/work/codex', 'Ambiguous', 0);",
-            )
-            .unwrap();
-        }
-
-        let catalog = ProviderCatalog::default();
-        let mut engine = AgentStateEngine::default();
-        let mut tracker = PaneResumeTracker::with_paths(Some(home), Some(scratch), None);
-        let host = Uuid::new_v4();
-        let epoch = Uuid::new_v4();
         engine.apply_hub_events_with_catalog(
             &[HubEvent::HostStateChanged(make_local_host(host, epoch))],
             &catalog,
             1_000,
         );
 
-        // Highest state DB unique match registers `codex resume thr-new`.
-        let pane1 = Uuid::new_v4();
-        let ev1 = vec![HubEvent::TerminalUpserted(make_term(
+        // 1. Antigravity `--conversation` argv resolves without any disk lookup.
+        let pane_agy_flag = Uuid::new_v4();
+        let ev_agy_flag = vec![HubEvent::TerminalUpserted(make_term(
             host,
             epoch,
-            pane1,
+            pane_agy_flag,
+            Some(TerminalProcessInfo {
+                pid: 500,
+                executable: "agy".to_owned(),
+                argv: vec![
+                    "agy".to_owned(),
+                    "--conversation".to_owned(),
+                    "conv-flag-1".to_owned(),
+                ],
+                cwd: Some("/work/my repo".to_owned()),
+            }),
+            Some(("agy", "Working")),
+            None,
+        ))];
+        engine.apply_hub_events_with_catalog(&ev_agy_flag, &catalog, 1_001);
+        let agy_actions = tracker.plan_updates(&ev_agy_flag, &engine, &catalog);
+        assert_eq!(agy_actions.len(), 1);
+        match &agy_actions[0] {
+            PaneResumeAction::Register(req) => {
+                assert_eq!(req.argv, vec!["agy", "--resume", "conv-flag-1"]);
+                assert_eq!(req.cwd.as_deref(), Some("/work/my repo"));
+            }
+            _ => panic!("expected Register action"),
+        }
+
+        // 2. Antigravity without argv or SavedSession produces no action.
+        let pane_agy_plain = Uuid::new_v4();
+        let ev_agy_plain = vec![HubEvent::TerminalUpserted(make_term(
+            host,
+            epoch,
+            pane_agy_plain,
+            Some(TerminalProcessInfo {
+                pid: 501,
+                executable: "agy".to_owned(),
+                argv: vec!["agy".to_owned()],
+                cwd: Some("/work/my repo".to_owned()),
+            }),
+            Some(("agy", "Plain Chat")),
+            None,
+        ))];
+        engine.apply_hub_events_with_catalog(&ev_agy_plain, &catalog, 1_002);
+        assert!(
+            tracker
+                .plan_updates(&ev_agy_plain, &engine, &catalog)
+                .is_empty()
+        );
+
+        // 3. Codex `resume --full-auto <id>` extracts `<id>`, while `resume --last` is ignored.
+        let pane_codex = Uuid::new_v4();
+        let ev_codex = vec![HubEvent::TerminalUpserted(make_term(
+            host,
+            epoch,
+            pane_codex,
             Some(TerminalProcessInfo {
                 pid: 600,
                 executable: "codex".to_owned(),
-                argv: vec!["codex".to_owned()],
+                argv: vec![
+                    "codex".to_owned(),
+                    "resume".to_owned(),
+                    "--full-auto".to_owned(),
+                    "thr-explicit".to_owned(),
+                ],
                 cwd: Some("/work/codex".to_owned()),
             }),
             Some(("codex", "Codex Task")),
             None,
         ))];
-        engine.apply_hub_events_with_catalog(&ev1, &catalog, 1_001);
-        let actions = tracker.plan_updates(&ev1, &engine, &catalog);
-        assert_eq!(actions.len(), 1);
-        match &actions[0] {
+        engine.apply_hub_events_with_catalog(&ev_codex, &catalog, 1_003);
+        let codex_actions = tracker.plan_updates(&ev_codex, &engine, &catalog);
+        assert_eq!(codex_actions.len(), 1);
+        match &codex_actions[0] {
             PaneResumeAction::Register(req) => {
-                assert_eq!(req.argv, vec!["codex", "resume", "thr-new"]);
+                assert_eq!(req.argv, vec!["codex", "resume", "thr-explicit"]);
             }
             _ => panic!("expected Register action"),
         }
 
-        // Ambiguous match leaves native OSC 7577 fallback untouched.
-        let pane2 = Uuid::new_v4();
-        let ev2 = vec![HubEvent::TerminalUpserted(make_term(
+        // 4. Codex verified SavedSession fallback resolves when argv has no session id.
+        let pane_codex_saved = Uuid::new_v4();
+        let mut codex_saved_term = make_term(
             host,
             epoch,
-            pane2,
+            pane_codex_saved,
             Some(TerminalProcessInfo {
                 pid: 601,
                 executable: "codex".to_owned(),
                 argv: vec!["codex".to_owned()],
                 cwd: Some("/work/codex".to_owned()),
             }),
-            Some(("codex", "Ambiguous")),
+            Some(("codex", "Saved Task")),
             None,
-        ))];
-        engine.apply_hub_events_with_catalog(&ev2, &catalog, 1_002);
-        assert!(tracker.plan_updates(&ev2, &engine, &catalog).is_empty());
+        );
+        if let Some(status) = codex_saved_term.program_status.as_mut() {
+            status.session_id = Some("thr-saved".to_owned());
+        }
+        let ev_codex_saved = vec![HubEvent::TerminalUpserted(codex_saved_term)];
+        engine.apply_hub_events_with_catalog(&ev_codex_saved, &catalog, 1_004);
+        let codex_saved_actions = tracker.plan_updates(&ev_codex_saved, &engine, &catalog);
+        assert_eq!(codex_saved_actions.len(), 1);
+        match &codex_saved_actions[0] {
+            PaneResumeAction::Register(req) => {
+                assert_eq!(req.argv, vec!["codex", "resume", "thr-saved"]);
+            }
+            _ => panic!("expected Register action"),
+        }
 
-        // `codex resume --last` does not parse `--last` as an id.
         assert_eq!(
             extract_codex_resume_id(&["codex".into(), "resume".into(), "--last".into()]),
             None
         );
-        assert_eq!(
-            extract_codex_resume_id(&[
-                "codex".into(),
-                "resume".into(),
-                "--full-auto".into(),
-                "thr-explicit".into()
-            ])
-            .as_deref(),
-            Some("thr-explicit")
-        );
     }
 
     #[test]
-    fn remote_host_skips_local_fs_and_child_tool_keeps_registration() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("home");
-        let scratch = temp.path().join("scratch");
-        let sessions_dir = home.join(".claude").join("sessions");
-        fs::create_dir_all(&sessions_dir).unwrap();
-        fs::create_dir_all(&scratch).unwrap();
-        fs::write(
-            sessions_dir.join("777.json"),
-            r#"{"pid":777,"sessionId":"local_only_session","cwd":"/local"}"#,
-        )
-        .unwrap();
-
+    fn nested_remote_skips_tracking_and_child_tool_keeps_registration() {
         let catalog = ProviderCatalog::default();
         let mut engine = AgentStateEngine::default();
-        let mut tracker = PaneResumeTracker::with_paths(
-            Some(home),
-            Some(scratch),
-            Some("my-workstation".to_owned()),
-        );
+        let mut tracker = PaneResumeTracker::default();
 
         let remote_host = Uuid::new_v4();
         let remote_epoch = Uuid::new_v4();
@@ -1353,28 +751,7 @@ mod tests {
             1_000,
         );
 
-        // Remote host must NOT read local 777.json.
-        let remote_ev = vec![HubEvent::TerminalUpserted(make_term(
-            remote_host,
-            remote_epoch,
-            remote_pane,
-            Some(TerminalProcessInfo {
-                pid: 777,
-                executable: "claude".to_owned(),
-                argv: vec!["claude".to_owned()],
-                cwd: Some("/remote".to_owned()),
-            }),
-            Some(("claude", "Remote")),
-            None,
-        ))];
-        engine.apply_hub_events_with_catalog(&remote_ev, &catalog, 1_001);
-        assert!(
-            tracker
-                .plan_updates(&remote_ev, &engine, &catalog)
-                .is_empty()
-        );
-
-        // Remote host STILL supports in-band argv resolution.
+        // Remote host supports in-band argv resolution.
         let remote_argv_ev = vec![HubEvent::TerminalUpserted(make_term(
             remote_host,
             remote_epoch,
