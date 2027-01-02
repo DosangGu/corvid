@@ -114,6 +114,11 @@ jobs:
       - name: Workspace lints
         if: inputs.qualify
         run: cargo clippy --locked --release --target ${{ matrix.desktop }} --workspace --all-targets -- -D warnings
+      - name: Workspace rustdoc
+        if: inputs.qualify && matrix.runner == 'ubuntu-latest'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --release --target ${{ matrix.desktop }} --workspace --no-deps
       - name: Linux interactive TTY and shell lifecycle
         if: inputs.qualify
         timeout-minutes: 10

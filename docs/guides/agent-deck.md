@@ -290,8 +290,8 @@ Native OS notifications, sound, 1-hour pause/resume, and click-to-focus routing 
 
 ## Assets and source map
 
-- [`src/standalone/desktop.rs`](../../plugins/agent-deck/src/standalone/desktop.rs): Desktop launch and focus adapter.
-- [`src/standalone/connection.rs`](../../plugins/agent-deck/src/standalone/connection.rs), `src/runtime/parent.rs`: private activation/registration protocol.
+- [`src/runtime/mod.rs`](../../plugins/agent-deck/src/runtime/mod.rs): Desktop ExtensionHost/Hub runtime client, focus requests, and lifecycle loop.
+- [`src/runtime/ai_agents_client.rs`](../../plugins/agent-deck/src/runtime/ai_agents_client.rs), [`src/runtime/sdk_projection.rs`](../../plugins/agent-deck/src/runtime/sdk_projection.rs): `ai.agents.v1` service client and slot projection.
 - [`src/runtime/background/mod.rs`](../../plugins/agent-deck/src/runtime/background/mod.rs): background unseen-attention tracking for tray/menu-bar status icon updates.
 - [Shell](../../plugins/agent-deck/src/shell/mod.rs) and [UI](../../plugins/agent-deck/src/ui/mod.rs): native window or panel handling, GPUI content, and view controls.
 - [Agent Deck core](../../plugins/agent-deck/src/deck_core/mod.rs): grid choices, gesture capture, action tracking, and the native status-icon contract.
