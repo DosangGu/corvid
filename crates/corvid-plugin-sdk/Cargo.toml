@@ -31,6 +31,7 @@ corvid-async = { workspace = true, optional = true }
 corvid-extension-host = { workspace = true, default-features = false }
 corvid-hub = { workspace = true, default-features = false }
 corvid-protocol = { workspace = true, default-features = false }
+corvid-ui-schema.workspace = true
 corvid-wasm-abi = { workspace = true, optional = true }
 prost.workspace = true
 serde = { workspace = true, features = ["derive"] }

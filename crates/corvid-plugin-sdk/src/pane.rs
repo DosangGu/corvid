@@ -1,21 +1,36 @@
 pub use corvid_extension_host::{FILE_VIEWER_VIEW_KIND, FileViewerState};
+#[cfg(feature = "native")]
 use corvid_extension_host::{PluginSurfaceShm, SurfaceLayout};
+#[cfg(any(feature = "native", feature = "wasm"))]
 use corvid_protocol::wire::envelope::Body;
+#[cfg(any(feature = "native", feature = "wasm"))]
 use corvid_protocol::wire::pane_host_request::Action as WireHostAction;
+#[cfg(any(feature = "native", feature = "wasm"))]
 use corvid_protocol::wire::pane_input_event::Kind as WireInputKind;
+#[cfg(any(feature = "native", feature = "wasm"))]
+use corvid_protocol::wire::present_ui_tree::Update as WireUiTreeUpdate;
+#[cfg(any(feature = "native", feature = "wasm"))]
 use corvid_protocol::wire::{
-    AttachPluginPane, ConfigurePaneSurface, OpenPluginPane, PaneArrangeTab,
-    PaneCursorShape as WireCursorShape, PaneHostRequest, PaneOpenTarget as WireOpenTarget,
-    PanePixelRect as WirePixelRect, PanePointerButton as WirePointerButton,
-    PanePointerKind as WirePointerKind, PaneSetClipboard, PaneSetTabAutoTitle, PaneSurfaceAttached,
-    PaneSurfaceTransport as WireTransport, PaneTabArrangeAction as WireTabArrangeAction,
-    PaneThemePalette as WireTheme, PaneUpdateMeta, PresentPaneFrame,
+    AttachPluginPane, ConfigurePaneSurface, OpenPluginPane, PaneHostRequest,
+    PaneOpenTarget as WireOpenTarget, PanePixelRect as WirePixelRect,
+    PanePointerButton as WirePointerButton, PanePointerKind as WirePointerKind, PaneSetClipboard,
+    PaneSurfaceTransport as WireTransport, PaneThemePalette as WireTheme, PaneUpdateMeta,
+    PresentUiTree,
+};
+#[cfg(feature = "native")]
+use corvid_protocol::wire::{
+    PaneArrangeTab, PaneCursorShape as WireCursorShape, PaneSetTabAutoTitle, PaneSurfaceAttached,
+    PaneTabArrangeAction as WireTabArrangeAction, PresentPaneFrame,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(any(feature = "native", feature = "wasm"))]
+use crate::codec::unexpected_reply;
+#[cfg(any(feature = "native", feature = "wasm"))]
 use crate::error::SdkError;
-use crate::host::{HostClient, decode_unit, unexpected_reply};
+#[cfg(feature = "native")]
+use crate::{codec::decode_unit, host::HostClient};
 
 pub const PANE_MOD_SHIFT: u32 = 1 << 0;
 pub const PANE_MOD_CTRL: u32 = 1 << 1;
@@ -81,6 +96,7 @@ pub struct PanePixelRect {
     pub height: u32,
 }
 
+#[cfg(any(feature = "native", feature = "wasm"))]
 impl From<PanePixelRect> for WirePixelRect {
     fn from(rect: PanePixelRect) -> Self {
         Self {
@@ -110,6 +126,7 @@ pub enum PaneCursorShape {
 #[serde(rename_all = "snake_case")]
 pub enum PaneSurfaceTransport {
     ShmDoubleBufferBgra8,
+    DeclarativeUi,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -250,11 +267,16 @@ pub enum PaneHostEvent {
         instance_id: Uuid,
         event: PaneInput,
     },
+    UiAction {
+        instance_id: Uuid,
+        action: corvid_ui_schema::UiAction,
+    },
     Detached {
         instance_id: Uuid,
     },
 }
 
+#[cfg(feature = "native")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PresentOptions {
     pub dirty_rects: Vec<PanePixelRect>,
@@ -264,6 +286,7 @@ pub struct PresentOptions {
 }
 
 /// Framework-neutral double-buffered BGRA8 offscreen surface wrapper.
+#[cfg(feature = "native")]
 pub struct PaneSurface {
     instance_id: Uuid,
     generation: u64,
@@ -277,6 +300,7 @@ pub struct PaneSurface {
     in_flight_frame: Option<u64>,
 }
 
+#[cfg(feature = "native")]
 impl PaneSurface {
     pub fn new(instance_id: Uuid) -> Self {
         Self {
@@ -437,39 +461,40 @@ impl PaneSurface {
     }
 }
 
+#[cfg(feature = "native")]
 impl HostClient {
-    fn open_plugin_pane_body(request: OpenPluginPaneRequest) -> Body {
-        let target = match request.target {
-            PaneOpenTarget::NewTab => WireOpenTarget::NewTab as i32,
-            PaneOpenTarget::SplitHorizontal => WireOpenTarget::SplitHorizontal as i32,
-            PaneOpenTarget::SplitVertical => WireOpenTarget::SplitVertical as i32,
-            PaneOpenTarget::ReuseOrSplit => WireOpenTarget::ReuseOrSplit as i32,
-        };
-        Body::OpenPluginPane(OpenPluginPane {
-            view_kind: request.view_kind,
-            title: request.title,
-            state_json: request.state_json,
-            target,
-            host_id: request.host_id.map(|id| id.to_string()),
-            workspace_id: request.workspace_id.map(|id| id.to_string()),
-            focus: request.focus,
-            source_pane_id: request.source_pane_id.map(|id| id.to_string()),
-            target_plugin_id: request.target_plugin_id,
-        })
+    pub fn present_ui_tree(
+        &self,
+        instance_id: Uuid,
+        revision: u64,
+        tree: &corvid_ui_schema::UiTree,
+    ) -> Result<(), SdkError> {
+        let body = present_ui_tree_body(instance_id, revision, tree)?;
+        self.call_rpc_sync(body, decode_unit)
+    }
+
+    pub async fn present_ui_tree_async(
+        &self,
+        instance_id: Uuid,
+        revision: u64,
+        tree: &corvid_ui_schema::UiTree,
+    ) -> Result<(), SdkError> {
+        let body = present_ui_tree_body(instance_id, revision, tree)?;
+        self.call_rpc_async(body, decode_unit).await
     }
 
     pub fn open_plugin_pane(
         &self,
         request: OpenPluginPaneRequest,
     ) -> Result<OpenedPluginPane, SdkError> {
-        self.call_rpc_sync(Self::open_plugin_pane_body(request), decode_opened_pane)
+        self.call_rpc_sync(open_plugin_pane_body(request), decode_opened_pane)
     }
 
     pub async fn open_plugin_pane_async(
         &self,
         request: OpenPluginPaneRequest,
     ) -> Result<OpenedPluginPane, SdkError> {
-        self.call_rpc_async(Self::open_plugin_pane_body(request), decode_opened_pane)
+        self.call_rpc_async(open_plugin_pane_body(request), decode_opened_pane)
             .await
     }
 
@@ -557,16 +582,9 @@ impl HostClient {
         .await
     }
 
-    fn set_clipboard_body(instance_id: Uuid, text: String) -> Body {
-        Body::PaneHostRequest(PaneHostRequest {
-            instance_id: instance_id.to_string(),
-            action: Some(WireHostAction::SetClipboard(PaneSetClipboard { text })),
-        })
-    }
-
     pub fn set_pane_clipboard(&self, instance_id: Uuid, text: String) -> Result<(), SdkError> {
         self.call_rpc_sync(
-            Self::set_clipboard_body(instance_id, text),
+            set_clipboard_body(instance_id, text),
             decode_pane_host_response,
         )
     }
@@ -577,44 +595,10 @@ impl HostClient {
         text: String,
     ) -> Result<(), SdkError> {
         self.call_rpc_async(
-            Self::set_clipboard_body(instance_id, text),
+            set_clipboard_body(instance_id, text),
             decode_pane_host_response,
         )
         .await
-    }
-
-    fn update_meta_body(
-        instance_id: Uuid,
-        title: Option<Option<String>>,
-        state_json: Option<Option<String>>,
-        status_summary: Option<Option<String>>,
-    ) -> Body {
-        let (title_val, clear_title) = match title {
-            Some(Some(t)) => (Some(t), false),
-            Some(None) => (None, true),
-            None => (None, false),
-        };
-        let (state_val, clear_state_json) = match state_json {
-            Some(Some(s)) => (Some(s), false),
-            Some(None) => (None, true),
-            None => (None, false),
-        };
-        let (summary_val, clear_status_summary) = match status_summary {
-            Some(Some(s)) => (Some(s), false),
-            Some(None) => (None, true),
-            None => (None, false),
-        };
-        Body::PaneHostRequest(PaneHostRequest {
-            instance_id: instance_id.to_string(),
-            action: Some(WireHostAction::UpdateMeta(PaneUpdateMeta {
-                title: title_val,
-                state_json: state_val,
-                status_summary: summary_val,
-                clear_title,
-                clear_state_json,
-                clear_status_summary,
-            })),
-        })
     }
 
     pub fn update_pane_meta(
@@ -625,7 +609,7 @@ impl HostClient {
         status_summary: Option<Option<String>>,
     ) -> Result<(), SdkError> {
         self.call_rpc_sync(
-            Self::update_meta_body(instance_id, title, state_json, status_summary),
+            update_meta_body(instance_id, title, state_json, status_summary),
             decode_pane_host_response,
         )
     }
@@ -638,7 +622,7 @@ impl HostClient {
         status_summary: Option<Option<String>>,
     ) -> Result<(), SdkError> {
         self.call_rpc_async(
-            Self::update_meta_body(instance_id, title, state_json, status_summary),
+            update_meta_body(instance_id, title, state_json, status_summary),
             decode_pane_host_response,
         )
         .await
@@ -718,7 +702,89 @@ impl HostClient {
     }
 }
 
-fn decode_opened_pane(body: Body) -> Result<OpenedPluginPane, SdkError> {
+#[cfg(any(feature = "native", feature = "wasm"))]
+pub(crate) fn open_plugin_pane_body(request: OpenPluginPaneRequest) -> Body {
+    let target = match request.target {
+        PaneOpenTarget::NewTab => WireOpenTarget::NewTab as i32,
+        PaneOpenTarget::SplitHorizontal => WireOpenTarget::SplitHorizontal as i32,
+        PaneOpenTarget::SplitVertical => WireOpenTarget::SplitVertical as i32,
+        PaneOpenTarget::ReuseOrSplit => WireOpenTarget::ReuseOrSplit as i32,
+    };
+    Body::OpenPluginPane(OpenPluginPane {
+        view_kind: request.view_kind,
+        title: request.title,
+        state_json: request.state_json,
+        target,
+        host_id: request.host_id.map(|id| id.to_string()),
+        workspace_id: request.workspace_id.map(|id| id.to_string()),
+        focus: request.focus,
+        source_pane_id: request.source_pane_id.map(|id| id.to_string()),
+        target_plugin_id: request.target_plugin_id,
+    })
+}
+
+#[cfg(any(feature = "native", feature = "wasm"))]
+pub(crate) fn present_ui_tree_body(
+    instance_id: Uuid,
+    revision: u64,
+    tree: &corvid_ui_schema::UiTree,
+) -> Result<Body, SdkError> {
+    let full_tree_json = tree
+        .to_validated_json()
+        .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
+    Ok(Body::PresentUiTree(PresentUiTree {
+        instance_id: instance_id.to_string(),
+        revision,
+        update: Some(WireUiTreeUpdate::FullTreeJson(full_tree_json)),
+        status_summary: tree.status_summary.clone(),
+    }))
+}
+
+#[cfg(any(feature = "native", feature = "wasm"))]
+pub(crate) fn set_clipboard_body(instance_id: Uuid, text: String) -> Body {
+    Body::PaneHostRequest(PaneHostRequest {
+        instance_id: instance_id.to_string(),
+        action: Some(WireHostAction::SetClipboard(PaneSetClipboard { text })),
+    })
+}
+
+#[cfg(any(feature = "native", feature = "wasm"))]
+pub(crate) fn update_meta_body(
+    instance_id: Uuid,
+    title: Option<Option<String>>,
+    state_json: Option<Option<String>>,
+    status_summary: Option<Option<String>>,
+) -> Body {
+    let (title_val, clear_title) = match title {
+        Some(Some(t)) => (Some(t), false),
+        Some(None) => (None, true),
+        None => (None, false),
+    };
+    let (state_val, clear_state_json) = match state_json {
+        Some(Some(s)) => (Some(s), false),
+        Some(None) => (None, true),
+        None => (None, false),
+    };
+    let (summary_val, clear_status_summary) = match status_summary {
+        Some(Some(s)) => (Some(s), false),
+        Some(None) => (None, true),
+        None => (None, false),
+    };
+    Body::PaneHostRequest(PaneHostRequest {
+        instance_id: instance_id.to_string(),
+        action: Some(WireHostAction::UpdateMeta(PaneUpdateMeta {
+            title: title_val,
+            state_json: state_val,
+            status_summary: summary_val,
+            clear_title,
+            clear_state_json,
+            clear_status_summary,
+        })),
+    })
+}
+
+#[cfg(any(feature = "native", feature = "wasm"))]
+pub(crate) fn decode_opened_pane(body: Body) -> Result<OpenedPluginPane, SdkError> {
     match body {
         Body::PluginPaneOpened(opened) => Ok(OpenedPluginPane {
             pane_id: Uuid::parse_str(&opened.pane_id)
@@ -734,13 +800,15 @@ fn decode_opened_pane(body: Body) -> Result<OpenedPluginPane, SdkError> {
     }
 }
 
-fn decode_pane_host_response(body: Body) -> Result<(), SdkError> {
+#[cfg(any(feature = "native", feature = "wasm"))]
+pub(crate) fn decode_pane_host_response(body: Body) -> Result<(), SdkError> {
     match body {
         Body::PaneHostResponse(_) => Ok(()),
         other => Err(unexpected_reply("PaneHostResponse", other)),
     }
 }
 
+#[cfg(any(feature = "native", feature = "wasm"))]
 fn theme_from_wire(theme: WireTheme) -> PaneThemePalette {
     PaneThemePalette {
         background_rgb: theme.background_rgb,
@@ -753,6 +821,7 @@ fn theme_from_wire(theme: WireTheme) -> PaneThemePalette {
     }
 }
 
+#[cfg(any(feature = "native", feature = "wasm"))]
 pub(crate) fn decode_pane_host_event(body: Body) -> Option<PaneHostEvent> {
     match body {
         Body::AttachPluginPane(AttachPluginPane {
@@ -797,6 +866,7 @@ pub(crate) fn decode_pane_host_event(body: Body) -> Option<PaneHostEvent> {
         }) => {
             let transport = match WireTransport::try_from(transport).ok()? {
                 WireTransport::ShmDoubleBufferBgra8 => PaneSurfaceTransport::ShmDoubleBufferBgra8,
+                WireTransport::DeclarativeUi => PaneSurfaceTransport::DeclarativeUi,
                 WireTransport::Unspecified => return None,
             };
             Some(PaneHostEvent::ConfigureSurface(PaneSurfaceConfig {
@@ -822,6 +892,14 @@ pub(crate) fn decode_pane_host_event(body: Body) -> Option<PaneHostEvent> {
         Body::DetachPluginPane(detach) => Some(PaneHostEvent::Detached {
             instance_id: Uuid::parse_str(&detach.instance_id).ok()?,
         }),
+        Body::UiActionEvent(ev) => {
+            let instance_id = Uuid::parse_str(&ev.instance_id).ok()?;
+            let action = corvid_ui_schema::UiAction::from_validated_json(&ev.action_json).ok()?;
+            Some(PaneHostEvent::UiAction {
+                instance_id,
+                action,
+            })
+        }
         Body::PaneInputEvent(input) => {
             let instance_id = Uuid::parse_str(&input.instance_id).ok()?;
             let event = match input.kind? {

@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::pane_host_request::Action as PaneHostAction;
+use corvid_protocol::wire::present_ui_tree::Update as UiTreeUpdate;
 use corvid_protocol::wire::{
     AttachPluginPane, ConfigurePaneSurface, DetachPluginPane, OpenPluginPane, PaneCursorShape,
     PaneFrameAck, PaneHostRequest, PaneHostResponse, PaneInputEvent, PaneOpenTarget,
-    PaneSurfaceAttached, PaneTabArrangeAction, Pong, PresentPaneFrame,
+    PaneSurfaceAttached, PaneTabArrangeAction, Pong, PresentPaneFrame, PresentUiTree,
+    UiActionEvent,
 };
 use corvid_protocol::{
     MAX_PLUGIN_PANE_DIRTY_RECTS, ProtocolFault, valid_clipboard_text, valid_pane_pixel_rect,
@@ -89,6 +91,7 @@ impl ExtensionServerHandle {
                 width_px: req.width_px,
                 height_px: req.height_px,
                 in_flight_frame: None,
+                last_ui_revision: 0,
             };
             tx.try_send(OutboundCommand::AttachPluginPane(req))
                 .map_err(|_| ProtocolFault::new("Overloaded", "plugin outbound queue full"))?;
@@ -546,6 +549,116 @@ pub(super) fn present_pane_frame(ctx: &RpcContext<'_>, frame: PresentPaneFrame) 
             .try_send(ExtensionHostEvent::PaneFramePresented {
                 plugin_id: pid,
                 frame,
+            });
+        inner.bump_events();
+        None
+    });
+    err.map(|b| *b).or(Some(Body::Pong(Pong {})))
+}
+
+impl ExtensionServerHandle {
+    pub fn send_ui_action(
+        &self,
+        plugin_id: &str,
+        instance_id: Uuid,
+        action: &corvid_ui_schema::UiAction,
+    ) -> Result<(), ProtocolFault> {
+        let action_json = action
+            .to_validated_json()
+            .map_err(|err| ProtocolFault::new("InvalidArgument", &err.to_string()))?;
+        let pid = plugin_id.to_owned();
+        let ev = UiActionEvent {
+            instance_id: instance_id.to_string(),
+            action_json,
+        };
+        self.with_state(move |inner| {
+            let Some(peer) = inner.peers.get(&pid) else {
+                return Err(ProtocolFault::new(
+                    "PluginUnavailable",
+                    "plugin peer is not connected",
+                ));
+            };
+            let peer_gen = peer.generation();
+            let tx = peer.tx.clone();
+            let Some(state) = inner.mounted_panes.get(&instance_id) else {
+                return Err(ProtocolFault::new(
+                    "NotFound",
+                    "pane instance is not mounted",
+                ));
+            };
+            if state.plugin_id != pid || state.peer_generation != peer_gen {
+                return Err(ProtocolFault::new(
+                    "Unauthorized",
+                    "pane instance belongs to another plugin session",
+                ));
+            }
+            tx.try_send(OutboundCommand::UiActionEvent(ev))
+                .map_err(|_| ProtocolFault::new("Overloaded", "plugin outbound queue full"))
+        })
+    }
+}
+
+pub(super) fn present_ui_tree(ctx: &RpcContext<'_>, req: PresentUiTree) -> Option<Body> {
+    if let Err(body) = ctx.require_permission(
+        PluginPermission::UiPane,
+        "session was not granted ui.pane permission",
+    ) {
+        return Some(*body);
+    }
+    let instance_id = match parse_uuid(&req.instance_id, "instance_id") {
+        Ok(id) => id,
+        Err(body) => return Some(*body),
+    };
+    if req.revision == 0
+        || req
+            .status_summary
+            .as_deref()
+            .is_some_and(|s| !valid_pane_status_summary(s))
+    {
+        return Some(fault_body(
+            "InvalidArgument",
+            "invalid PresentUiTree payload",
+        ));
+    }
+    let Some(UiTreeUpdate::FullTreeJson(tree_bytes)) = req.update else {
+        return Some(fault_body(
+            "InvalidArgument",
+            "PresentUiTree missing full_tree_json payload",
+        ));
+    };
+    let tree = match corvid_ui_schema::UiTree::from_validated_json(&tree_bytes) {
+        Ok(tree) => tree,
+        Err(err) => return Some(fault_body("InvalidArgument", &err.to_string())),
+    };
+
+    let pid = ctx.plugin_id.to_owned();
+    let peer_gen = ctx.generation;
+    let status_summary = req.status_summary;
+    let err = ctx.handle.with_state(move |inner| {
+        let Some(state) = inner.mounted_panes.get_mut(&instance_id) else {
+            return Some(err_body("NotFound", "pane instance is not mounted"));
+        };
+        if state.plugin_id != pid || state.peer_generation != peer_gen {
+            return Some(err_body(
+                "Unauthorized",
+                "pane instance does not belong to this session",
+            ));
+        }
+        if req.revision <= state.last_ui_revision {
+            return Some(err_body(
+                "StaleRoute",
+                "UI tree revision must increase monotonically",
+            ));
+        }
+        state.last_ui_revision = req.revision;
+        let _ = inner
+            .events_tx
+            .try_send(ExtensionHostEvent::PaneUiTreePresented {
+                plugin_id: pid,
+                instance_id,
+                revision: req.revision,
+                tree,
+                status_summary,
             });
         inner.bump_events();
         None

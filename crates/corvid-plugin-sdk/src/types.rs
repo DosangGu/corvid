@@ -244,7 +244,6 @@ pub enum HostEvent {
         host_id: Option<Uuid>,
     },
     HubEvents(Vec<HubEvent>),
-    #[cfg(feature = "native")]
     Pane(crate::pane::PaneHostEvent),
 }
 

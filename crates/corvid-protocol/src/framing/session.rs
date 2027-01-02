@@ -298,6 +298,7 @@ impl Session {
                 | Body::OpenPluginPane(_)
                 | Body::PaneSurfaceAttached(_)
                 | Body::PresentPaneFrame(_)
+                | Body::PresentUiTree(_)
                 | Body::PaneHostRequest(_)
                 | Body::RequestSessionRestore(_)
                 | Body::PluginStorageGet(_)

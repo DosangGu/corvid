@@ -30,6 +30,7 @@ plugin-runtime = [
     "dep:corvid-async",
     "dep:corvid-hub",
     "dep:corvid-sandbox",
+    "dep:corvid-ui-schema",
     "dep:corvid-wasm-abi",
     "dep:nix",
     "corvid-protocol/compio",
@@ -44,6 +45,7 @@ corvid-async = { workspace = true, optional = true }
 corvid-hub = { workspace = true, optional = true }
 corvid-protocol = { workspace = true, default-features = false }
 corvid-sandbox = { workspace = true, optional = true }
+corvid-ui-schema = { workspace = true, optional = true }
 corvid-wasm-abi = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }

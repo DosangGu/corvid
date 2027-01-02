@@ -7,9 +7,9 @@ pub mod error;
 pub mod host;
 #[cfg(feature = "native")]
 pub mod hub;
-#[cfg(feature = "native")]
 pub mod pane;
 pub mod types;
+pub mod ui;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
@@ -20,14 +20,14 @@ pub use error::SdkError;
 pub use host::{HostClient, HostEventReceiver};
 #[cfg(feature = "native")]
 pub use hub::{HubClient, HubServiceEvent, HubServiceSubscription, HubSubscription};
-#[cfg(feature = "native")]
 pub use pane::{
     FILE_VIEWER_VIEW_KIND, FileViewerState, OpenPluginPaneRequest, OpenedPluginPane, PANE_MOD_ALT,
     PANE_MOD_CTRL, PANE_MOD_META, PANE_MOD_SHIFT, PaneAttachInfo, PaneCursorShape, PaneHostEvent,
     PaneInput, PaneModifiers, PaneOpenTarget, PanePixelRect, PanePointerButton, PanePointerKind,
-    PaneSurface, PaneSurfaceConfig, PaneSurfaceTransport, PaneTabArrangeAction, PaneThemePalette,
-    PresentOptions,
+    PaneSurfaceConfig, PaneSurfaceTransport, PaneTabArrangeAction, PaneThemePalette,
 };
+#[cfg(feature = "native")]
+pub use pane::{PaneSurface, PresentOptions};
 pub use types::{
     CapabilityBoundary, ClearPaneResumeRequest, ExecutionContextEntrySummary, FocusTarget,
     HostConnection, HostEvent, HostInfo, HttpHeader, HttpRequest, HttpResponse, HubEvent, HubTopic,

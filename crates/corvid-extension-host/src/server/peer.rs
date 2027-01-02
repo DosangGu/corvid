@@ -12,8 +12,9 @@ use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{InvokePluginAction, PluginRegistered, RetirePlugin};
 use corvid_protocol::{
     COMMAND_TIMEOUT, DESKTOP_FOCUS_TARGET_CAPABILITY, EXTENSION_CONFIG_READ_CAPABILITY,
-    EXTENSION_HOST_CAPABILITY, EXTENSION_PLUGIN_PANES_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY,
-    HUB_ACTIONS_CAPABILITY, HUB_EVENTS_CAPABILITY, PeerRole, ProtocolFault,
+    EXTENSION_DECLARATIVE_UI_CAPABILITY, EXTENSION_HOST_CAPABILITY,
+    EXTENSION_PLUGIN_PANES_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY, HUB_ACTIONS_CAPABILITY,
+    HUB_EVENTS_CAPABILITY, PeerRole, ProtocolFault,
 };
 use uuid::Uuid;
 
@@ -44,6 +45,7 @@ pub(super) async fn serve_peer(
                 EXTENSION_HOST_CAPABILITY,
                 EXTENSION_SERVICE_BUS_CAPABILITY,
                 EXTENSION_PLUGIN_PANES_CAPABILITY,
+                EXTENSION_DECLARATIVE_UI_CAPABILITY,
                 EXTENSION_CONFIG_READ_CAPABILITY,
                 DESKTOP_FOCUS_TARGET_CAPABILITY,
                 HUB_EVENTS_CAPABILITY,
@@ -423,6 +425,7 @@ pub(super) async fn serve_peer(
                     OutboundCommand::ConfigurePaneSurface(cfg) => Body::ConfigurePaneSurface(cfg),
                     OutboundCommand::PaneFrameAck(ack) => Body::PaneFrameAck(ack),
                     OutboundCommand::PaneInputEvent(input) => Body::PaneInputEvent(input),
+                    OutboundCommand::UiActionEvent(ev) => Body::UiActionEvent(ev),
                 };
                 if send_reply(&session, &mut writer, Some(req_id), body)
                     .await

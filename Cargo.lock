@@ -1366,6 +1366,7 @@ dependencies = [
  "corvid-hub",
  "corvid-protocol",
  "corvid-sandbox",
+ "corvid-ui-schema",
  "corvid-wasm-abi",
  "flate2",
  "hex",
@@ -1437,6 +1438,7 @@ dependencies = [
  "corvid-extension-host",
  "corvid-hub",
  "corvid-protocol",
+ "corvid-ui-schema",
  "corvid-wasm-abi",
  "prost",
  "serde",
@@ -1513,6 +1515,15 @@ dependencies = [
  "uuid",
  "vt100",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "corvid-ui-schema"
+version = "0.26.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
