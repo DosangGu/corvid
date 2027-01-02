@@ -25,10 +25,12 @@ installer = [
 plugin-runtime = [
     "installer",
     "dep:async-channel",
+    "dep:base64",
     "dep:compio",
     "dep:corvid-async",
     "dep:corvid-hub",
     "dep:corvid-sandbox",
+    "dep:corvid-wasm-abi",
     "dep:nix",
     "corvid-protocol/compio",
 ]
@@ -36,11 +38,13 @@ plugin-runtime = [
 [dependencies]
 anyhow.workspace = true
 async-channel = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 compio = { workspace = true, optional = true }
 corvid-async = { workspace = true, optional = true }
 corvid-hub = { workspace = true, optional = true }
 corvid-protocol = { workspace = true, default-features = false }
 corvid-sandbox = { workspace = true, optional = true }
+corvid-wasm-abi = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 semver.workspace = true

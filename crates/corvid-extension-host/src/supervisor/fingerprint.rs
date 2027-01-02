@@ -4,9 +4,9 @@ use std::time::UNIX_EPOCH;
 
 use sha2::{Digest, Sha256};
 
-use crate::discovery::resolve_entrypoint;
+use crate::discovery::{resolve_entrypoint, resolve_wasm_entrypoint};
 use crate::manifest::MAX_PLUGINS;
-use crate::manifest::{MAX_MANIFEST_BYTES, PluginManifest};
+use crate::manifest::{MAX_MANIFEST_BYTES, PluginManifest, PluginRuntime};
 use crate::state::PluginStoreState;
 
 pub const FINGERPRINT_HASH_LIMIT_BYTES: u64 = 256 * 1024;
@@ -151,7 +151,10 @@ pub fn store_fingerprint(
                 .as_deref()
                 .and_then(|bytes| serde_json::from_slice::<PluginManifest>(bytes).ok())
                 .filter(|manifest| manifest.validate().is_ok())
-                .and_then(|manifest| resolve_entrypoint(&child, &manifest.entrypoint))
+                .and_then(|manifest| match manifest.runtime {
+                    PluginRuntime::Native => resolve_entrypoint(&child, &manifest.entrypoint),
+                    PluginRuntime::Wasm => resolve_wasm_entrypoint(&child, &manifest.entrypoint),
+                })
                 .and_then(|path| executable_fingerprint(&path, FINGERPRINT_HASH_LIMIT_BYTES));
 
             entries.push(PluginFingerprint {

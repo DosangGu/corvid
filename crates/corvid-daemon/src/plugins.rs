@@ -92,8 +92,8 @@ impl PluginBridge {
                 if plugin.manifest.kind.contains(&PluginKind::UiSurface) {
                     return None;
                 }
-                let runnable =
-                    plugin.executable.is_some() || inner.ext_handle.is_connected(&cmd.plugin_id);
+                let runnable = plugin.has_runnable_entrypoint()
+                    || inner.ext_handle.is_connected(&cmd.plugin_id);
                 if !runnable {
                     return None;
                 }
@@ -142,7 +142,7 @@ impl PluginBridge {
                 "Plugin '{plugin_id}' is a ui-surface plugin and cannot run in remote daemon scope."
             ));
         }
-        let runnable = plugin.executable.is_some() || inner.ext_handle.is_connected(plugin_id);
+        let runnable = plugin.has_runnable_entrypoint() || inner.ext_handle.is_connected(plugin_id);
         if !runnable {
             return Err(format!("Plugin '{plugin_id}' executable is unavailable."));
         }
