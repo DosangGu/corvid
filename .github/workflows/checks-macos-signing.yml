@@ -1,0 +1,24 @@
+name: Checks / macOS Signing
+
+on:
+  workflow_dispatch:
+    inputs:
+      require_wsl:
+        description: Fail if WSL 2 cannot boot on the Windows qualification runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-macos-signing-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    name: Signed release package and UI qualification
+    uses: ./.github/workflows/package-signed.yml
+    with:
+      require_wsl: ${{ inputs.require_wsl || false }}
+    secrets: inherit

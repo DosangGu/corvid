@@ -12,13 +12,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  qualify:
-    name: Release checks
+  source-packages:
+    name: Cargo source packages
     permissions:
       contents: read
-    uses: ./.github/workflows/checks-release.yml
-    with:
-      sign_macos: true
+    uses: ./.github/workflows/source-packages.yml
+
+  qualify:
+    needs: source-packages
+    name: Release package and UI qualification
+    permissions:
+      contents: read
+    uses: ./.github/workflows/package-signed.yml
     secrets: inherit
 
   publish:

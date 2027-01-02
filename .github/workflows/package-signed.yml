@@ -1,0 +1,301 @@
+name: Package Corvid (Signed)
+
+on:
+  workflow_call:
+    inputs:
+      require_wsl:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  MACOSX_DEPLOYMENT_TARGET: '15.0'
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 deploy/release.py validate
+      - run: python3 deploy/test_icons.py
+      - name: Install Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - run: cargo fmt --all -- --check
+
+  native:
+    needs: validate
+    uses: ./.github/workflows/native.yml
+    with:
+      package: true
+      # The installer jobs test the packaged UI on both qualification and tags.
+      qualify: &qualify ${{ github.event_name != 'push' || github.ref_type != 'tag' }}
+
+  sign-macos-runtime:
+    needs: native
+    environment: macos-signing
+    runs-on: >-
+      ${{
+        fromJSON(
+          (
+            vars.MACOS_SELF_HOSTED_ENABLED == 'true' &&
+            (github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && github.event.pull_request.head.repo.full_name == github.repository))
+          )
+          && '["self-hosted","macOS","ARM64","corvid-macos-ondemand"]'
+          || '"macos-latest"'
+        )
+      }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/macos-signing-setup
+        with:
+          cert-p12-base64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
+          cert-password: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          signing-identity: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          api-key-p8-base64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APPLE_API_ISSUER_ID }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runtime-aarch64-apple-darwin
+          path: target/raw-runtime
+      - name: Sign and notarize macOS runtime binaries
+        run: python3 deploy/macos_package.py --sign-binaries target/raw-runtime/corvid target/raw-runtime/corvidd
+      - name: Rebuild signed macOS runtime manifest
+        run: python3 deploy/package.py runtime --target aarch64-apple-darwin --binary target/raw-runtime/corvid --daemon target/raw-runtime/corvidd --output target/runtime
+      - name: Stage signed standalone macOS daemon asset
+        run: python3 deploy/package.py daemon-asset --target aarch64-apple-darwin --binary target/raw-runtime/corvidd --output target/dist
+      - name: Package signed macOS TUI
+        run: python3 deploy/package.py package --product tui --target aarch64-apple-darwin --runtime target/runtime --build target/raw-runtime --output target/dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-runtime-aarch64-apple-darwin
+          path: target/runtime/
+          retention-days: 3
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-tui-aarch64-apple-darwin
+          path: target/dist/
+          retention-days: 3
+          if-no-files-found: error
+      - uses: ./.github/actions/macos-signing-cleanup
+        if: always()
+
+  linux-installers:
+    needs: [native, sign-macos-runtime]
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            native: x86_64-unknown-linux-musl
+          - os: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-gnu
+            native: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-package-desktop
+        with:
+          target: ${{ matrix.target }}
+          native: ${{ matrix.native }}
+          qualify: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && 'true' || 'false' }}
+          sign: 'true'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: packaged-ui-failure-${{ matrix.target }}
+          path: target/platform-tests/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-${{ matrix.target }}
+          path: target/dist/
+          retention-days: 3
+          if-no-files-found: error
+
+  windows-installers:
+    needs: [native, sign-macos-runtime]
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            native: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            native: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/windows-package-desktop
+        with:
+          target: ${{ matrix.target }}
+          native: ${{ matrix.native }}
+          qualify: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && 'true' || 'false' }}
+          sign: 'true'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && matrix.target == 'x86_64-pc-windows-msvc' }}
+        with:
+          name: wsl-desktop-test-x86_64-pc-windows-msvc
+          path: target/wsl
+      - name: Download Alpine fixture for WSL 2
+        if: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && matrix.target == 'x86_64-pc-windows-msvc' }}
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $image = 'alpine-minirootfs-3.22.8-x86_64.tar.gz'
+          Invoke-WebRequest "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/$image" -OutFile target/wsl/rootfs.tar.gz -MaximumRetryCount 3
+          $expected = '2d7f46af9b7e86ad64ebeba3fe9b75b62dd5b259e708afb2ab21268f627696e5'
+          if ((Get-FileHash -Algorithm SHA256 target/wsl/rootfs.tar.gz).Hash -ne $expected) {
+            throw 'Alpine rootfs checksum mismatch'
+          }
+      - name: Boot a disposable WSL 2 distribution
+        id: wsl-probe
+        if: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && matrix.target == 'x86_64-pc-windows-msvc' }}
+        timeout-minutes: 4
+        continue-on-error: true
+        run: python tests/platform/windows/test_wsl.py --rootfs target/wsl/rootfs.tar.gz --probe
+      - name: Retry with a fresh WSL 2 distribution
+        id: wsl-retry
+        if: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && matrix.target == 'x86_64-pc-windows-msvc' && steps.wsl-probe.outcome == 'failure' }}
+        timeout-minutes: 4
+        continue-on-error: true
+        run: python tests/platform/windows/test_wsl.py --rootfs target/wsl/rootfs.tar.gz --probe
+      - name: Record unavailable WSL 2 environment
+        if: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && matrix.target == 'x86_64-pc-windows-msvc' && steps.wsl-probe.outcome != 'success' && steps.wsl-retry.outcome != 'success' }}
+        shell: pwsh
+        env:
+          CORVID_REQUIRE_WSL: ${{ inputs.require_wsl }}
+        run: |
+          'WSL 2 did not boot on this runner. Lifecycle qualification was skipped.' >> $env:GITHUB_STEP_SUMMARY
+          if ($env:CORVID_REQUIRE_WSL -eq 'true') { throw 'WSL 2 did not boot' }
+      - name: Verify WSL 2 installation and terminal handoff
+        if: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && matrix.target == 'x86_64-pc-windows-msvc' && (steps.wsl-probe.outcome == 'success' || steps.wsl-retry.outcome == 'success') }}
+        timeout-minutes: 10
+        run: python tests/platform/windows/test_wsl.py --rootfs target/wsl/rootfs.tar.gz --daemon target/runtimes/runtime-x86_64-unknown-linux-musl/corvidd --desktop-test target/wsl/corvid-desktop-test.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: packaged-ui-failure-${{ matrix.target }}
+          path: target/platform-tests/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-${{ matrix.target }}
+          path: target/dist/
+          retention-days: 3
+          if-no-files-found: error
+
+  macos-installers:
+    needs: [native, sign-macos-runtime]
+    environment: macos-signing
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            native: aarch64-apple-darwin
+    runs-on: >-
+      ${{
+        fromJSON(
+          (
+            vars.MACOS_SELF_HOSTED_ENABLED == 'true' &&
+            (github.event_name != 'pull_request' || (!github.event.pull_request.head.repo.fork && github.event.pull_request.head.repo.full_name == github.repository))
+          )
+          && '["self-hosted","macOS","ARM64","corvid-macos-ondemand"]'
+          || toJSON(matrix.os)
+        )
+      }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/macos-signing-setup
+        with:
+          cert-p12-base64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
+          cert-password: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          signing-identity: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          api-key-p8-base64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APPLE_API_ISSUER_ID }}
+      - uses: ./.github/actions/macos-package-desktop
+        with:
+          target: ${{ matrix.target }}
+          native: ${{ matrix.native }}
+          qualify: ${{ (github.event_name != 'push' || github.ref_type != 'tag') && 'true' || 'false' }}
+          sign: 'true'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: *qualify
+        with:
+          name: corvid-desktop-macos-preview
+          path: target/desktop-macos.png
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: packaged-ui-failure-${{ matrix.target }}
+          path: target/platform-tests/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-${{ matrix.target }}
+          path: target/dist/
+          retention-days: 3
+          if-no-files-found: error
+      - uses: ./.github/actions/macos-signing-cleanup
+        if: always()
+
+  assemble:
+    needs: [linux-installers, windows-installers, macos-installers]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: tui-*
+          path: dist
+          merge-multiple: true
+      - name: Replace macOS TUI and daemon assets with signed artifacts
+        run: rm -f dist/corvid-tui-*-aarch64-apple-darwin.* dist/corvidd-*-aarch64-apple-darwin*
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-tui-aarch64-apple-darwin
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: desktop-*
+          path: dist
+          merge-multiple: true
+      - run: python3 deploy/package.py manifest --output dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error

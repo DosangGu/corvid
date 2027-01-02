@@ -53,8 +53,9 @@ maintainer approval after Stage 1 source and security review. See
 If GitHub cancels a `macos-latest` job before assigning a runner, check the
 job annotation for limited Apple Silicon capacity. **Retry macOS runner
 assignment** retries one confirmed pre-assignment cancellation in a first
-attempt of **Checks / Feature**, **Checks / Release**, or
-**Publish Corvid Release** from this repository. If multiple jobs lost their
+attempt of **Checks / Feature**, **Checks / Release**,
+**Checks / macOS Signing**, or **Publish Corvid Release** from this
+repository. If multiple jobs lost their
 runner or the retry also loses its runner, use the job links to select which work to resume. Once the
 workflow attempt has completed, set `JOB_ID` to the number at the end of the
 job URL and rerun that job. GitHub retains the completed matrix results and
@@ -106,14 +107,16 @@ Deck UI suites, and verifies Cargo source packages on Linux, Windows, and macOS.
 
 The workflows use `ubuntu-latest`, `windows-latest`, and `macos-latest` for the
 default images. Linux and Windows ARM64 use `ubuntu-26.04-arm` and
-`windows-11-arm`. Release publication builds the assets from the tag with
-the same targets and enables `sign_macos: true` to sign, notarize, and staple
-macOS artifacts through the `macos-signing` GitHub Environment (using an
-ephemeral keychain restored and removed on `always()`). PR and default `main`
-builds leave `sign_macos` disabled and use ad-hoc signing; manual
-`Checks / Release` dispatches can set `sign_macos: true` to dry-run signing
-before tagging. Each installer job must pass the packaged UI smoke suite
-before GitHub Release publication. See [build and publish](../guides/release-and-install.md#build-and-publish).
+`windows-11-arm`. **Checks / Release** uses `package.yml` for unsigned
+qualification (ad-hoc macOS signing, with no skipped signing jobs). Release
+publication builds the assets from the tag with the same targets via
+`package-signed.yml`, which signs, notarizes, and staples macOS artifacts
+through the `macos-signing` GitHub Environment (using an ephemeral keychain
+restored and removed on `always()`). To dry-run signing and notarization on
+demand before tagging, dispatch **Checks / macOS Signing**
+(`checks-macos-signing.yml`). Each installer job must pass the packaged UI
+smoke suite before GitHub Release publication. See
+[build and publish](../guides/release-and-install.md#build-and-publish).
 
 | Platform | Automated behavior |
 | --- | --- |
