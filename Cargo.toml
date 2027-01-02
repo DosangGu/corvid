@@ -13,6 +13,7 @@ members = [
     "crates/corvid-protocol",
     "crates/corvid-sandbox",
     "crates/corvid-tui",
+    "crates/corvid-ui-schema",
     "crates/corvid-update",
     "crates/corvid-vt",
     "crates/corvid-wasm-abi",
@@ -30,6 +31,7 @@ default-members = [
     "crates/corvid-hub",
     "crates/corvid-plugin-sdk",
     "crates/corvid-protocol",
+    "crates/corvid-ui-schema",
     "crates/corvid-vt",
     "crates/corvid-wasm-abi",
     "crates/corvid-wasm-host",
@@ -72,6 +74,7 @@ corvid-hub = { path = "crates/corvid-hub", version = "=0.26.0" }
 corvid-protocol = { path = "crates/corvid-protocol", version = "=0.26.0" }
 corvid-sandbox = { path = "crates/corvid-sandbox", version = "=0.26.0" }
 corvid-tui = { path = "crates/corvid-tui", version = "=0.26.0" }
+corvid-ui-schema = { path = "crates/corvid-ui-schema", version = "=0.26.0" }
 corvid-update = { path = "crates/corvid-update", version = "=0.26.0" }
 corvid-vt = { path = "crates/corvid-vt", version = "=0.26.0" }
 corvid-wasm-abi = { path = "crates/corvid-wasm-abi", version = "=0.26.0" }

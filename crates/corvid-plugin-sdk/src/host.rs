@@ -20,8 +20,9 @@ use corvid_protocol::wire::{
 };
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
-    EXTENSION_HOST_CAPABILITY, EXTENSION_PLUGIN_PANES_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY,
-    FrameRole, PeerRole, ProtocolFault, check_hello_result, hello,
+    EXTENSION_DECLARATIVE_UI_CAPABILITY, EXTENSION_HOST_CAPABILITY,
+    EXTENSION_PLUGIN_PANES_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY, FrameRole, PeerRole,
+    ProtocolFault, check_hello_result, hello,
 };
 use uuid::Uuid;
 
@@ -1261,6 +1262,8 @@ async fn run_host_session(
         Some(plugin_id.to_owned()),
         vec![
             EXTENSION_HOST_CAPABILITY.into(),
+            EXTENSION_PLUGIN_PANES_CAPABILITY.into(),
+            EXTENSION_DECLARATIVE_UI_CAPABILITY.into(),
             DESKTOP_FOCUS_TARGET_CAPABILITY.into(),
         ],
     );

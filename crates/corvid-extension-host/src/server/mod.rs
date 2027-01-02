@@ -21,7 +21,7 @@ use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{
     AttachPluginPane, ConfigurePaneSurface, DetachPluginPane, HubEventBatch, OpenPluginPane,
     PaneFrameAck, PaneHostRequest, PaneInputEvent, PluginPaneOpened, PresentPaneFrame,
-    ServiceCallRequest, ServiceEventBatch, ServiceProviderChanged, ServiceResponse,
+    ServiceCallRequest, ServiceEventBatch, ServiceProviderChanged, ServiceResponse, UiActionEvent,
     WorkspaceGitQueryRequest, WorkspaceGitQueryResponse, WorkspaceListDirRequest,
     WorkspaceListDirResponse, WorkspaceReadFileRequest, WorkspaceReadFileResponse,
 };
@@ -132,6 +132,13 @@ pub enum ExtensionHostEvent {
         plugin_id: String,
         frame: PresentPaneFrame,
     },
+    PaneUiTreePresented {
+        plugin_id: String,
+        instance_id: Uuid,
+        revision: u64,
+        tree: corvid_ui_schema::UiTree,
+        status_summary: Option<String>,
+    },
     PaneHostActionRequested {
         plugin_id: String,
         request: PaneHostRequest,
@@ -189,6 +196,7 @@ pub(super) enum OutboundCommand {
     ConfigurePaneSurface(ConfigurePaneSurface),
     PaneFrameAck(PaneFrameAck),
     PaneInputEvent(PaneInputEvent),
+    UiActionEvent(UiActionEvent),
 }
 
 pub(super) struct ReplyCommand {
@@ -220,6 +228,7 @@ pub struct MountedPaneState {
     pub width_px: u32,
     pub height_px: u32,
     pub in_flight_frame: Option<u64>,
+    pub last_ui_revision: u64,
 }
 
 pub(super) struct ServiceSubscription {

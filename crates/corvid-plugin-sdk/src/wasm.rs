@@ -25,6 +25,11 @@ use crate::codec::{
     decode_storage_set, decode_unit,
 };
 use crate::error::SdkError;
+use crate::pane::{
+    OpenPluginPaneRequest, OpenedPluginPane, decode_opened_pane, decode_pane_host_event,
+    decode_pane_host_response, open_plugin_pane_body, present_ui_tree_body, set_clipboard_body,
+    update_meta_body,
+};
 use crate::types::{
     FocusTarget, HostEvent, HostInfo, HubEvent, HubTopic, PaneLaunchRequest, PaneLaunchTarget,
     PluginCommand, PluginConfigFile, PluginNotification, PluginNotificationAction, ServiceCall,
@@ -309,6 +314,43 @@ impl<T: WasmTransport> WasmHostClient<T> {
         )
     }
 
+    pub fn open_plugin_pane(
+        &self,
+        request: OpenPluginPaneRequest,
+    ) -> Result<OpenedPluginPane, SdkError> {
+        self.call_rpc(open_plugin_pane_body(request), decode_opened_pane)
+    }
+
+    pub fn present_ui_tree(
+        &self,
+        instance_id: Uuid,
+        revision: u64,
+        tree: &corvid_ui_schema::UiTree,
+    ) -> Result<(), SdkError> {
+        let body = present_ui_tree_body(instance_id, revision, tree)?;
+        self.call_rpc(body, decode_unit)
+    }
+
+    pub fn set_pane_clipboard(&self, instance_id: Uuid, text: String) -> Result<(), SdkError> {
+        self.call_rpc(
+            set_clipboard_body(instance_id, text),
+            decode_pane_host_response,
+        )
+    }
+
+    pub fn update_pane_meta(
+        &self,
+        instance_id: Uuid,
+        title: Option<Option<String>>,
+        state_json: Option<Option<String>>,
+        status_summary: Option<Option<String>>,
+    ) -> Result<(), SdkError> {
+        self.call_rpc(
+            update_meta_body(instance_id, title, state_json, status_summary),
+            decode_pane_host_response,
+        )
+    }
+
     pub fn subscribe_service(&self, service_id: &str, topics: &[&str]) -> Result<(), SdkError> {
         self.call_rpc(
             Body::SubscribeService(SubscribeService {
@@ -564,7 +606,9 @@ fn decode_host_event_body(body: Body) -> Vec<HostEvent> {
                 vec![HostEvent::HubEvents(events)]
             }
         }
-        _ => Vec::new(),
+        other => decode_pane_host_event(other)
+            .map(|ev| vec![HostEvent::Pane(ev)])
+            .unwrap_or_default(),
     }
 }
 
@@ -929,6 +973,88 @@ mod tests {
                 sequence: 2,
                 host_id: None,
             }))
+        );
+    }
+
+    #[test]
+    fn wasm_declarative_ui_present_and_action_decode_round_trip() {
+        let instance_id = Uuid::new_v4();
+        let host_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let tab_id = Uuid::new_v4();
+        let pane_id = Uuid::new_v4();
+
+        let tree = corvid_ui_schema::UiTree::new(corvid_ui_schema::UiNode::button(
+            "run",
+            "Run",
+            corvid_ui_schema::ButtonVariant::Primary,
+        ));
+        let transport = MockTransport::with_reply(move |body| match body {
+            Body::PresentUiTree(req) => {
+                assert_eq!(req.instance_id, instance_id.to_string());
+                assert_eq!(req.revision, 1);
+                Ok(Body::Pong(Pong {}))
+            }
+            _ => Err(AbiStatus::InvalidArgument),
+        });
+        let client = WasmHostClient::from_init(&sample_init(), transport);
+        client.present_ui_tree(instance_id, 1, &tree).unwrap();
+
+        let attach_env = encode_envelope(Body::AttachPluginPane(
+            corvid_protocol::wire::AttachPluginPane {
+                instance_id: instance_id.to_string(),
+                host_id: host_id.to_string(),
+                workspace_id: workspace_id.to_string(),
+                tab_id: tab_id.to_string(),
+                pane_id: pane_id.to_string(),
+                view_kind: "demo".into(),
+                title: Some("Demo".into()),
+                state_json: None,
+                theme: None,
+                width_px: 800,
+                height_px: 600,
+                scale_factor: 1.0,
+            },
+        ));
+        let attach_raw = WasmGuestEvent::Envelope(attach_env).encode().unwrap();
+        let attach_decoded = decode_wasm_event(&attach_raw).unwrap();
+        assert!(matches!(
+            attach_decoded.as_slice(),
+            [WasmEvent::Host(HostEvent::Pane(crate::pane::PaneHostEvent::Attached(info)))]
+                if info.instance_id == instance_id && info.view_kind == "demo"
+        ));
+
+        let action = corvid_ui_schema::UiAction::Click {
+            action_id: "run".into(),
+        };
+        let action_env =
+            encode_envelope(Body::UiActionEvent(corvid_protocol::wire::UiActionEvent {
+                instance_id: instance_id.to_string(),
+                action_json: action.to_validated_json().unwrap(),
+            }));
+        let action_raw = WasmGuestEvent::Envelope(action_env).encode().unwrap();
+        let action_decoded = decode_wasm_event(&action_raw).unwrap();
+        assert_eq!(
+            action_decoded,
+            vec![WasmEvent::Host(HostEvent::Pane(
+                crate::pane::PaneHostEvent::UiAction {
+                    instance_id,
+                    action,
+                }
+            ))]
+        );
+
+        let detach_env = encode_envelope(Body::DetachPluginPane(
+            corvid_protocol::wire::DetachPluginPane {
+                instance_id: instance_id.to_string(),
+            },
+        ));
+        let detach_raw = WasmGuestEvent::Envelope(detach_env).encode().unwrap();
+        assert_eq!(
+            decode_wasm_event(&detach_raw).unwrap(),
+            vec![WasmEvent::Host(HostEvent::Pane(
+                crate::pane::PaneHostEvent::Detached { instance_id }
+            ))]
         );
     }
 }

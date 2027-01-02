@@ -12,7 +12,8 @@ use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{Envelope, PluginRetired, RegisterPlugin};
 use corvid_protocol::{
     COMMAND_TIMEOUT, CompioFrameReader, CompioFrameWriter, DESKTOP_FOCUS_TARGET_CAPABILITY,
-    EXTENSION_CONFIG_READ_CAPABILITY, EXTENSION_HOST_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY,
+    EXTENSION_CONFIG_READ_CAPABILITY, EXTENSION_DECLARATIVE_UI_CAPABILITY,
+    EXTENSION_HOST_CAPABILITY, EXTENSION_PLUGIN_PANES_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY,
     FrameRole, PeerRole, ProtocolFault, check_hello_result, hello,
 };
 use corvid_wasm_abi::{AbiStatus, WasmGuestEvent};
@@ -163,6 +164,8 @@ async fn run_bridge_session(
         vec![
             EXTENSION_HOST_CAPABILITY.into(),
             EXTENSION_SERVICE_BUS_CAPABILITY.into(),
+            EXTENSION_PLUGIN_PANES_CAPABILITY.into(),
+            EXTENSION_DECLARATIVE_UI_CAPABILITY.into(),
             EXTENSION_CONFIG_READ_CAPABILITY.into(),
             DESKTOP_FOCUS_TARGET_CAPABILITY.into(),
         ],

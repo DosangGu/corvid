@@ -165,6 +165,7 @@ pub(super) async fn handle_rpc(
         Body::OpenPluginPane(req) => panes::open_plugin_pane(&ctx, req),
         Body::PaneSurfaceAttached(req) => panes::pane_surface_attached(&ctx, req),
         Body::PresentPaneFrame(frame) => panes::present_pane_frame(&ctx, frame),
+        Body::PresentUiTree(tree) => panes::present_ui_tree(&ctx, tree),
         Body::PaneHostRequest(req) => panes::pane_host_request(&ctx, req),
         _ => Some(fault_body(
             "UnsupportedCapability",

@@ -104,6 +104,7 @@ pub const HUB_SERVICES_CAPABILITY: &str = "hub.services.v1";
 pub const EXTENSION_HOST_CAPABILITY: &str = "extension_host.v1";
 pub const EXTENSION_SERVICE_BUS_CAPABILITY: &str = "extension_service_bus.v1";
 pub const EXTENSION_PLUGIN_PANES_CAPABILITY: &str = "extension_plugin_panes.v1";
+pub const EXTENSION_DECLARATIVE_UI_CAPABILITY: &str = "extension_declarative_ui.v1";
 pub const EXTENSION_CONFIG_READ_CAPABILITY: &str = "extension_config_read.v1";
 pub const DESKTOP_FOCUS_TARGET_CAPABILITY: &str = "desktop_focus_target.v1";
 pub const WORKSPACE_MEDIATION_CAPABILITY: &str = "corvid.workspace_mediation.v1";

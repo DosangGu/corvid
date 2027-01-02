@@ -881,6 +881,7 @@ impl DesktopWindows {
                     }
                 }
             }
+            ExtensionHostEvent::PaneUiTreePresented { .. } => {}
             ExtensionHostEvent::PaneHostActionRequested { request, .. } => {
                 if let Ok(instance_id) = Uuid::parse_str(&request.instance_id) {
                     let entity = self
