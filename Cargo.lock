@@ -1360,11 +1360,13 @@ version = "0.26.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "base64",
  "compio",
  "corvid-async",
  "corvid-hub",
  "corvid-protocol",
  "corvid-sandbox",
+ "corvid-wasm-abi",
  "flate2",
  "hex",
  "libc",

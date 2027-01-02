@@ -15,6 +15,18 @@ pub struct DiscoveredPlugin {
     pub wasm_module: Option<PathBuf>,
 }
 
+impl DiscoveredPlugin {
+    /// Returns whether this plugin has a runnable native executable or WASM module.
+    pub fn has_runnable_entrypoint(&self) -> bool {
+        self.executable.is_some() || self.wasm_module.is_some()
+    }
+
+    /// Returns the path of the runnable artifact (native binary or `.wasm` module).
+    pub fn artifact_path(&self) -> Option<&Path> {
+        self.executable.as_deref().or(self.wasm_module.as_deref())
+    }
+}
+
 pub fn primary_user_plugins_dir() -> Result<PathBuf> {
     if let Some(override_dir) = std::env::var_os(ENV_PLUGINS_DIR).filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(override_dir));

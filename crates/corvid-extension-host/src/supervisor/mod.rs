@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -17,6 +17,7 @@ pub mod fingerprint;
 mod fs_watch;
 pub mod policy;
 pub mod reconcile;
+mod wasm_worker;
 
 pub use fingerprint::{
     ExecutableFingerprint, FINGERPRINT_HASH_LIMIT_BYTES, PluginFingerprint, StoreFingerprint,
@@ -56,6 +57,9 @@ pub struct PluginSupervisor {
     extension_handle: Option<ExtensionServerHandle>,
     scope_filter: Option<PluginScope>,
     backoff_base: Option<Duration>,
+    wasm_worker: Option<wasm_worker::WasmWorkerHandle>,
+    wasm_plugins: HashSet<String>,
+    wasm_host_binary: Option<PathBuf>,
     #[cfg(all(test, unix))]
     spawn_history: Vec<String>,
 }
@@ -72,7 +76,18 @@ impl PluginSupervisor {
     }
 
     pub fn has_children(&self) -> bool {
-        !self.children.is_empty()
+        !self.children.is_empty() || !self.wasm_plugins.is_empty()
+    }
+
+    pub fn with_wasm_host_binary(mut self, path: PathBuf) -> Self {
+        self.wasm_host_binary = Some(path);
+        self
+    }
+
+    pub fn wasm_worker_pid(&self) -> Option<u32> {
+        self.wasm_worker
+            .as_ref()
+            .map(wasm_worker::WasmWorkerHandle::worker_pid)
     }
 
     pub fn next_retry_deadline(&self) -> Option<Instant> {
@@ -95,11 +110,15 @@ impl PluginSupervisor {
     }
 
     fn record_child_exit(&mut self, plugin_id: &str, status: std::process::ExitStatus) {
+        self.record_exit_success(plugin_id, status.success());
+    }
+
+    fn record_exit_success(&mut self, plugin_id: &str, success: bool) {
         let uptime = self
             .spawned_at
             .remove(plugin_id)
             .map(|started| started.elapsed());
-        if !status.success() {
+        if !success {
             let prior = if uptime.is_some_and(|d| d >= HEALTHY_UPTIME_RESET) {
                 0
             } else {
@@ -142,6 +161,100 @@ impl PluginSupervisor {
                 }
             }
         }
+
+        let mut worker_dead = false;
+        let exited = if let Some(worker) = self.wasm_worker.as_mut() {
+            let items = worker.drain_exited();
+            worker_dead = worker.is_dead();
+            items
+        } else {
+            Vec::new()
+        };
+        for (plugin_id, _reason, clean) in exited {
+            if self.wasm_plugins.remove(&plugin_id) {
+                self.record_exit_success(&plugin_id, clean);
+            }
+        }
+        if worker_dead {
+            self.wasm_worker = None;
+            let orphaned: Vec<String> = self.wasm_plugins.drain().collect();
+            for plugin_id in orphaned {
+                self.record_exit_success(&plugin_id, false);
+            }
+        }
+        if self.wasm_plugins.is_empty()
+            && let Some(worker) = self.wasm_worker.take()
+        {
+            worker.shutdown(Duration::ZERO);
+        }
+    }
+
+    fn spawn_wasm_plugin(
+        &mut self,
+        plugin: &DiscoveredPlugin,
+        extension_runtime_dir: &Path,
+    ) -> Result<()> {
+        let plugin_id = &plugin.manifest.id;
+        if self.wasm_plugins.contains(plugin_id) {
+            return Ok(());
+        }
+        if let Some(state) = self.crash_states.get_mut(plugin_id) {
+            if state.consecutive_crashes >= MAX_CONSECUTIVE_CRASHES {
+                if !state.paused_reported {
+                    state.paused_reported = true;
+                    bail!(
+                        "plugin '{plugin_id}' exceeded {MAX_CONSECUTIVE_CRASHES} consecutive crashes and is paused"
+                    );
+                }
+                return Ok(());
+            }
+            if Instant::now() < state.next_retry_at {
+                return Ok(());
+            }
+        }
+        let wasm_path = plugin
+            .wasm_module
+            .as_ref()
+            .with_context(|| format!("WASM plugin '{plugin_id}' has no .wasm module"))?;
+
+        if self.wasm_worker.is_none() {
+            let binary = wasm_worker::discover_wasm_host_binary(self.wasm_host_binary.as_deref())
+                .context("corvid-wasm-host binary not found")?;
+            let worker = wasm_worker::WasmWorkerHandle::start(&binary, extension_runtime_dir)?;
+            self.wasm_worker = Some(worker);
+        }
+        let auth_token = self
+            .extension_handle
+            .as_ref()
+            .map(|handle| handle.issue_plugin_token(plugin_id));
+        let requested_permissions: Vec<String> = plugin
+            .manifest
+            .permissions
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect();
+
+        let worker = self.wasm_worker.as_mut().expect("wasm_worker initialized");
+        let load_res = worker.load_plugin(
+            plugin_id,
+            &plugin.manifest.version,
+            auth_token,
+            requested_permissions,
+            wasm_path,
+        );
+        if let Err(err) = load_res {
+            if self.wasm_plugins.is_empty()
+                && let Some(worker) = self.wasm_worker.take()
+            {
+                worker.shutdown(Duration::ZERO);
+            }
+            return Err(err);
+        }
+        self.wasm_plugins.insert(plugin_id.clone());
+        self.spawned_at.insert(plugin_id.clone(), Instant::now());
+        self.spawned_meta
+            .insert(plugin_id.clone(), SpawnedMeta::capture(plugin, wasm_path));
+        Ok(())
     }
 
     pub fn spawn_plugin(
@@ -150,8 +263,7 @@ impl PluginSupervisor {
         extension_runtime_dir: &Path,
     ) -> Result<()> {
         if plugin.manifest.runtime == PluginRuntime::Wasm {
-            // PR 3 wires corvid-wasm-host worker supervision.
-            return Ok(());
+            return self.spawn_wasm_plugin(plugin, extension_runtime_dir);
         }
         let plugin_id = &plugin.manifest.id;
         if let Some(child) = self.children.get_mut(plugin_id) {
@@ -290,7 +402,7 @@ impl PluginSupervisor {
             let Some(plugin) = registry.plugins().iter().find(|p| p.manifest.id == *id) else {
                 continue;
             };
-            if plugin.executable.is_some()
+            if plugin.has_runnable_entrypoint()
                 && plugin
                     .manifest
                     .kind
@@ -307,7 +419,7 @@ impl PluginSupervisor {
             let Some(plugin) = registry.plugins().iter().find(|p| p.manifest.id == id) else {
                 continue;
             };
-            if plugin.executable.is_some()
+            if plugin.has_runnable_entrypoint()
                 && plugin
                     .manifest
                     .kind
@@ -355,6 +467,16 @@ impl PluginSupervisor {
         if let Some(mut child) = self.children.remove(plugin_id) {
             terminate_children(vec![&mut child], grace);
         }
+        if self.wasm_plugins.remove(plugin_id) {
+            if let Some(ref worker) = self.wasm_worker {
+                worker.unload_plugin(plugin_id);
+            }
+            if self.wasm_plugins.is_empty()
+                && let Some(worker) = self.wasm_worker.take()
+            {
+                worker.shutdown(grace);
+            }
+        }
         if let Some(ref handle) = self.extension_handle {
             handle.revoke_plugin_token(plugin_id);
         }
@@ -369,6 +491,7 @@ impl PluginSupervisor {
         let candidate_ids: BTreeSet<String> = self
             .children
             .keys()
+            .chain(self.wasm_plugins.iter())
             .chain(self.spawned_meta.keys())
             .chain(self.crash_states.keys())
             .cloned()
@@ -388,10 +511,10 @@ impl PluginSupervisor {
                 {
                     return true;
                 }
-                let Some(exec) = plugin.executable.as_ref() else {
+                let Some(artifact) = plugin.artifact_path() else {
                     return true;
                 };
-                let current = SpawnedMeta::capture(plugin, exec);
+                let current = SpawnedMeta::capture(plugin, artifact);
                 self.spawned_meta
                     .get(id)
                     .is_some_and(|spawned| spawned != &current)
@@ -423,6 +546,10 @@ impl PluginSupervisor {
     }
 
     pub fn is_running(&mut self, plugin_id: &str) -> bool {
+        if self.wasm_plugins.contains(plugin_id) {
+            self.reap_exited();
+            return self.wasm_plugins.contains(plugin_id);
+        }
         let Some(child) = self.children.get_mut(plugin_id) else {
             return false;
         };
@@ -458,6 +585,15 @@ impl PluginSupervisor {
                 child
             })
             .collect();
+        let wasm_ids: Vec<String> = self.wasm_plugins.drain().collect();
+        for id in wasm_ids {
+            if let Some(ref handle) = self.extension_handle {
+                handle.revoke_plugin_token(&id);
+            }
+        }
+        if let Some(worker) = self.wasm_worker.take() {
+            worker.shutdown(grace);
+        }
         self.sandbox_statuses.clear();
         self.spawned_meta.clear();
         self.crash_states.clear();

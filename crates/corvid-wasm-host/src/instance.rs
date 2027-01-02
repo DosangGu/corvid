@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
@@ -30,11 +31,13 @@ pub struct WasmLoadSpec {
 
 pub(crate) struct RunningInstance {
     unload_tx: async_channel::Sender<()>,
+    unload_requested: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RunningInstance {
     pub(crate) fn request_unload(&self) {
+        self.unload_requested.store(true, Ordering::Release);
         let _ = self.unload_tx.try_send(());
     }
 
@@ -62,6 +65,8 @@ pub(crate) fn spawn_instance(
     event_tx: async_channel::Sender<WasmHostEvent>,
 ) -> Result<RunningInstance> {
     let (unload_tx, unload_rx) = async_channel::bounded::<()>(1);
+    let unload_requested = Arc::new(AtomicBool::new(false));
+    let unload_for_thread = Arc::clone(&unload_requested);
     let (ready_tx, ready_rx) = async_channel::bounded::<Result<()>>(1);
     let thread_name = format!("corvid-wasm-{}", spec.plugin_id);
     let safe_name: String = thread_name.chars().take(31).collect();
@@ -72,24 +77,28 @@ pub(crate) fn spawn_instance(
             let plugin_id = spec.plugin_id.clone();
             match run_instance(engine, extension_runtime_dir, spec, unload_rx, &ready_tx) {
                 Ok(clean) => {
-                    let _ = event_tx.try_send(WasmHostEvent::PluginExited {
-                        plugin_id,
-                        reason: if clean {
-                            "retired cleanly".into()
-                        } else {
-                            "stopped".into()
-                        },
-                        clean,
-                    });
+                    if !unload_for_thread.load(Ordering::Acquire) {
+                        let _ = event_tx.try_send(WasmHostEvent::PluginExited {
+                            plugin_id,
+                            reason: if clean {
+                                "retired cleanly".into()
+                            } else {
+                                "stopped".into()
+                            },
+                            clean,
+                        });
+                    }
                 }
                 Err(err) => {
                     let msg = format!("{err:#}");
                     let _ = ready_tx.try_send(Err(anyhow!("{msg}")));
-                    let _ = event_tx.try_send(WasmHostEvent::PluginExited {
-                        plugin_id,
-                        reason: msg,
-                        clean: false,
-                    });
+                    if !unload_for_thread.load(Ordering::Acquire) {
+                        let _ = event_tx.try_send(WasmHostEvent::PluginExited {
+                            plugin_id,
+                            reason: msg,
+                            clean: false,
+                        });
+                    }
                 }
             }
         })
@@ -101,6 +110,7 @@ pub(crate) fn spawn_instance(
 
     Ok(RunningInstance {
         unload_tx,
+        unload_requested,
         thread: Some(thread),
     })
 }
