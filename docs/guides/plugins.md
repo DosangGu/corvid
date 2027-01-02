@@ -58,7 +58,6 @@ Place user plugins under `$XDG_CONFIG_HOME/corvid/plugins/<plugin-name>/plugin.j
   - `read.user_vars`: Required *in addition to* `read.terminals` to receive `OSC 1337;SetUserVar` entries; otherwise `ExtensionServer` strips `user_vars` on both queries and event streams.
   - `read.terminal_process`: Required *in addition to* `read.terminals` to receive foreground process metadata (`TerminalInfo.process`); otherwise `ExtensionServer` strips `process` on both queries and event streams.
   - `action.register_resume`: Allows a plugin to register or clear a validated, shell-free resume command (`HostClient::register_pane_resume` / `clear_pane_resume`) for a live pane in the current epoch, taking priority over `OSC 7577`.
-  - `sandbox.read_home_subdirs`: Optional manifest `sandbox` list of bounded relative subdirectories under `$HOME` (`%USERPROFILE%` on Windows) mounted read-only (rejecting `..`, absolute paths, and sensitive credential directories such as `.ssh`, `.gnupg`, `.aws`).
   - `storage.private`: Grants isolated per-plugin private persistence via `HostClient::storage_get` / `storage_set` / `storage_delete`.
   - Bundled `corvid.ai-agents` uses `read.terminals`, `read.user_vars`, and `storage.private` to track/persist AI-agent `SavedSession` records (`OSC 7501 session=` and `SetUserVar`) and expose unified `list_resumable_sessions`, `list_saved_sessions`, `resolve_pane_resume`, and `forget_saved_session` on `ai.sessions.v1`.
 

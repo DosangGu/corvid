@@ -13,12 +13,7 @@
     "args": []
   },
   "sandbox": {
-    "read_config_subdirs": ["providers"],
-    "read_home_subdirs": [
-      ".claude/sessions",
-      ".gemini/antigravity-cli",
-      ".codex"
-    ]
+    "read_config_subdirs": ["providers"]
   },
   "provides": [
     "ai.agents.v1",
