@@ -151,6 +151,10 @@ impl Drop for OpeningGuard {
 }
 
 impl DesktopWindows {
+    pub(crate) fn state_dir(&self) -> &std::path::Path {
+        &self.0.state_dir
+    }
+
     pub fn new(state_dir: PathBuf) -> Result<Self> {
         let storage = WindowStorage::start(WindowRegistry::new(state_dir.join("desktop-view")))?;
         let host_router = HostRouter::default();

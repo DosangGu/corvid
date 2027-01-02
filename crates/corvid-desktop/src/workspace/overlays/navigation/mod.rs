@@ -64,6 +64,7 @@ pub(in crate::workspace) enum Command {
     Quit,
     Settings,
     Plugins,
+    InstallStreamDeckPlugin,
     McpSetup {
         agent: &'static str,
         title: &'static str,
@@ -105,7 +106,8 @@ impl Command {
             | Self::CloseWindow
             | Self::Quit
             | Self::Settings
-            | Self::Plugins => "App",
+            | Self::Plugins
+            | Self::InstallStreamDeckPlugin => "App",
             Self::McpSetup { .. } => "MCP",
             Self::Plugin { plugin_name, .. } => plugin_name.as_str(),
             Self::History(_) | Self::PreviousPrompt | Self::CopyLastOutput => "Terminal",
@@ -124,6 +126,7 @@ impl Command {
             Self::Quit => "Quit Corvid Desktop",
             Self::Settings => "Settings",
             Self::Plugins => "Plugins",
+            Self::InstallStreamDeckPlugin => "Install Stream Deck plugin",
             Self::McpSetup { title, .. } => title,
             Self::Plugin { title, .. } => title.as_str(),
             Self::Reconnect => "Reconnect",
@@ -150,6 +153,7 @@ impl Command {
             Self::Quit => "core:quit".into(),
             Self::Settings => "core:settings".into(),
             Self::Plugins => "core:plugins".into(),
+            Self::InstallStreamDeckPlugin => "core:install-stream-deck-plugin".into(),
             Self::McpSetup { agent, connect, .. } => {
                 let verb = if *connect { "connect" } else { "disconnect" };
                 format!("mcp:{verb}:{agent}")

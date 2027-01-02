@@ -11,14 +11,18 @@ pub mod surface_shm;
 #[cfg(feature = "installer")]
 pub use catalog::{
     AvailablePluginUpdate, CatalogPluginEntry, CatalogReleaseAsset, CatalogReleaseEntry,
-    DEFAULT_REGISTRY_URL, ENV_REGISTRY_URL, FIRST_PARTY_GITHUB_OWNER, GitHubRelease,
-    ParsedGitHubRepo, PluginOrigin, PreparedPluginPackage, RegistryIndex, ReleaseAsset,
+    DEFAULT_REGISTRY_URL, DEFAULT_STREAM_DECK_REPO, ENV_REGISTRY_URL, FIRST_PARTY_GITHUB_OWNER,
+    GitHubRelease, ParsedGitHubRepo, PluginOrigin, PreparedPluginPackage, PreparedStreamDeckBundle,
+    RegistryIndex, ReleaseAsset, STREAM_DECK_ASSET_PREFIX, STREAM_DECK_ASSET_SUFFIX,
+    STREAM_DECK_BUNDLE_UUID, STREAM_DECK_MANIFEST_ENTRY, STREAM_DECK_TAG_PREFIX,
     check_plugin_update, classify_github_owner, current_plugin_target,
-    download_and_verify_catalog_release, download_and_verify_release, effective_registry_url,
+    download_and_verify_catalog_release, download_and_verify_release,
+    download_and_verify_stream_deck_release, effective_registry_url,
     ensure_first_party_github_repo, ensure_first_party_registry_url, fetch_github_release,
     fetch_registry, is_first_party_github_owner, is_first_party_registry_url, parse_github_repo,
     resolve_catalog_dependencies, search_github_plugins, select_compatible_release,
-    select_release_asset, validate_registry_url,
+    select_latest_stream_deck_release, select_release_asset, validate_registry_url,
+    verify_stream_deck_archive,
 };
 #[cfg(feature = "plugin-runtime")]
 pub use corvid_sandbox::{SandboxEnforceMode, SandboxStatus};
