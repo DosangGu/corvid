@@ -1,3 +1,4 @@
+#[cfg(any(feature = "native", feature = "wasm"))]
 mod codec;
 #[cfg(feature = "native")]
 pub mod env;

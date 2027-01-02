@@ -14,7 +14,7 @@ publish = ["crates-io"]
 
 [features]
 default = ["compio"]
-compio = ["dep:compio"]
+compio = ["dep:compio", "dep:corvid-async", "dep:rustix", "dep:windows-sys"]
 ansi-screen = ["dep:smol_str", "dep:unicode-segmentation", "dep:unicode-width", "dep:vte"]
 
 [dependencies]
@@ -42,13 +42,13 @@ uuid = { workspace = true, features = ["v4"] }
 anyhow.workspace = true
 compio = { workspace = true, optional = true, features = ["fs", "net"] }
 nix = { workspace = true, features = ["fs", "user", "socket"] }
-rustix.workspace = true
+rustix = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
 compio = { workspace = true, optional = true, features = ["fs"] }
-corvid-async.workspace = true
-windows-sys = { workspace = true, features = [
+corvid-async = { workspace = true, optional = true }
+windows-sys = { workspace = true, optional = true, features = [
     "Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
     "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes",
     "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices",
