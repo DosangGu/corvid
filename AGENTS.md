@@ -12,21 +12,30 @@ See [docs/README.md](docs/README.md) for the full documentation index.
 - `crates/corvid-ghostty-vt-sys/`: raw FFI bindings and pinned `libghostty-vt` build/link crate.
 - `crates/corvid-ghostty-vt/`: safe Rust wrapper for `libghostty-vt` used by `corvid-vt`.
 - `crates/corvid-vt/`: virtual terminal wrapper and sidecar OSC framers.
-- `crates/corvid-hub/`: local plugin Hub JSON/NDJSON bridge.
-- `crates/corvid-extension-host/`: plugin process host and permissions.
-- `crates/corvid-plugin-sdk/`: Rust SDK for external Corvid plugins.
+- `crates/corvid-hub/`: local plugin Hub JSON/NDJSON bridge and multi-host event/service bus.
+- `crates/corvid-extension-host/`: native/WASM plugin host, registry, installer, and permissions.
+- `crates/corvid-plugin-sdk/`: Rust SDK for native and WebAssembly Corvid plugins.
+- `crates/corvid-wasm-abi/`: shared WebAssembly plugin ABI and control-channel types.
+- `crates/corvid-wasm-host/`: multi-tenant `wasmi` WebAssembly plugin host worker.
 - `crates/corvid-sandbox/`: sandbox helpers for plugin and tool execution.
 - `crates/corvid-protocol/`: Protobuf schemas and local transport.
 - `crates/corvid-async/`: shared async runtime helpers.
 - `crates/corvid-update/`: self-update and release verification.
 - `crates/corvid-desktop/`: Corvid Desktop GUI.
-- `plugins/agent-deck/`: Agent Deck plugin UI and shared policy (`deck_core`).
-- `plugins/ai-agents/`: bundled AI agents plugin.
+- `plugins/agent-deck/`: first-party Agent Deck UI surface plugin and shared slot policy (`deck_core`).
+- `plugins/ai-agents/`: first-party AI agents observation and session-resume plugin (`ai.agents.v1`, `ai.sessions.v1`).
+- `plugins/code-guide/`: first-party Guided Code Reader service plugin (`code.guide.v1`, `scm.pr.v1`).
+- `plugins/code-reader/`: first-party Offscreen File Viewer and Guided Code Reader `ui.pane` plugin.
+- `plugins/stream-deck/`: Elgato Stream Deck / OpenDeck plugin consuming `hub.services.v1`.
 - `deploy/cargo-desktop/`: Desktop/installer packaging helper.
 - `spikes/terminal/`: VT engine benchmark helper.
+- `tools/`: workspace maintenance utilities (`ghostty-bindgen`, `code_health.py`, `corvid-macos-runner`).
 
-The root `Cargo.toml` defines the workspace package version and direct
-dependency versions; workspace members inherit them and share `Cargo.lock`.
+The root `Cargo.toml` defines the core workspace package version and direct
+dependency versions; core workspace members inherit them and share `Cargo.lock`.
+First-party plugins live in a separate Cargo workspace (`plugins/Cargo.toml` /
+`plugins/Cargo.lock`) with independent per-plugin versions depending on published
+`corvid-plugin-sdk` releases.
 
 ## Build, Test, and Lint Commands
 
@@ -41,9 +50,21 @@ The schema reproducibility fixture uses a pinned `protoc` archive. Run
 - `cargo clippy --workspace --all-targets -- -D warnings`: reject lint warnings.
 - `cargo deny --locked check advisories licenses sources bans`: verify advisories, licenses, sources, and bans.
 
+For the independent plugins workspace:
+
+- `cargo test --manifest-path plugins/Cargo.toml --workspace`: run plugin unit and integration tests.
+- `cargo fmt --manifest-path plugins/Cargo.toml --all -- --check`: verify plugin Rust formatting.
+- `cargo clippy --manifest-path plugins/Cargo.toml --workspace --all-targets -- -D warnings`: reject plugin lint warnings.
+- `cargo deny --manifest-path plugins/Cargo.toml --locked --config plugins/deny.toml check advisories licenses sources bans`: verify plugin advisories, licenses, sources, and bans.
+
 ## Coding Style and Testing
 
-- Write documentation in English and distinguish proposals from implemented behavior.
+- Write all documentation, docstrings, and comments in English, and distinguish proposals from implemented behavior.
+- Follow a docstring-first documentation hierarchy:
+  1. **Code docstrings first (`//!`, `///`, Python module/function docstrings, `.proto` header/item comments)**: Treat docstrings next to the enforcing code as the primary source of truth for crate/module boundaries, public APIs, security/protocol/state invariants, capability semantics, error-formatting boundaries, and concrete numeric limits. Apply this to both public APIs and private/`pub(crate)` modules, types, functions, and constants that own a contract or non-obvious invariant; skip boilerplate docstrings on self-explanatory private helpers. Update docstrings in the same change as the code.
+  2. **Project-scoped docs (`crates/<name>/`, `plugins/<name>/`, `deploy/`, `spikes/` `README.md` or `docs/`)**: Keep single-package overviews (`crates.io`/plugin READMEs), local build/packaging instructions, and subproject-specific design notes alongside that package.
+  3. **Root `docs/`**: Reserve for product-wide and cross-cutting documentation genuinely worth keeping separate — user/operator guides (`docs/guides/`), multi-crate architecture boundaries and active proposals (`docs/architecture/`), contributor/CI workflows (`docs/contributing/`), and qualification records (`docs/qualification/`). Do not duplicate module-level rules or exact constant tables that belong in code docstrings; reference the authoritative crate/module/symbol instead.
+  4. **Inline comments (`//`, `#`) only when strictly necessary**: Restrict inline comments to non-obvious *why* explanations (OS/runtime/UI quirks, lock or drop ordering, concurrency/protocol edge cases), `// SAFETY:` justifications on `unsafe` blocks (standardize on uppercase `// SAFETY:`), and tracked `// TODO:` items. Do not add narration comments that restate code, ASCII section banners (`// --- ... ---`), commented-out code, or item-level contracts written as `//` (promote those to `///` or `//!`).
 - Put statements on separate lines and separate distinct logical stages or blocks with blank lines.
 - Keep closely related declarations, statements, and steps grouped together as cohesive blocks rather than fragmenting them with unnecessary blank lines or interleaving unrelated logic.
 - Name intermediate values to clarify complex expressions; give each function one coherent responsibility, prefer early returns over unnecessary nesting, split by responsibility rather than arbitrary line counts, and avoid helpers that merely rename trivial expressions. Review readability beyond formatter checks.
@@ -77,7 +98,7 @@ The schema reproducibility fixture uses a pinned `protoc` archive. Run
 
 ## Documentation & Guideline Router
 
-Read the relevant guide before making changes in that area:
+Read crate/module `//!` and item `///` docstrings in the code you touch first for local contracts and invariants; read the relevant cross-cutting guide below before making changes in that area:
 
 | When working on... | Read |
 | --- | --- |

@@ -6,7 +6,7 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 
 - [Daemon Guide](guides/daemon.md) — Local Linux/Windows daemon usage, session restoration, systemd setup, and SSH notifications
 - [Corvid Desktop Guide](guides/desktop.md) — Linux, Windows, and macOS Desktop setup, SSH connections, native OS notifications, and terminal preferences
-- [Corvid Agent Deck](guides/agent-deck.md) — Built-in Agents window, layouts, slot queue, and tray/menu-bar status icons
+- [Corvid Agent Deck](guides/agent-deck.md) — Agents window, layouts, slot queue, and tray/menu-bar status icons
 - [Corvid Plugins & SDK](guides/plugins.md) — Out-of-process `plugin.json` manifests, `corvid-plugin-sdk` (sync + runtime-agnostic async), and `corvid hub --json` CLI bridge
 - [Terminal OSC Agent Integration](guides/providers.md) — Native terminal OSC observation (`OSC 7501`, `OSC 9;4`, notifications)
 - [Release Distribution, Installation, and Updates](guides/release-and-install.md) — Installers, Cargo install, macOS DMG, Windows Setup, updates, and publishing
@@ -18,8 +18,8 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 - [Terminal Runtime, Rendering, and Input](architecture/terminal-runtime.md) — PTY/screen pipeline, writer ownership, input protocols, and overload bounds
 - [Native OSC Policy & OSC 7577](architecture/osc-policy.md) — Four-tier OSC trust model, native-vs-plugin boundary, `HubTopic::Terminals`, and Program Resume Protocol (`OSC 7577`)
 - [Plugin Access Architecture and Multi-Host Routing](architecture/plugins.md) — Two-axis plugin access model, security boundaries, and Desktop multi-host routing
-- [Plugin Workspace, Distribution, and Release Decoupling](architecture/plugin-distribution.md) — Proposed separate `plugins/` Cargo workspace, open third-party registration, zero-branch `registry.json` catalog, unbundling, and decoupled CI/release roadmap
-- [Plugin Panes (`ui.pane`)](architecture/plugin-panes.md) — `PaneContent::Plugin` layout, `plugin_panes.v1` protocol, writer-lease fencing, TUI fallback, and planned offscreen surface compositing
+- [Plugin Workspace, Distribution, and Release Decoupling](architecture/plugin-distribution.md) — Separate `plugins/` Cargo workspace, open third-party registration, zero-branch `registry.json` catalog, unbundling, and decoupled CI/release architecture
+- [Plugin Panes (`ui.pane`)](architecture/plugin-panes.md) — `PaneContent::Plugin` layout, `plugin_panes.v1` protocol, writer-lease fencing, TUI fallback, and offscreen surface compositing
 - [Provider Adapters and Exact Focus](architecture/providers-and-focus.md) — OSC observation contract, provenance boundaries, and Desktop/TUI focus routing
 
 ## Contributors & AI Agents
@@ -39,7 +39,9 @@ Welcome to the Corvid documentation. Guides are organized by audience and purpos
 
 ## Where to Place Documentation
 
-Corvid uses a hybrid layout:
+Corvid uses a docstring-first, four-tier documentation layout (see [`AGENTS.md`](../AGENTS.md#coding-style-and-testing)):
 
-- **Root `docs/`**: Product-wide and cross-cutting documentation — user guides (`guides/`), system architecture (`architecture/`), contributor and CI guidelines (`contributing/`), qualification records (`qualification/`), and shared visual assets (`images/`, `screenshots/`).
-- **Project-local `docs/` or `README.md`** (under `crates/<name>/`, `plugins/<name>/`, `deploy/`, or `spikes/<name>/`): Implementation notes, internal module design, or developer documentation specific to a single crate or subproject. Link broadly relevant local docs from `docs/README.md` (and `AGENTS.md` if agents should route to them), and exclude large or non-package docs/assets from published `crates.io` crates via `Cargo.toml`.
+1. **Code docstrings (`//!`, `///`, Python docstrings, `.proto` comments)**: Primary home for crate/module contracts, invariants, public APIs, capability semantics, error-formatting boundaries, and concrete numeric limits. Apply to both public APIs and private/`pub(crate)` modules and items with non-obvious contracts, without boilerplate on trivial helpers.
+2. **Project-scoped `docs/` or `README.md`** (under `crates/<name>/`, `plugins/<name>/`, `deploy/`, or `spikes/<name>/`): Retained for single-crate/plugin READMEs, local packaging/setup guides, and subproject-local design notes (for example [`crates/corvid-plugin-sdk/README.md`](../crates/corvid-plugin-sdk/README.md), [`crates/corvid-ghostty-vt/README.md`](../crates/corvid-ghostty-vt/README.md), and [`plugins/stream-deck/README.md`](../plugins/stream-deck/README.md)). Link broadly relevant local docs from `docs/README.md`, and exclude large or non-package docs/assets from published `crates.io` crates via `Cargo.toml`.
+3. **Root `docs/`**: Reserved for product-wide and cross-cutting documentation worth maintaining separately — user guides (`guides/`), multi-crate system architecture and active proposals (`architecture/`), contributor and CI guidelines (`contributing/`), qualification records (`qualification/`), and shared visual assets (`images/`, `screenshots/`). Reference authoritative crates/symbols rather than duplicating code-level contracts.
+4. **Inline comments (`//`, `#`)**: Use only when strictly necessary for non-obvious *why* explanations, uppercase `// SAFETY:` justifications on `unsafe` blocks, and tracked `// TODO:` comments.
