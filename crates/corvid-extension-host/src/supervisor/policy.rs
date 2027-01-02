@@ -158,7 +158,7 @@ pub(super) fn effective_dependency_plan(
     (filtered_ordered, blocked_map)
 }
 
-fn config_subdir_extra_ro_dirs(subdirs: &[String]) -> Vec<PathBuf> {
+pub(crate) fn config_subdir_extra_ro_dirs(subdirs: &[String]) -> Vec<PathBuf> {
     if subdirs.is_empty() {
         return Vec::new();
     }
@@ -234,7 +234,8 @@ fn macos_app_bundle_dir(executable: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::manifest::{
-        PluginContributions, PluginEntrypoint, PluginKind, PluginManifest, SCHEMA_VERSION,
+        PluginContributions, PluginEntrypoint, PluginKind, PluginManifest, PluginRuntime,
+        SCHEMA_VERSION,
     };
 
     #[test]
@@ -268,6 +269,7 @@ mod tests {
                 trust: PluginTrust::User,
                 kind: vec![PluginKind::BackgroundService],
                 scope: BTreeSet::new(),
+                runtime: PluginRuntime::Native,
                 min_corvid_version: "0.15.0".into(),
                 entrypoint: PluginEntrypoint {
                     unix: Some("reader".into()),
@@ -286,6 +288,7 @@ mod tests {
             },
             root_dir: temp.path().to_path_buf(),
             executable: Some(temp.path().join("reader")),
+            wasm_module: None,
         };
         let policy = build_sandbox_policy(
             &plugin,

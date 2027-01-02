@@ -12,18 +12,34 @@ categories.workspace = true
 description = "Out-of-process plugin SDK (sync and runtime-agnostic async) for Corvid"
 publish = ["crates-io"]
 
+[features]
+default = ["native"]
+native = [
+    "dep:async-channel",
+    "dep:compio",
+    "dep:corvid-async",
+    "corvid-hub/runtime",
+    "corvid-protocol/compio",
+]
+wasm = ["dep:corvid-wasm-abi"]
+
 [dependencies]
 anyhow.workspace = true
-async-channel.workspace = true
-compio.workspace = true
-corvid-async.workspace = true
+async-channel = { workspace = true, optional = true }
+compio = { workspace = true, optional = true }
+corvid-async = { workspace = true, optional = true }
 corvid-extension-host = { workspace = true, default-features = false }
-corvid-hub.workspace = true
-corvid-protocol.workspace = true
+corvid-hub = { workspace = true, default-features = false }
+corvid-protocol = { workspace = true, default-features = false }
+corvid-wasm-abi = { workspace = true, optional = true }
+prost.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

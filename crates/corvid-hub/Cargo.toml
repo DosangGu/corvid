@@ -12,15 +12,27 @@ categories.workspace = true
 description = "Multi-host state, snapshot extraction, and event-diff core for Corvid"
 publish = ["crates-io"]
 
+[features]
+default = ["runtime"]
+runtime = [
+    "dep:async-channel",
+    "dep:compio",
+    "dep:corvid-async",
+    "corvid-protocol/compio",
+]
+
 [dependencies]
 anyhow.workspace = true
-async-channel.workspace = true
-compio.workspace = true
-corvid-async.workspace = true
-corvid-protocol.workspace = true
+async-channel = { workspace = true, optional = true }
+compio = { workspace = true, optional = true }
+corvid-async = { workspace = true, optional = true }
+corvid-protocol = { workspace = true, default-features = false }
 prost.workspace = true
 serde.workspace = true
 uuid.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 corvid-protocol.workspace = true

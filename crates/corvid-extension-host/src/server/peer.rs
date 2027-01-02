@@ -11,9 +11,9 @@ use corvid_protocol::local::{AcceptOptions, accept_session};
 use corvid_protocol::wire::envelope::Body;
 use corvid_protocol::wire::{InvokePluginAction, PluginRegistered, RetirePlugin};
 use corvid_protocol::{
-    COMMAND_TIMEOUT, DESKTOP_FOCUS_TARGET_CAPABILITY, EXTENSION_HOST_CAPABILITY,
-    EXTENSION_PLUGIN_PANES_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY, HUB_ACTIONS_CAPABILITY,
-    HUB_EVENTS_CAPABILITY, PeerRole, ProtocolFault,
+    COMMAND_TIMEOUT, DESKTOP_FOCUS_TARGET_CAPABILITY, EXTENSION_CONFIG_READ_CAPABILITY,
+    EXTENSION_HOST_CAPABILITY, EXTENSION_PLUGIN_PANES_CAPABILITY, EXTENSION_SERVICE_BUS_CAPABILITY,
+    HUB_ACTIONS_CAPABILITY, HUB_EVENTS_CAPABILITY, PeerRole, ProtocolFault,
 };
 use uuid::Uuid;
 
@@ -44,6 +44,7 @@ pub(super) async fn serve_peer(
                 EXTENSION_HOST_CAPABILITY,
                 EXTENSION_SERVICE_BUS_CAPABILITY,
                 EXTENSION_PLUGIN_PANES_CAPABILITY,
+                EXTENSION_CONFIG_READ_CAPABILITY,
                 DESKTOP_FOCUS_TARGET_CAPABILITY,
                 HUB_EVENTS_CAPABILITY,
                 HUB_ACTIONS_CAPABILITY,
