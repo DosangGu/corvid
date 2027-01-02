@@ -13,6 +13,7 @@
   "CodePath": "bin/corvid-stream-deck",
   "CodePathWin": "bin/corvid-stream-deck.exe",
   "CodePathMac": "bin/corvid-stream-deck",
+  "CodePathLin": "bin/corvid-stream-deck-linux",
   "OS": [
     {
       "Platform": "mac",
