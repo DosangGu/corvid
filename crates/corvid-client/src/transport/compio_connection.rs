@@ -33,6 +33,7 @@ pub(crate) async fn open(runtime: &Path, role: SocketRole) -> Result<LocalStream
         SocketRole::TerminalHost => corvid_protocol::local::LocalRole::TerminalHost,
         SocketRole::Hub => corvid_protocol::local::LocalRole::Hub,
         SocketRole::Extension => corvid_protocol::local::LocalRole::Extension,
+        SocketRole::WasmHost => corvid_protocol::local::LocalRole::WasmHost,
     };
     connect_runtime(runtime, local_role).await
 }

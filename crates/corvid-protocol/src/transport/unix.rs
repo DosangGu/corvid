@@ -54,6 +54,7 @@ pub enum SocketRole {
     TerminalHost,
     Hub,
     Extension,
+    WasmHost,
 }
 
 impl SocketRole {
@@ -65,6 +66,7 @@ impl SocketRole {
             Self::TerminalHost => "pty.sock",
             Self::Hub => "hub.sock",
             Self::Extension => "extension.sock",
+            Self::WasmHost => "wasm-host.sock",
         }
     }
 }

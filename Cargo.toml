@@ -16,6 +16,7 @@ members = [
     "crates/corvid-update",
     "crates/corvid-vt",
     "crates/corvid-wasm-abi",
+    "crates/corvid-wasm-host",
     "deploy/cargo-desktop",
 ]
 default-members = [
@@ -31,6 +32,7 @@ default-members = [
     "crates/corvid-protocol",
     "crates/corvid-vt",
     "crates/corvid-wasm-abi",
+    "crates/corvid-wasm-host",
 ]
 exclude = ["plugins", "tools/ghostty-bindgen"]
 resolver = "3"
@@ -117,6 +119,7 @@ url = "=2.5.9"
 uuid = { version = "1.29", default-features = false, features = ["std", "serde"] }
 vt100 = { version = "=0.18.1", default-features = false }
 vte = { version = "=0.15.0", default-features = false }
+wasmi = { version = "=2.0.6", default-features = false, features = ["std", "validate", "portable-dispatch"] }
 windows-sys = "=0.61.2"
 windows = "=0.62.2"
 embed-resource = "=3.0.12"

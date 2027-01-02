@@ -44,6 +44,7 @@ pub mod local {
         TerminalHost,
         Hub,
         Extension,
+        WasmHost,
     }
 
     impl LocalRole {
@@ -56,6 +57,7 @@ pub mod local {
                 Self::TerminalHost => crate::unix::SocketRole::TerminalHost,
                 Self::Hub => crate::unix::SocketRole::Hub,
                 Self::Extension => crate::unix::SocketRole::Extension,
+                Self::WasmHost => crate::unix::SocketRole::WasmHost,
             }
         }
 
@@ -68,6 +70,7 @@ pub mod local {
                 Self::TerminalHost => crate::windows::DaemonPipe::TerminalHost,
                 Self::Hub => crate::windows::DaemonPipe::Hub,
                 Self::Extension => crate::windows::DaemonPipe::Extension,
+                Self::WasmHost => crate::windows::DaemonPipe::WasmHost,
             }
         }
     }

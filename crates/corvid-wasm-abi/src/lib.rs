@@ -4,6 +4,8 @@
 //! exchange bounded `corvid.protocol.v1.Envelope` Protobuf payloads across a
 //! minimal, version-stable host/guest boundary.
 
+pub mod control;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
