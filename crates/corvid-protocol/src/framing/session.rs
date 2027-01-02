@@ -1,3 +1,10 @@
+//! Handshake, version/capability negotiation, peer-role isolation, and
+//! presentation-neutral fault reporting for `corvid.protocol.v1`.
+//!
+//! Handshakes must negotiate `PROTOCOL_MAJOR`/`PROTOCOL_MINOR` and required
+//! capabilities before attaching or mutating state. Peer roles isolate socket
+//! privileges so non-interactive endpoints can never submit PTY input.
+
 use std::fmt;
 use std::time::Duration;
 
@@ -7,28 +14,46 @@ use crate::framing::CONTROL_LIMIT;
 use crate::wire::envelope::Body;
 use crate::wire::{AttachRole, Envelope, Hello, HelloResult, Limits, RpcError};
 
+/// Major protocol version (breaking changes require incrementing this value).
 pub const PROTOCOL_MAJOR: u32 = 1;
+/// Minor protocol version (same-major peers permit documented additive features).
 pub const PROTOCOL_MINOR: u32 = 0;
+/// Default deadline for handshakes and unary RPC commands.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for coordinated daemon handoff preparation.
 pub const HANDOFF_TIMEOUT: Duration = Duration::from_secs(15);
+/// Capability advertising `GetCapabilities` support.
 pub const CAPABILITY_QUERY: &str = "capabilities.v1";
+/// Oldest daemon version compatible with this client build.
 pub const MIN_COMPATIBLE_DAEMON_VERSION: &str = "0.23.0";
+/// Oldest client version compatible with this daemon build.
 pub const MIN_COMPATIBLE_CLIENT_VERSION: &str = "0.23.0";
+/// Stable wire fault code emitted when a client is older than the daemon minimum.
 pub const CLIENT_UPGRADE_REQUIRED_CODE: &str = "ClientUpgradeRequired";
 
 const MAX_CAPABILITIES: usize = 64;
 const MAX_MAJOR_VERSIONS: usize = 16;
 const WRITER_POLICY: &str = "exclusive_or_reject";
 
+/// Socket-level authorization role governing which RPC bodies a peer may send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerRole {
+    /// Interactive terminal writer and layout session (`client.sock`).
     Tui,
+    /// Read-only queries, snapshot/watch, cold-snapshot policy, and shell-free
+    /// plugin resume registration (`control.sock`); no PTY input, spawn, or approval.
     Control,
+    /// Local authenticated daemon handoff and replacement (`upgrade.sock`).
     Upgrade,
+    /// Multi-host read/diff subscription, safe focus, and allowlisted
+    /// `hub.services.v1` bridge (`hub.sock`); strictly rejects PTY input,
+    /// terminal attach, and daemon control commands.
     Hub,
+    /// Out-of-process plugin ExtensionHost RPCs and `Ping` only (`extension.sock`).
     Extension,
 }
 
+/// Outcome of comparing peer versions against `MIN_COMPATIBLE_*` thresholds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompatibilityStatus {
     CompatibleCurrent,
@@ -47,12 +72,19 @@ pub enum CompatibilityStatus {
     },
 }
 
+/// Optional version metadata attached to compatibility-related faults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompatibilityDetail {
     pub daemon_version: Option<String>,
     pub min_compatible_client_version: Option<String>,
 }
 
+/// Structured, presentation-neutral protocol fault.
+///
+/// Messages emitted by shared crates (`corvid-protocol`, `corvid-client`,
+/// `corvid-daemon`) must not embed CLI commands, flags, or TUI-only
+/// instructions; CLI and Desktop formatters translate faults for their own UI.
+/// Keep wire `code` values stable for cross-version compatibility.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProtocolFault {
     pub code: String,

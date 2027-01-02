@@ -1,3 +1,12 @@
+//! Persistent `Workspace -> Tab -> N-way Split -> Pane` layout tree and bounds.
+//!
+//! Structural validation enforces tree size limits (`MAX_WORKSPACES`,
+//! `MAX_TABS`, `MAX_NODES`, `MAX_DEPTH`, `MAX_LABEL`, `MAX_PATH`) and
+//! `PaneContent::Plugin` invariants: plugin panes reject `last_cwd`, enforce
+//! bounded identifier/title/`state_json`/`status_summary` fields, and resolve
+//! display titles in order: explicit pane override, `spec.title`,
+//! `spec.view_kind`, then `Pane N`.
+
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -10,11 +19,16 @@ const MAX_NODES: usize = 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_LABEL: usize = 1024;
 const MAX_PATH: usize = 4096;
+/// Maximum UTF-8 byte length for a plugin pane `plugin_id` or `view_kind`.
 pub const MAX_PLUGIN_PANE_ID_BYTES: usize = 64;
+/// Maximum UTF-8 byte length for a sanitized plugin pane title.
 pub const MAX_PLUGIN_PANE_TITLE_BYTES: usize = 128;
+/// Maximum UTF-8 byte length for non-secret persisted plugin pane `state_json`.
 pub const MAX_PLUGIN_PANE_STATE_BYTES: usize = 4096;
+/// Maximum UTF-8 byte length for a plugin pane TUI fallback `status_summary`.
 pub const MAX_PLUGIN_PANE_STATUS_SUMMARY_BYTES: usize = 256;
 
+/// Kind of content occupying a leaf pane inside a tab split tree.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PaneContent {
@@ -36,6 +50,7 @@ impl PaneContent {
     }
 }
 
+/// Persisted binding metadata for an out-of-process `ui.pane` plugin pane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginPaneSpec {
     pub plugin_id: String,
@@ -48,11 +63,13 @@ pub struct PluginPaneSpec {
     pub status_summary: Option<String>,
 }
 
+/// Root container for all persisted workspaces owned by one daemon.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layout {
     pub workspaces: Vec<Workspace>,
 }
 
+/// Named workspace owning an optional default directory and ordered tabs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Workspace {
     pub id: Uuid,
@@ -62,6 +79,7 @@ pub struct Workspace {
     pub tabs: Vec<Tab>,
 }
 
+/// Tab holding an optional manual/auto title and its root split-tree node.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tab {
     pub id: Uuid,
@@ -75,6 +93,7 @@ pub struct Tab {
     pub root: Node,
 }
 
+/// Relative drop position when rearranging or splitting panes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanePlacement {
     Swap,
@@ -84,6 +103,7 @@ pub enum PanePlacement {
     Bottom,
 }
 
+/// Relative position when inserting or reordering tabs.
 #[derive(Clone, Copy, Debug)]
 pub enum TabPlacement {
     Left,

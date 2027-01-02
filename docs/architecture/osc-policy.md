@@ -2,6 +2,11 @@
 
 > See [Architecture Overview](overview.md) for state ownership, [Terminal Runtime](terminal-runtime.md) for VT/PTY bounds,
 > [Providers and Exact Focus](providers-and-focus.md) for passive terminal observation and `corvid.ai-agents` attention synthesis, and [Plugins & SDK](../guides/plugins.md) for Hub/ExtensionHost permissions.
+> Authoritative parsing, MAC verification, and ownership invariants live in code docstrings:
+> [`crates/corvid-vt/src/lib.rs`](../../crates/corvid-vt/src/lib.rs),
+> [`crates/corvid-vt/src/sgr/mod.rs`](../../crates/corvid-vt/src/sgr/mod.rs),
+> [`crates/corvid-vt/src/sgr/program_resume.rs`](../../crates/corvid-vt/src/sgr/program_resume.rs), and
+> [`crates/corvid-vt/src/sgr/program_status.rs`](../../crates/corvid-vt/src/sgr/program_status.rs).
 
 ## 1. Core Architectural Policy
 
@@ -54,7 +59,7 @@ Plugins consume normalized OSC state through `HubTopic::Terminals` and `ListHubT
   - `storage.private`: Grants isolated per-plugin private key-value persistence on `ExtensionServer` without exposing filesystem paths outside the host store.
   - `action.restore_session`: Allows a plugin (such as `corvid.ai-agents`) to ask Desktop to invoke `RestoreAgents` for a `(workspace_id, pane_id?, mode)` without ever learning or supplying raw `argv`.
   - `action.register_resume`: Allows a plugin to register or clear a validated, shell-free resume command (`RegisterPaneResume` / `ClearPaneResume`) for a live terminal pane in the current `ServerEpoch`.
-- **Bundled `corvid.ai-agents` service (`ai.sessions.v1`)**: Subscribes to `HubTopic::Terminals` with `read.terminals` + `read.user_vars` and uses `storage.private` to maintain AI-agent `SavedSession` records (`OSC 7501 session=` and `SetUserVar corvid_session_id` / `agent_session_id` / `corvid_provider_id`) and provider `resume_args` templates completely outside `corvidd`. Exposes `list_resumable_sessions` (combining native `OSC 7577` panes with verified `SavedSession` fallbacks), `list_saved_sessions`, `resolve_pane_resume`, `resolve_resume_spec`, and `forget_saved_session` so UI surfaces can inspect live and post-reboot sessions uniformly.
+- **First-party `corvid.ai-agents` service (`ai.sessions.v1`)**: Subscribes to `HubTopic::Terminals` with `read.terminals` + `read.user_vars` and uses `storage.private` to maintain AI-agent `SavedSession` records (`OSC 7501 session=` and `SetUserVar corvid_session_id` / `agent_session_id` / `corvid_provider_id`) and provider `resume_args` templates completely outside `corvidd`. Exposes `list_resumable_sessions` (combining native `OSC 7577` panes with verified `SavedSession` fallbacks), `list_saved_sessions`, `resolve_pane_resume`, `resolve_resume_spec`, and `forget_saved_session` so UI surfaces can inspect live and post-reboot sessions uniformly.
 - **Secret-free projection invariant**: Neither `Snapshot`, `corvid-hub`, nor `corvid-plugin-sdk` ever expose `OSC7577_TOKEN` or raw `OSC 7577` `argv` strings. Only the sanitized `ProgramResumeInfo` summary (`program` executable basename/display token, `cwd`, `reported_unix_secs`, `arg_count`, `osc_7577`, `source_plugin_id`) crosses IPC boundaries.
 
 ## 5. OSC 7577 (Program Resume Protocol, rev 0.6) Contract

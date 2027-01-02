@@ -10,6 +10,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 
 type NativeHandle<T> = compio::runtime::JoinHandle<Result<T, futures_util::future::Aborted>>;
 
+/// Failure returned when a spawned task is cancelled or panics.
 #[derive(Clone, Copy, Debug)]
 pub enum JoinError {
     Cancelled,
@@ -36,6 +37,7 @@ impl From<compio::runtime::JoinError> for JoinError {
     }
 }
 
+/// Runs a blocking closure on the Compio blocking pool.
 pub fn spawn_blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = Result<T, JoinError>> {
@@ -43,6 +45,7 @@ pub fn spawn_blocking<T: Send + 'static>(
     async move { task.await.map_err(JoinError::from) }
 }
 
+/// Abortable handle for a spawned Compio task.
 pub struct JoinHandle<T> {
     task: Option<NativeHandle<T>>,
     abort: AbortHandle,

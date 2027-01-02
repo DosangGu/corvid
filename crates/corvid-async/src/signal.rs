@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use event_listener::Event;
 
+/// Unix signals supported by the process-global self-pipe hub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnixSignal {
     Int,

@@ -1,3 +1,13 @@
+//! `OSC 7577` (Program Resume Protocol, rev 0.6) parser and MAC verifier.
+//!
+//! Enforces a 4096-byte raw frame cap (`FRAME_LIMIT`), up to 64 `argv` items
+//! (`MAX_PROGRAM_RESUME_ARGV`), constant-time `SHA-256(head + ":" + token)`
+//! verification (returning no event and mutating no state on missing token or
+//! MAC mismatch), a `+-60s` clock window (`TIME_WINDOW_SECS`), and per-PID
+//! strictly non-decreasing `time` (emitting `ProgramResumeEvent::Rejected`
+//! to clear only that PID on failure). Tokens and active records survive `RIS`
+//! (`ESC c`).
+
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,6 +36,7 @@ const B64_INDIFFERENT: GeneralPurpose = GeneralPurpose::new(
         .with_decode_allow_trailing_bits(false),
 );
 
+/// Authenticated shell-free program resume record reported by one PID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramResumeRecord {
     pub pid: u32,
@@ -34,6 +45,7 @@ pub struct ProgramResumeRecord {
     pub cwd: Option<String>,
 }
 
+/// State transition emitted after validating an `OSC 7577` report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProgramResumeEvent {
     Reported(ProgramResumeRecord),
@@ -41,6 +53,7 @@ pub enum ProgramResumeEvent {
     Rejected { pid: u32, reported_unix_secs: u64 },
 }
 
+/// Private `OSC 7577` token and replay-guard state transferred during live handoff.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProgramResumeHandoff {
     pub token: Option<String>,

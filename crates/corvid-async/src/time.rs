@@ -7,14 +7,17 @@ use async_io::Timer;
 
 pub use std::time::Instant;
 
+/// Resolves after `duration` using a runtime-independent timer.
 pub fn sleep(duration: Duration) -> impl Future<Output = ()> + Send {
     sleep_until(Instant::now() + duration)
 }
 
+/// Resolves when `deadline` is reached.
 pub async fn sleep_until(deadline: Instant) {
     Timer::at(deadline).await;
 }
 
+/// Error returned by `timeout` and `timeout_at` when the deadline elapses first.
 #[derive(Debug, Clone, Copy)]
 pub struct Elapsed;
 
@@ -26,10 +29,12 @@ impl fmt::Display for Elapsed {
 
 impl std::error::Error for Elapsed {}
 
+/// Bounds `future` by `duration`, returning `Elapsed` if the timer wins.
 pub async fn timeout<F: Future>(duration: Duration, future: F) -> Result<F::Output, Elapsed> {
     timeout_at(Instant::now() + duration, future).await
 }
 
+/// Bounds `future` by `deadline`, returning `Elapsed` if the timer wins.
 pub async fn timeout_at<F: Future>(deadline: Instant, future: F) -> Result<F::Output, Elapsed> {
     crate::select! {
         biased;
@@ -38,12 +43,14 @@ pub async fn timeout_at<F: Future>(deadline: Instant, future: F) -> Result<F::Ou
     }
 }
 
+/// Policy controlling how `Interval` handles ticks missed while unpolled.
 #[derive(Clone, Copy)]
 pub enum MissedTickBehavior {
     Burst,
     Delay,
 }
 
+/// Repeating deadline ticker that can be polled across executors.
 pub struct Interval {
     next: Instant,
     period: Duration,

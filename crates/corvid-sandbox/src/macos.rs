@@ -1,3 +1,7 @@
+//! macOS plugin sandbox backend generating Seatbelt SBPL profiles executed via
+//! `/usr/bin/sandbox-exec`, restricting filesystem access and allowing outbound
+//! IPC only to the local ExtensionHost Unix domain socket.
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;

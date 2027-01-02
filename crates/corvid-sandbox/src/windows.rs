@@ -1,3 +1,6 @@
+//! Windows plugin sandbox backend binding spawned processes atomically to a
+//! `KILL_ON_JOB_CLOSE` Job Object with an optional Restricted Token.
+
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;

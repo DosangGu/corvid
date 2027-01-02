@@ -1,3 +1,10 @@
+//! `libghostty-vt` screen adapter managing terminal modes, query replies,
+//! reflow, scrollback, idle page compression, and Kitty graphics policy.
+//!
+//! When `OSC 3008` indicates a nested remote context (for example SSH or
+//! container), file-transfer Kitty graphics are downgraded to direct transfers
+//! only so remote apps cannot request local host file reads.
+
 mod cold_snapshot;
 mod commands;
 mod history;
@@ -45,15 +52,24 @@ use super::sgr::shell_markers::{Osc633Action, ShellMarker, parse_osc633};
 use history::{HistoryBuilder, HistoryLineBuilder};
 use reply_filter::profile_reply;
 
+/// Per-terminal in-memory scrollback byte limit (8 MiB).
 const SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum buffered continuation bytes retained between fragmented VT chunks.
 const CONTINUATION_MAX_BYTES: usize = 64 * 1024;
+/// Maximum raw byte length accepted for unknown-sequence callbacks.
 const UNKNOWN_MAX_BYTES: usize = 4096;
+/// Maximum Unicode codepoints retained per terminal cell.
 const MAX_CELL_CODEPOINTS: usize = 24;
+/// Minimum interval between forwarded terminal bell events.
 const BELL_COOLDOWN: Duration = Duration::from_millis(100);
+/// Upper bound on synchronized-output (`?2026`) frame holds before forcing paint.
 const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
+/// Idle period before beginning incremental cold scrollback compression.
 const COMPRESSION_IDLE: Duration = Duration::from_secs(2);
+/// Minimum interval between incremental cold scrollback compression steps.
 const COMPRESSION_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Metadata persisted alongside a `libghostty-vt` binary snapshot during handoff.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GhosttyHandoffMeta {
     pub viewport: Viewport,

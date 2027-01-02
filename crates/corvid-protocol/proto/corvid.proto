@@ -1,3 +1,24 @@
+// Corvid public and internal wire contract (`corvid.protocol.v1`).
+//
+// Transports: Unix domain sockets, private Windows named pipes, and non-PTY
+// SSH/WSL stdio relays carrying `CRV1` length-prefixed frames.
+//
+// Schema evolution invariants:
+// - Never reuse removed field numbers or names; add them to `reserved`.
+// - Prefer additive `optional` fields with explicit presence semantics.
+// - Retire live fields/variants either in two stages (`[deprecated = true]`,
+//   then `reserved` after `MIN_COMPATIBLE_*` advances) or alongside a
+//   `MIN_COMPATIBLE_DAEMON_VERSION` / `MIN_COMPATIBLE_CLIENT_VERSION` bump.
+// - Give enums an unspecified zero value; domain conversion must validate raw
+//   numeric values instead of relying on `prost` default getters.
+// - Declare all messages at top level (required by `build.rs` preflight table
+//   generation).
+//
+// Bootstrap/upgrade immutability: `Envelope` routing headers (tags 1..=7),
+// `Hello`, `HelloResult`, `Limits`, `RpcError`, `UpgradeDaemon`, and
+// `DaemonUpgradeReady` are permanently immutable and guarded by
+// `crates/corvid-protocol/tests/bootstrap_compat.rs`.
+
 syntax = "proto3";
 
 package corvid.protocol.v1;

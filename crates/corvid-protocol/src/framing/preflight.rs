@@ -1,3 +1,10 @@
+//! Pre-decode wire validation guarding `prost` against unbounded allocations.
+//!
+//! Using tables generated from `corvid.proto` by `build.rs`, this pass rejects
+//! deprecated Protobuf groups, bounds known message nesting depth to `MAX_DEPTH`
+//! (32), and enforces repeated-field budgets across merged occurrences of
+//! singular child submessages before decoding allocates collections.
+
 #![cfg_attr(not(feature = "compio"), allow(dead_code))]
 
 use std::collections::BTreeMap;

@@ -1,3 +1,10 @@
+//! Bounded validation helpers and limits for ExtensionHost, ServiceBus, and
+//! plugin-pane wire messages.
+//!
+//! Enforces identifier rules, payload size caps, shell-wrapper rejection
+//! (`is_shell_wrapper`) for shell-free launches/resumes, and control-character
+//! scrubbing (`sanitize_fault_message`).
+
 use std::collections::BTreeSet;
 
 use crate::wire::{

@@ -333,13 +333,13 @@ pub fn require_local_acl_volume(drive: u8) -> Result<()> {
         .encode_utf16()
         .chain(Some(0))
         .collect();
-    // The root is a NUL-terminated drive path.
+    // SAFETY: The root is a NUL-terminated drive path.
     ensure!(
         unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED,
         "Windows state requires a local fixed drive"
     );
     let mut flags = 0;
-    // The API writes the volume flags and all optional buffers are null.
+    // SAFETY: The API writes the volume flags and all optional buffers are null.
     checked(unsafe {
         GetVolumeInformationW(
             root.as_ptr(),
@@ -382,7 +382,7 @@ fn wide(path: &Path) -> Vec<u16> {
 fn create_directory(path: &Path, descriptor: &PrivateDescriptor) -> Result<()> {
     let path = wide(path);
     let attributes = descriptor.attributes();
-    // The path and security attributes are valid for the duration of the call.
+    // SAFETY: The path and security attributes are valid for the duration of the call.
     match checked(unsafe { CreateDirectoryW(path.as_ptr(), &attributes) }) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
@@ -408,7 +408,7 @@ fn open_file(
     attributes: Option<&SECURITY_ATTRIBUTES>,
 ) -> io::Result<File> {
     let path = wide(path);
-    // The path is NUL-terminated. The optional descriptor outlives CreateFileW.
+    // SAFETY: The path is NUL-terminated and the optional descriptor outlives CreateFileW.
     let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
@@ -423,13 +423,13 @@ fn open_file(
     if handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    // CreateFileW returned a new owned handle.
+    // SAFETY: CreateFileW returned a new owned handle.
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 fn check_type(file: &File, directory: bool) -> Result<()> {
     let handle = file.as_raw_handle();
-    // The handle is live and belongs to this File.
+    // SAFETY: The handle is live and belongs to this File.
     ensure!(
         unsafe { GetFileType(handle) } == FILE_TYPE_DISK,
         "Windows state path is not a disk file"
@@ -452,7 +452,7 @@ fn check_type(file: &File, directory: bool) -> Result<()> {
 
 fn file_information(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // Windows fills the writable information structure for the live handle.
+    // SAFETY: Windows fills the writable information structure for the live handle.
     checked(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) })?;
     Ok(info)
 }

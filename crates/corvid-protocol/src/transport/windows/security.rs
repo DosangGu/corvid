@@ -25,21 +25,21 @@ use windows_sys::core::BOOL;
 const SID_LIMIT: usize = 256;
 
 pub fn current_user() -> Result<String> {
-    // GetCurrentProcess returns a valid pseudo-handle to this process.
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle to this process.
     process_user(unsafe { GetCurrentProcess() })
 }
 
 pub fn process_user(process: HANDLE) -> Result<String> {
     let token = process_token(process)?;
     let mut size = 0;
-    // A zero-sized call reports the required storage size.
+    // SAFETY: A zero-sized call queries the required storage size without writing a buffer.
     unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut size) };
     ensure!(
         (size_of::<TOKEN_USER>()..=4096).contains(&(size as usize)),
         "invalid Windows user token size"
     );
     let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-    // The aligned buffer has at least the requested size.
+    // SAFETY: The aligned buffer has at least `size` bytes.
     checked(unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
@@ -49,13 +49,13 @@ pub fn process_user(process: HANDLE) -> Result<String> {
             &mut size,
         )
     })?;
-    // TokenUser supplies a TOKEN_USER and a SID in the live allocation.
+    // SAFETY: TokenUser populates a TOKEN_USER and SID within the live aligned buffer.
     let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
     sid_text(user.User.Sid)
 }
 
 pub fn current_logon() -> Result<u64> {
-    // GetCurrentProcess returns a valid pseudo-handle to this process.
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle to this process.
     process_logon(unsafe { GetCurrentProcess() })
 }
 
@@ -63,7 +63,7 @@ pub fn process_logon(process: HANDLE) -> Result<u64> {
     let token = process_token(process)?;
     let mut statistics = TOKEN_STATISTICS::default();
     let mut size = 0;
-    // TokenStatistics writes the fixed-size structure and its actual length.
+    // SAFETY: TokenStatistics writes the fixed-size structure and its actual length.
     checked(unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
@@ -83,10 +83,10 @@ pub fn process_logon(process: HANDLE) -> Result<u64> {
 
 fn process_token(process: HANDLE) -> Result<OwnedHandle> {
     let mut token: HANDLE = null_mut();
-    // OpenProcessToken writes a new handle to the supplied pointer.
+    // SAFETY: OpenProcessToken writes a new handle to the supplied pointer.
     checked(unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) })
         .context("opening Windows user token")?;
-    // The successful call transfers ownership of the handle.
+    // SAFETY: The successful call transfers ownership of the handle.
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
 }
 
@@ -105,7 +105,7 @@ impl PrivateDescriptor {
     fn from_sddl(sddl: &str) -> Result<Self> {
         let text: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut descriptor = null_mut();
-        // The input is NUL-terminated and Windows allocates the result with LocalAlloc.
+        // SAFETY: The input is NUL-terminated and Windows allocates the result with LocalAlloc.
         checked(unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 text.as_ptr(),
@@ -151,7 +151,7 @@ fn verify_acl(
     let mut owner = null_mut();
     let mut acl: *mut ACL = null_mut();
     let mut descriptor = null_mut();
-    // Windows writes the owner and ACL pointers into the allocated descriptor.
+    // SAFETY: Windows writes the owner and ACL pointers into the allocated descriptor.
     let result = unsafe {
         GetSecurityInfo(
             handle,
@@ -174,7 +174,7 @@ fn verify_acl(
         "Windows object belongs to a different user"
     );
     ensure!(!acl.is_null(), "Windows object has no private ACL");
-    // The ACL is non-null and owned by the descriptor until this function returns.
+    // SAFETY: The ACL is non-null and owned by `descriptor` until this function returns.
     ensure!(
         unsafe { (*acl).AceCount } == 1,
         "Windows object ACL grants additional access"
@@ -183,7 +183,7 @@ fn verify_acl(
     if require_protected {
         let mut control = 0;
         let mut revision = 0;
-        // The descriptor remains allocated and both result pointers are writable.
+        // SAFETY: The descriptor remains allocated and both result pointers are writable.
         checked(unsafe {
             GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision)
         })?;
@@ -202,7 +202,7 @@ fn verify_user_ace(acl: *const ACL, user: &str, mask: u32) -> Result<()> {
     ensure!(acl_size >= size_of::<ACL>(), "invalid Windows ACL size");
 
     let mut ace: *mut c_void = null_mut();
-    // The caller verified there is one ACE in the live ACL.
+    // SAFETY: The caller verified there is one ACE in the live ACL.
     checked(unsafe { GetAce(acl, 0, &mut ace) })?;
     ensure!(!ace.is_null(), "Windows object ACL entry is missing");
 
@@ -244,7 +244,7 @@ fn verify_user_ace(acl: *const ACL, user: &str, mask: u32) -> Result<()> {
             .add(offset_of!(ACCESS_ALLOWED_ACE, SidStart))
     }
     .cast();
-    // The size check above includes the SID header and its subauthority count.
+    // SAFETY: The size check above includes the SID header and its subauthority count.
     let count = unsafe { *sid.cast::<u8>().add(1) };
     ensure!(
         ace_size >= offset_of!(ACCESS_ALLOWED_ACE, SidStart) + 8 + 4 * usize::from(count),
@@ -258,19 +258,20 @@ fn verify_user_ace(acl: *const ACL, user: &str, mask: u32) -> Result<()> {
 }
 
 fn sid_text(sid: PSID) -> Result<String> {
-    // SIDs passed here originate in an OS token or security descriptor.
+    // SAFETY: Non-null SIDs passed here originate in an OS token or security descriptor.
     ensure!(
         !sid.is_null() && unsafe { IsValidSid(sid) } != 0,
         "invalid Windows SID"
     );
     let mut text = null_mut();
-    // Windows writes a pointer to a LocalAlloc-backed NUL-terminated string.
+    // SAFETY: Windows writes a pointer to a LocalAlloc-backed NUL-terminated string.
     checked(unsafe { ConvertSidToStringSidW(sid, &mut text) })?;
     let _allocation = LocalAllocation(text.cast());
-    // The Windows API guarantees the returned string has a NUL terminator.
+    // SAFETY: The Windows API guarantees the returned string has a NUL terminator.
     let len = (0..SID_LIMIT)
         .find(|&index| unsafe { *text.add(index) == 0 })
         .context("Windows SID exceeds size bound")?;
+    // SAFETY: `text` is a valid LocalAlloc-backed buffer of at least `len` UTF-16 units.
     let slice = unsafe { std::slice::from_raw_parts(text, len) };
     Ok(String::from_utf16(slice)?)
 }
@@ -288,7 +289,7 @@ struct LocalAllocation(*mut c_void);
 impl Drop for LocalAllocation {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // All pointers wrapped here were allocated by documented LocalAlloc APIs.
+            // SAFETY: All pointers wrapped here were allocated by documented LocalAlloc APIs.
             unsafe { LocalFree(self.0) };
         }
     }

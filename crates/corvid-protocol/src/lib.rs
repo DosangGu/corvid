@@ -1,3 +1,11 @@
+//! Wire protocol, `CRV1` framing, preflight decoding bounds, version/capability
+//! negotiation, snapshot assembly/validation, and local IPC transports.
+//!
+//! Structured messages use generated Protobuf types in `wire` (`corvid.protocol.v1`)
+//! kept separate from `corvid-core` domain types. Keep feature-gated module
+//! references in backticks rather than intra-doc links so `--no-default-features`
+//! builds produce clean rustdoc.
+
 mod framing;
 mod schema;
 pub mod snapshot;
@@ -58,59 +66,103 @@ pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/corvid.protocol.v1.rs"));
 }
 
+/// Support creating new workspaces, tabs, and split panes via `CreateView`.
 pub const CREATE_VIEW_CAPABILITY: &str = "create_view.v1";
+/// Support explicit shell-env command launches via `CreateView.launch`.
 pub const CREATE_VIEW_LAUNCH_CAPABILITY: &str = "create_view.launch.v1";
+/// Support manual tab renaming and live OSC pane/tab title publication.
 pub const VIEW_TITLES_CAPABILITY: &str = "view_titles.v1";
+/// Support closing panes, tabs, and workspaces via `CloseView`.
 pub const CLOSE_VIEW_CAPABILITY: &str = "close_view.v1";
+/// Support rate-limited read-only previews of sibling panes in the active tab.
 pub const PANE_PREVIEW_CAPABILITY: &str = "pane_preview.v1";
+/// Support live tab previews while browsing tabs in tab mode.
 pub const TAB_PREVIEW_CAPABILITY: &str = "tab_preview.v1";
+/// Support bounded terminal scrollback history queries (`TerminalHistory`).
 pub const TERMINAL_HISTORY_CAPABILITY: &str = "terminal_history.v1";
+/// Support OSC 133/633 shell command-boundary anchors in terminal history.
 pub const COMMAND_HISTORY_CAPABILITY: &str = "command_history.v1";
+/// Support interactive writer takeover and disconnecting other workspace clients.
 pub const SESSION_CLIENTS_CAPABILITY: &str = "session_clients.v1";
+/// Support token-authenticated reconnection to an exact previously written terminal.
 pub const WRITER_RESUME_CAPABILITY: &str = "writer_resume.v1";
+/// Support parking authenticated terminal transports across Desktop host switches.
 pub const PARK_TERMINAL_CAPABILITY: &str = "park_terminal.v1";
+/// Support acknowledged input-route retirement and lease release on clean detach.
 pub const GRACEFUL_DETACH_CAPABILITY: &str = "graceful_detach.v1";
 /// User-initiated attaches may resume a writer, including default-shell attaches.
 pub const RESUME_ATTACH_CAPABILITY: &str = "attach.resume.v1";
-/// Opt in to a single-pane WorkspaceRestored reply before attaching to a recoverable empty pane.
+/// Opt in to a single-pane `WorkspaceRestored` reply before attaching to a recoverable empty pane.
 pub const ATTACH_RECOVERY_CAPABILITY: &str = "attach.recovery.v1";
 /// Native OSC 7577 Program Resume Protocol support (per-PTY token, verified persistence, and restore).
 pub const PROGRAM_RESUME_CAPABILITY: &str = "program_resume.v1";
+/// Support opt-in disk-backed cold scrollback snapshots (`CVDSNAP1`).
 pub const COLD_SNAPSHOT_CAPABILITY: &str = "cold_snapshot.v1";
+/// Support write-only OSC 52 clipboard events on the active writer route.
 pub const CLIPBOARD_WRITE_CAPABILITY: &str = "clipboard_write.v1";
+/// Maximum decoded UTF-8 byte length permitted for an OSC 52 clipboard write (64 KiB).
 pub const CLIPBOARD_WRITE_MAX_BYTES: usize = 64 * 1024;
 
+/// Returns `true` when `text` is non-empty, NUL-free, and within `CLIPBOARD_WRITE_MAX_BYTES`.
 pub fn valid_clipboard_text(text: &str) -> bool {
     !text.is_empty() && text.len() <= CLIPBOARD_WRITE_MAX_BYTES && !text.contains('\0')
 }
 
+/// Minimum spacing between incremental terminal history polls.
 pub const TERMINAL_HISTORY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(180);
+/// Maximum number of rows included in a single `TerminalHistory` wire response.
 pub const TERMINAL_HISTORY_MAX_ROWS: usize = 2048;
+/// Maximum serialized budget for a single `TerminalHistory` wire response (192 KiB).
 pub const TERMINAL_HISTORY_MAX_BYTES: usize = 192 * 1024;
+/// Maximum OSC 133/633 command-boundary anchors retained per terminal.
 pub const TERMINAL_HISTORY_MAX_COMMANDS: usize = 256;
+/// Support moving a live single-pane tab between workspaces.
 pub const MOVE_TAB_CAPABILITY: &str = "move_tab.v1";
+/// Support reordering tabs within a workspace.
 pub const REORDER_TAB_CAPABILITY: &str = "reorder_tab.v1";
+/// Support daemon-composed TUI workspace chrome (header/tabs/overlays).
 pub const WORKSPACE_UI_CAPABILITY: &str = "workspace_ui.v1";
+/// Support legacy bottom status-bar composition.
 pub const STATUS_BAR_CAPABILITY: &str = "status_bar.v1";
+/// Support Kitty keyboard disambiguation and overlay-active signaling for TUI palette.
 pub const TUI_PALETTE_V2_CAPABILITY: &str = "tui_palette.v2";
+/// Support sanitized transient `OSC 9`/`777`/`99` notifications on the active writer route.
 pub const TERMINAL_NOTIFICATIONS_CAPABILITY: &str = "terminal_notifications.v1";
+/// Support synchronizing Desktop terminal color themes to child PTYs.
 pub const TERMINAL_COLORS_SYNC_CAPABILITY: &str = "terminal_colors_sync.v1";
+/// Support Kitty graphics PNG payloads and coalesced visible placements.
 pub const KITTY_GRAPHICS_CAPABILITY: &str = "kitty_graphics.v1";
+/// Support Kitty drag-and-drop (`OSC 72`) negotiation and request relay.
 pub const KITTY_DND_CAPABILITY: &str = "kitty_dnd.v1";
+/// Support explicit in-place `RestartTerminal` for outdated retained terminal hosts.
 pub const TERMINAL_HOST_RESTART_CAPABILITY: &str = "terminal_host_restart.v1";
+/// Support Hub Event Bus subscriptions (`HubTopic::Hosts`, `HubTopic::Terminals`).
 pub const HUB_EVENTS_CAPABILITY: &str = "hub.events.v1";
+/// Support safe Hub query and exact-focus actions (`PeerRole::Hub`).
 pub const HUB_ACTIONS_CAPABILITY: &str = "hub.actions.v1";
+/// Support allowlisted plugin service bridging over the local Hub socket.
 pub const HUB_SERVICES_CAPABILITY: &str = "hub.services.v1";
+/// Support ExtensionHost plugin registration, action invocation, and storage RPCs.
 pub const EXTENSION_HOST_CAPABILITY: &str = "extension_host.v1";
+/// Support cross-plugin local `ServiceBus` calls and event streams.
 pub const EXTENSION_SERVICE_BUS_CAPABILITY: &str = "extension_service_bus.v1";
+/// Support offscreen `ui.pane` SHM surface negotiation, frames, and input events.
 pub const EXTENSION_PLUGIN_PANES_CAPABILITY: &str = "extension_plugin_panes.v1";
+/// Support sandboxed read-only plugin config-directory queries.
 pub const EXTENSION_CONFIG_READ_CAPABILITY: &str = "extension_config_read.v1";
+/// Support routing plugin focus requests into Corvid Desktop windows.
 pub const DESKTOP_FOCUS_TARGET_CAPABILITY: &str = "desktop_focus_target.v1";
+/// Support workspace-sandboxed file, directory, and git mediation RPCs.
 pub const WORKSPACE_MEDIATION_CAPABILITY: &str = "corvid.workspace_mediation.v1";
+/// Support request/response `CallService` bridging to remote daemon plugins.
 pub const REMOTE_SERVICE_BUS_CAPABILITY: &str = "corvid.remote_service_bus.v1";
+/// Support streaming `SubscribeRemoteService` event bridging from remote daemon plugins.
 pub const REMOTE_SERVICE_EVENTS_CAPABILITY: &str = "remote_service_events.v1";
+/// Support `PaneContent::Plugin` layout nodes, creation, and updates.
 pub const PLUGIN_PANES_CAPABILITY: &str = "plugin_panes.v1";
+/// Support control-plane plugin pane queries and creation.
 pub const CONTROL_PLUGIN_PANES_CAPABILITY: &str = "control_plugin_panes.v1";
+/// Support shell-free plugin-managed pane resume registration over control RPCs.
 pub const PLUGIN_RESUME_CAPABILITY: &str = "plugin_resume.v1";
 pub use extension::{
     MAX_DYNAMIC_COMMANDS_PER_PLUGIN, MAX_GIT_OUTPUT_BYTES, MAX_HTTP_DOMAINS_PER_PLUGIN,
@@ -128,13 +180,20 @@ pub use extension::{
     valid_service_id, valid_service_method, valid_service_topic, valid_storage_key,
     valid_surface_dimensions, valid_view_kind, valid_workspace_relative_path,
 };
+/// Maximum encoded PNG payload size for a single Kitty graphics image.
 pub const TERMINAL_IMAGE_MAX_BYTES: usize = RENDER_LIMIT - 64 * 1024;
+/// Maximum pixel width or height allowed for a Kitty graphics image.
 pub const TERMINAL_IMAGE_MAX_DIMENSION: u32 = 4096;
+/// Maximum decoded RGBA byte size allowed for a Kitty graphics image (32 MiB).
 pub const TERMINAL_IMAGE_MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum PNG bytes sent per `TerminalImage` chunk frame (192 KiB).
 pub const TERMINAL_IMAGE_CHUNK_BYTES: usize = 192 * 1024;
+/// Maximum coalesced visible Kitty image placements emitted per render frame.
 pub const TERMINAL_IMAGE_MAX_PLACEMENTS: usize = 256;
+/// Maximum wrapped-row entries carried in a `RenderHeader`.
 pub const TERMINAL_RENDER_MAX_WRAPPED_ROWS: usize = 512;
 
+/// Per-frame terminal mode, palette, graphics, and overlay metadata attached to a render frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TerminalFrameMeta {
     pub wheel_encoding: wire::WheelEncoding,
@@ -149,10 +208,14 @@ pub struct TerminalFrameMeta {
     pub dnd_accept_mimes: Vec<String>,
     pub tui_overlay_active: bool,
 }
+/// Maximum UTF-8 byte length for a terminal notification identifier.
 pub const TERMINAL_NOTIFICATION_MAX_ID_BYTES: usize = 128;
+/// Maximum UTF-8 byte length for a terminal notification title.
 pub const TERMINAL_NOTIFICATION_MAX_TITLE_BYTES: usize = 256;
+/// Maximum UTF-8 byte length for a terminal notification body.
 pub const TERMINAL_NOTIFICATION_MAX_BODY_BYTES: usize = 1024;
 
+/// Validates field bounds, control-character safety, and action requirements for a notification.
 pub fn valid_terminal_notification(notification: &wire::TerminalNotification) -> bool {
     let valid_id = notification.id.len() <= TERMINAL_NOTIFICATION_MAX_ID_BYTES
         && !notification
@@ -177,8 +240,11 @@ pub fn valid_terminal_notification(notification: &wire::TerminalNotification) ->
         _ => false,
     }
 }
+/// Support attaching to a workspace's default shell when no live terminal exists.
 pub const DEFAULT_SHELL_CAPABILITY: &str = "default_shell.v1";
+/// Support authenticated daemon replacement via the local upgrade socket.
 pub const DAEMON_UPGRADE_CAPABILITY: &str = "daemon_upgrade.v1";
+/// Support live terminal-host handoff across daemon upgrades.
 pub const DAEMON_HANDOFF_CAPABILITY: &str = "daemon_handoff.v1";
 
 pub const DEFAULT_TERMINAL_BACKGROUND_RGB: u32 = 0x1c1c20;
@@ -209,6 +275,7 @@ pub fn default_palette_256(ansi_16: Option<&[u32]>) -> [u32; 256] {
     palette
 }
 
+/// Validates that terminal color fields are 24-bit RGB values with unique palette overrides.
 pub fn valid_terminal_colors(colors: &wire::TerminalColors) -> bool {
     let valid_base = colors.foreground_rgb.is_none_or(|rgb| rgb <= 0x00ff_ffff)
         && colors.background_rgb.is_none_or(|rgb| rgb <= 0x00ff_ffff)
@@ -262,15 +329,19 @@ pub fn format_exit_badge(status: &wire::TerminalExitStatus) -> String {
     }
 }
 
+/// Maximum UTF-8 byte length for a sanitized OSC 8 hyperlink URI.
 pub const MAX_HYPERLINK_URI_BYTES: usize = 2048;
+/// Maximum UTF-8 byte length for a sanitized OSC 8 hyperlink ID.
 pub const MAX_HYPERLINK_ID_BYTES: usize = 256;
 
+/// Validated, control/bidi-free OSC 8 hyperlink target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hyperlink {
     pub uri: String,
     pub id: Option<String>,
 }
 
+/// Validates and strips unsafe characters from an OSC 8 hyperlink URI and optional ID.
 pub fn sanitize_hyperlink(uri: &str, id: Option<&str>) -> Option<Hyperlink> {
     if uri.is_empty() || uri.len() > MAX_HYPERLINK_URI_BYTES || uri.chars().any(is_unsafe_char) {
         return None;

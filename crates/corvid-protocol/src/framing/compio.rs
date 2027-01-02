@@ -12,8 +12,8 @@ use super::{
 };
 use crate::wire::Envelope;
 
-// Batch small frames while retaining a direct path for the remainder of
-// large payloads.
+/// Batch small frames while retaining a direct path for the remainder of
+/// large payloads.
 const READ_AHEAD: usize = 512;
 
 /// A cancelled or failed frame read leaves the stream unusable.
@@ -232,9 +232,10 @@ impl<W: AsyncWrite> CompioFrameWriter<W> {
     }
 }
 
-// Compio's Windows IOCP driver maps closed named-pipe write errors
-// (ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, ERROR_NO_DATA) to Ok(0),
-// which AsyncWriteExt::write_all converts into ErrorKind::WriteZero.
+/// Maps Compio's Windows IOCP closed named-pipe `WriteZero` errors back to `BrokenPipe`.
+///
+/// IOCP maps `ERROR_BROKEN_PIPE`, `ERROR_PIPE_NOT_CONNECTED`, and `ERROR_NO_DATA`
+/// to `Ok(0)`, which `AsyncWriteExt::write_all` turns into `ErrorKind::WriteZero`.
 fn map_write_error(error: std::io::Error) -> FrameError {
     #[cfg(windows)]
     if error.kind() == ErrorKind::WriteZero {

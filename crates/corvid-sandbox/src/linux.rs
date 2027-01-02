@@ -1,3 +1,7 @@
+//! Linux plugin sandbox backend using Landlock filesystem rules, seccomp-bpf
+//! (`AF_UNIX`-only socket filtering with x32 ABI rejection), and
+//! `PR_SET_NO_NEW_PRIVS`.
+
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
